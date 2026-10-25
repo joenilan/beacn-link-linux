@@ -212,6 +212,26 @@ pub struct Updates {
 }
 
 impl Updates {
+    /// Empty, non-polling update state for the isolated benchmark frontend.
+    #[cfg(feature = "perf-harness")]
+    pub fn isolated() -> Self {
+        Self {
+            phase: Phase::Idle,
+            mode: UpdateMode::Off,
+            kind: InstallKind::Unmanaged,
+            config: None,
+            latest: None,
+            error: None,
+            cache: None,
+            held: None,
+            check_rx: None,
+            download_rx: None,
+            install_rx: None,
+            next_check: None,
+            announced: None,
+            announcement: None,
+        }
+    }
     /// Reads the saved mode (`$XDG_CONFIG_HOME/linx/updates`) and detects the install kind.
     pub fn load() -> Self {
         let config = config_path();

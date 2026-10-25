@@ -3,6 +3,28 @@ use std::path::PathBuf;
 
 fn main() {
     let mut args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(feature = "perf-harness")]
+    if let Some(index) = args.iter().position(|arg| arg == "--benchmark") {
+        args.remove(index);
+        let mut scene = "map-active".to_string();
+        let mut seconds = 20u64;
+        let mut apps = 32usize;
+        let mut iter = args.into_iter();
+        while let Some(arg) = iter.next() {
+            let value = iter.next().unwrap_or_default();
+            match arg.as_str() {
+                "--scene" => scene = value,
+                "--seconds" => seconds = value.parse().unwrap_or(0),
+                "--apps" => apps = value.parse().unwrap_or(0),
+                _ => { eprintln!("Unknown benchmark option: {arg}"); std::process::exit(2); }
+            }
+        }
+        if let Err(error) = beacn_linx_gpui::link_ui::run_benchmark(scene, seconds, apps) {
+            eprintln!("Benchmark refused: {error}");
+            std::process::exit(2);
+        }
+        return;
+    }
     #[cfg(all(feature = "native-control", target_os = "linux"))]
     if let Some(index) = args.iter().position(|a| a == "--control-socket") {
         if index + 1 >= args.len() {
@@ -30,6 +52,8 @@ fn main() {
         println!(
             "LinX\nDefault: read-only application discovery.\n--studio: Link Console (studio-enabled build); four Link Out channels and four Link In returns on BEACN Studio, any application on any channel, BEACN App publication. One LinX per session: launching it again shows the running window. Closing the window keeps LinX in the tray.\n--studio-legacy: earlier single-application desktop session.\n--start-hidden: with --studio, start in the tray (minimized without one).\n--map: with --studio, open or close the Sound map over the screen (bind it to a keyboard shortcut).\n--headless: with --studio, run like BEACN Link on Windows: routing and the tray only, no window or interface until one is opened.\nOptional: --private-runtime PATH --core NAME\nOptional: --software-renderer (Linux; installed Mesa CPU Vulkan, this process only)\nOptional: --control-socket PATH (private same-user diagnostics and screenshots; off unless given)"
         );
+        #[cfg(feature = "perf-harness")]
+        println!("Benchmark build: --benchmark [--scene map-idle|map-active|list-scroll|drag|repeated-open-close] [--seconds N] [--apps 16..64] (private session runner required)");
         return;
     }
     let software = args

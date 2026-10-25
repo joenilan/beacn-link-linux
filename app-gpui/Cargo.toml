@@ -7,6 +7,8 @@ publish = false
 license = "GPL-3.0-only"
 
 [features]
+gpui-fast = ["gpui-kit/gpui-fast", "dep:linx-fast-linux"]
+perf-harness = ["link", "native-control", "gpui-kit/profiler", "beacn-linx-core/perf-harness"]
 default = ["native-catalog", "status-tray"]
 studio = ["native-catalog", "beacn-linx-core/desktop-session-test", "link"]
 link = ["native-catalog", "beacn-linx-core/link"]
@@ -23,7 +25,7 @@ desktop-session-test = ["ui-qualification", "beacn-linx-core/desktop-session-tes
 [dependencies]
 beacn-linx-core = { path = "../app-core" }
 beacn-link-protocol = { path = ".." }
-gpui-kit = "=0.7.3"
+gpui-kit = "=0.8.0"
 anyhow = "1"
 raw-window-handle = "=0.6.2"
 serde_json = "1"
@@ -41,12 +43,15 @@ debug = 1
 # reaches its LinX patch API (crate name gpui_linux).
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui-pre-linux = "=0.3.9"
+linx-fast-linux = { package = "gpui-fast-linux", version = "=0.1.10", optional = true }
 # The Sound map's system-wide shortcut (Global Shortcuts portal).
 ashpd = { version = "=0.13.13", default-features = false, features = ["global_shortcuts", "async-io"] }
 tokio = { version = "1", features = ["rt", "net", "time"] }
 futures-util = "0.3"
 
 [patch.crates-io]
+gpui-fast = { path = "../vendor/gpui-fast" }
+gpui-fast-linux = { path = "../vendor/gpui-fast-linux" }
 ksni = { path = "../vendor/ksni" }
 gpui-pre-linux = { path = "../vendor/gpui-pre-linux" }
 gpui-component = { path = "../vendor/gpui-component" }

@@ -2,6 +2,10 @@ mod appearance;
 mod console;
 mod meter;
 mod shutdown;
+#[cfg(target_os = "linux")]
+mod platform_patch;
+#[cfg(feature = "perf-harness")]
+mod perf_harness;
 #[cfg(all(feature = "native-control", target_os = "linux"))]
 pub mod control;
 #[cfg(all(feature = "native-control", target_os = "linux"))]

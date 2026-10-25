@@ -229,6 +229,15 @@ impl SoundMap {
         }
     }
 
+    #[cfg(feature = "perf-harness")]
+    pub(crate) fn benchmark_drag_points(&self, cx: &App) -> Option<(Point<Pixels>, Point<Pixels>)> {
+        let app_at = *self.shown.values().next()?;
+        let zone = self.zones(cx).into_iter().find(|zone| zone.spot == Spot::Port(2))?;
+        let (scale, ox, oy) = self.frame;
+        let at = |p: P| point(px(ox + p.0 * scale), px(oy + p.1 * scale));
+        Some((at(app_at), at(zone.center())))
+    }
+
     fn channels(&self) -> [u32; 4] {
         crate::appearance::Appearance::default().colors().channels
     }
@@ -1099,6 +1108,8 @@ fn paint_cables(cables: Vec<Cable>, frame: (f32, f32, f32), phase: f32, window: 
 
 impl Render for SoundMap {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "perf-harness")]
+        crate::perf_harness::MAP_RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if std::mem::take(&mut cx.global_mut::<LinkCore>().map_close_requested) {
             self.close(window, cx);
         }
@@ -1188,7 +1199,10 @@ impl Render for SoundMap {
         let mut cables: Vec<Cable> = Vec::new();
         if !self.minimal {
             for (c, port) in PORTS.iter().enumerate() {
-                let live = count(&Spot::Port(c as u8 + 1)) > 0 && !self.view.local_output;
+                // Remembered assignments remain on the map after an app closes.
+                // They must not keep the Studio cable animating while idle.
+                let live = !self.view.local_output && self.view.apps.iter().any(|app|
+                    app.running && spot_of.get(&app.key) == Some(&Spot::Port(c as u8 + 1)));
                 let level = self.levels[c];
                 cables.push((*port, HUB, colors[c], if live { 0.35 + level * 0.65 } else { 0.08 }, if live { 0.6 + level * 1.6 } else { 0. }));
             }
@@ -2059,7 +2073,7 @@ pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
     }
     cx.global_mut::<LinkCore>().map_close_requested = false;
     if let Some(token) = token {
-        gpui_linux::set_pending_activation_token(token);
+        crate::platform_patch::set_pending_activation_token(token);
     }
     let minimal = cx.global::<LinkCore>().map_minimal;
     let bounds = cx

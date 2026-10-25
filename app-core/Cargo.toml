@@ -6,6 +6,7 @@ rust-version = "1.88"
 publish = false
 license = "GPL-3.0-only"
 [features]
+perf-harness = []
 default = []
 native-catalog = ["beacn-link-protocol/native-pipewire"]
 private-session-test = ["native-catalog", "beacn-link-protocol/qualification-peer"]

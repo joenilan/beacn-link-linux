@@ -2,6 +2,8 @@
 //! the applications currently routed to it (read back from PipeWire) and its
 //! live levels. Choosing a channel opens the application list, where any
 //! application can be sent to Link In 1–4 or back to the desktop output.
+#[cfg(feature = "perf-harness")]
+use gpui_kit::test::TestWindowExt;
 use beacn_linx_core::{
     icon::Status,
     link::{LinkApp, LinkCommand, LinkView, LinkWorker, Phase},
@@ -47,7 +49,7 @@ pub(crate) struct LinkCore {
     hidden_since: Option<std::time::Instant>,
     autostart: bool,
     #[cfg(all(feature = "status-tray", target_os = "linux"))]
-    tray: beacn_linx_core::tray::Tray,
+    tray: Option<beacn_linx_core::tray::Tray>,
     /// Single-instance guard; later launches ask through it to show.
     instance: Option<crate::single_instance::Instance>,
     pub(crate) updates: crate::updates::Updates,
@@ -67,7 +69,7 @@ pub(crate) struct LinkCore {
     /// The open Sound map should fade out and close.
     pub(crate) map_close_requested: bool,
     /// The system-wide Sound map shortcut.
-    hotkey: crate::hotkey::Hotkey,
+    hotkey: Option<crate::hotkey::Hotkey>,
 }
 impl Global for LinkCore {}
 impl LinkCore {
@@ -103,6 +105,8 @@ pub struct LinkInterface {
     picker: Vec<LinkApp>,
     /// Channel the picker order was built for.
     picker_for: Option<u8>,
+    #[cfg(feature = "perf-harness")]
+    benchmark_scroll: ScrollHandle,
     pub(crate) appearance: crate::appearance::Appearance,
     pub(crate) feedback: Option<String>,
     meters: [ChannelMeter; 4],
@@ -174,6 +178,8 @@ impl LinkInterface {
             catalog_open: false,
             picker: Vec::new(),
             picker_for: None,
+            #[cfg(feature = "perf-harness")]
+            benchmark_scroll: ScrollHandle::new(),
             appearance: Default::default(),
             feedback: None,
             meters: Default::default(),
@@ -858,7 +864,7 @@ impl LinkInterface {
                         // click still counts, so the new LinX opens in front
                         // (KWin otherwise opens it behind other windows).
                         #[cfg(target_os = "linux")]
-                        let token = gpui_linux::request_launch_activation_token();
+                        let token = crate::platform_patch::request_launch_activation_token();
                         window.activate_window();
                         cx.spawn(async move |this, cx| {
                             let mut activation = None;
@@ -1012,6 +1018,8 @@ fn panel_header(
 
 impl Render for LinkInterface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "perf-harness")]
+        crate::perf_harness::UI_RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.sync_picker();
         let p = self.appearance.colors();
         let status = status_of(&self.view);
@@ -1641,7 +1649,7 @@ impl Render for LinkInterface {
                             }),
                     )
                     .child(
-                        div()
+                        { let list = div()
                             .id("application-list")
                             .min_h(px(52.))
                             .max_h(px(340.))
@@ -1660,7 +1668,10 @@ impl Render for LinkInterface {
                                     },
                                 ))
                             })
-                            .test_support(),
+                            .test_support();
+                        #[cfg(feature = "perf-harness")]
+                        let list = list.track_scroll(&self.benchmark_scroll);
+                        list },
                     ),
             );
         }
@@ -1779,7 +1790,7 @@ pub fn run(
             hidden_since: start_hidden.then(std::time::Instant::now),
             autostart: beacn_linx_core::autostart::enabled(),
             #[cfg(all(feature = "status-tray", target_os = "linux"))]
-            tray: beacn_linx_core::tray::Tray::spawn(),
+            tray: Some(beacn_linx_core::tray::Tray::spawn()),
             instance,
             updates: crate::updates::Updates::load(),
             update_unseen: false,
@@ -1789,7 +1800,7 @@ pub fn run(
             map_minimal: false,
             map_light: std::env::var("VK_DRIVER_FILES").is_ok_and(|f| f.contains("lvp_icd")),
             map_close_requested: false,
-            hotkey: crate::hotkey::Hotkey::spawn(),
+            hotkey: Some(crate::hotkey::Hotkey::spawn()),
         });
         cx.on_app_quit(|cx| {
             LinkCore::stop(cx);
@@ -1845,6 +1856,211 @@ pub fn run(
     });
 }
 
+/// Entry point used only by the feature-gated `--benchmark` CLI.
+#[cfg(feature = "perf-harness")]
+pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<(), String> {
+    crate::perf_harness::require_private_session()?;
+    if !["map-idle", "map-active", "list-scroll", "drag", "repeated-open-close"].contains(&scene.as_str()) {
+        return Err(format!("unknown benchmark scene: {scene}"));
+    }
+    if !(5..=600).contains(&seconds) {
+        return Err("benchmark duration must be 5..600 seconds".into());
+    }
+    let active = scene != "map-idle";
+    let initial = beacn_linx_core::link::synthetic_fixture(app_count, active);
+    crate::shutdown::install();
+    application().with_assets(crate::ui::Assets).run(move |cx| {
+        init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+        cx.set_quit_mode(QuitMode::Explicit);
+        cx.set_global(LinkCore {
+            worker: LinkWorker::synthetic(initial),
+            login_args: Vec::new(),
+            hidden_since: None,
+            autostart: false,
+            #[cfg(all(feature = "status-tray", target_os = "linux"))]
+            tray: None,
+            instance: None,
+            updates: crate::updates::Updates::isolated(),
+            update_unseen: false,
+            hidden_outputs: Default::default(),
+            console_window: None,
+            map_window: None,
+            map_minimal: false,
+            map_light: std::env::var("VK_DRIVER_FILES").is_ok_and(|f| f.contains("lvp_icd")),
+            map_close_requested: false,
+            hotkey: None,
+        });
+        cx.on_app_quit(|cx| {
+            LinkCore::stop(cx);
+            async {}
+        }).detach();
+        match scene.as_str() {
+            "map-idle" | "map-active" | "drag" => crate::sound_map::toggle(None, cx),
+            "list-scroll" | "repeated-open-close" => open_console(cx),
+            _ => unreachable!(),
+        }
+        if scene == "list-scroll" {
+            if let Some(handle) = cx.global::<LinkCore>().console_window.and_then(|h| h.downcast::<base::Root>()) {
+                if let Ok(view) = handle.update(cx, |root, _, _| root.view().clone().downcast::<LinkInterface>().ok()) {
+                    if let Some(view) = view {
+                        view.update(cx, |ui, cx| { ui.catalog_open = true; ui.channel = 1; cx.notify(); });
+                    }
+                }
+            }
+        }
+        cx.spawn(async move |cx| {
+            let start = std::time::Instant::now();
+            let mut sampled = false;
+            let mut ui_start = 0;
+            let mut map_start = 0;
+            let mut frame_before = None;
+            #[cfg(feature = "gpui-fast")]
+            let mut layout_nodes_before = None;
+            let mut last_action = std::time::Instant::now();
+            let mut scroll_step = 0u64;
+            let mut scroll_forward = 0u64;
+            let mut scroll_backward = 0u64;
+            let mut max_scroll_px = 0.0f32;
+            eprintln!("BENCH_READY scene={scene} pid={}", std::process::id());
+            loop {
+                cx.background_executor().timer(Duration::from_millis(80)).await;
+                let elapsed = start.elapsed();
+                let finish = elapsed >= Duration::from_secs(seconds + 3)
+                    && (scene != "list-scroll" || scroll_step % 16 == 0);
+                let _ = cx.update(|cx| {
+                    if !sampled && elapsed >= Duration::from_secs(3) {
+                        (ui_start, map_start) = crate::perf_harness::counter_snapshot();
+                        let handle = cx.global::<LinkCore>().map_window.or(cx.global::<LinkCore>().console_window);
+                        if let Some(handle) = handle {
+                            let _ = handle.update(cx, |_, window, _| {
+                                frame_before = Some(window.frame_duration_snapshot());
+                                #[cfg(feature = "gpui-fast")]
+                                {
+                                    window.reset_layout_stats();
+                                    layout_nodes_before = Some(window.layout_node_count());
+                                }
+                            });
+                        }
+                        sampled = true;
+                    }
+                    if elapsed >= Duration::from_secs(3) && !finish {
+                        match scene.as_str() {
+                            "drag" if last_action.elapsed() >= Duration::from_millis(700) => {
+                                let handle = cx.global::<LinkCore>().map_window.and_then(|h| h.downcast::<crate::sound_map::SoundMap>());
+                                if let Some(handle) = handle {
+                                    let points = handle.update(cx, |map, _, cx| map.benchmark_drag_points(cx));
+                                    if let Ok(Some((start, end))) = points {
+                                        // Dispatch outside the entity borrow: its handlers update the map.
+                                        let _ = AnyWindowHandle::from(handle).update(cx, |_, window, cx| {
+                                            window.dispatch_event(PlatformInput::MouseDown(MouseDownEvent { button: MouseButton::Left, position: start, click_count: 1, ..Default::default() }), cx);
+                                            window.dispatch_event(PlatformInput::MouseMove(MouseMoveEvent { position: end, pressed_button: Some(MouseButton::Left), ..Default::default() }), cx);
+                                            window.dispatch_event(PlatformInput::MouseUp(MouseUpEvent { button: MouseButton::Left, position: end, click_count: 1, ..Default::default() }), cx);
+                                        });
+                                    }
+                                }
+                                last_action = std::time::Instant::now();
+                            }
+                            "list-scroll" if last_action.elapsed() >= Duration::from_millis(180) => {
+                                let handle = cx.global::<LinkCore>().console_window;
+                                if let Some(handle) = handle {
+                                    let forward = scroll_step % 16 < 8;
+                                    let lines = if forward { -6.0 } else { 6.0 };
+                                    let _ = handle.update(cx, |_, window, cx| {
+                                        window.scroll(SharedString::from("application-list"), ScrollDelta::Pixels(point(px(0.), px(lines * 20.))), cx);
+                                    });
+                                }
+                                if let Some(handle) = cx.global::<LinkCore>().console_window.and_then(|h| h.downcast::<base::Root>()) {
+                                    let _ = handle.update(cx, |root, _, cx| {
+                                        if let Ok(ui) = root.view().clone().downcast::<LinkInterface>() {
+                                            max_scroll_px = max_scroll_px.max(f32::from(ui.read(cx).benchmark_scroll.offset().y).abs());
+                                        }
+                                    });
+                                }
+                                if scroll_step % 16 < 8 { scroll_forward += 1; } else { scroll_backward += 1; }
+                                scroll_step += 1;
+                                last_action = std::time::Instant::now();
+                            }
+                            "repeated-open-close" if last_action.elapsed() >= Duration::from_millis(1400) => {
+                                crate::sound_map::toggle(None, cx);
+                                last_action = std::time::Instant::now();
+                            }
+                            _ => {}
+                        }
+                    }
+                    if finish {
+                        let (ui_end, map_end) = crate::perf_harness::counter_snapshot();
+                        let view = cx.global::<LinkCore>().worker.view();
+                        let mut result = serde_json::json!({
+                            "scene": scene,
+                            "light": cx.global::<LinkCore>().map_light,
+                            "elapsed_s": elapsed.as_secs_f64(),
+                            "sample_s": seconds,
+                            "apps": view.apps.len(),
+                            "outputs": view.outputs.len(),
+                            "ui_renders": ui_end.saturating_sub(ui_start),
+                            "map_renders": map_end.saturating_sub(map_start),
+                            "scroll_forward": scroll_forward,
+                            "scroll_backward": scroll_backward,
+                            "scroll_reversed": scroll_forward > 0 && scroll_backward > 0 && max_scroll_px > 20.,
+                            "max_scroll_px": max_scroll_px,
+                            "backend": if cfg!(feature = "gpui-fast") { "fast-patched" } else { "default" },
+                            "phase": format!("{:?}", view.phase),
+                        });
+                        let handle = cx.global::<LinkCore>().map_window.or(cx.global::<LinkCore>().console_window);
+                        if let Some(handle) = handle {
+                            if let Ok(frame) = handle.update(cx, |_, window, _| {
+                                let mut end = window.frame_duration_snapshot();
+                                if let Some(before) = frame_before.as_ref() {
+                                    let _ = end.draw_duration_histogram.subtract(&before.draw_duration_histogram);
+                                    let _ = end.present_interval_histogram.subtract(&before.present_interval_histogram);
+                                }
+                                let draw = &end.draw_duration_histogram;
+                                let present = &end.present_interval_histogram;
+                                let value = serde_json::json!({
+                                    "frames": draw.len(),
+                                    "width": f32::from(window.viewport_size().width),
+                                    "height": f32::from(window.viewport_size().height),
+                                    "draw_p95_ms": if draw.is_empty() { serde_json::Value::Null } else { serde_json::json!(draw.value_at_quantile(0.95) as f64 / 1e6) },
+                                    "present_p50_ms": if present.is_empty() { serde_json::Value::Null } else { serde_json::json!(present.value_at_quantile(0.5) as f64 / 1e6) },
+                                    "gpu": format!("{:?}", window.gpu_specs()),
+                                });
+                                #[cfg(feature = "gpui-fast")]
+                                {
+                                    let stats = window.layout_stats();
+                                    let mut value = value;
+                                    value["layout_nodes_at_sample"] = serde_json::json!(layout_nodes_before);
+                                    value["layout_nodes_at_end"] = serde_json::json!(window.layout_node_count());
+                                    value["layout_nodes_created"] = serde_json::json!(stats.nodes_created);
+                                    value["layout_nodes_reused"] = serde_json::json!(stats.nodes_reused);
+                                    value["layout_nodes_freed"] = serde_json::json!(stats.nodes_freed);
+                                    value["measurements_kept"] = serde_json::json!(stats.measurements_kept);
+                                    value["measurements_replayed"] = serde_json::json!(stats.measurements_replayed);
+                                    value["measure_calls"] = serde_json::json!(stats.measure_calls);
+                                    value["layer_frames_composited"] = serde_json::json!(stats.layer_frames_composited);
+                                    value["layer_frames_repainted"] = serde_json::json!(stats.layer_frames_repainted);
+                                    value["views_reused"] = serde_json::json!(stats.views_reused);
+                                    value["views_built"] = serde_json::json!(stats.views_built);
+                                    value
+                                }
+                                #[cfg(not(feature = "gpui-fast"))]
+                                { value }
+                            }) {
+                                result["render_stats"] = frame;
+                            }
+                        }
+                        eprintln!("BENCH_RESULT {result}");
+                        LinkCore::stop(cx);
+                        cx.quit();
+                    }
+                });
+                if finish { break; }
+            }
+        }).detach();
+    });
+    Ok(())
+}
+
 /// Window close: true lets the window close (LinX stays in the tray);
 /// without a tray the window is minimized instead so routing continues.
 pub(crate) fn close_requested(window: &mut Window, cx: &mut App) -> bool {
@@ -1858,7 +2074,7 @@ pub(crate) fn close_requested(window: &mut Window, cx: &mut App) -> bool {
 fn tray_available(cx: &App) -> bool {
     #[cfg(all(feature = "status-tray", target_os = "linux"))]
     {
-        cx.global::<LinkCore>().tray.available() == Some(true)
+        cx.global::<LinkCore>().tray.as_ref().and_then(|tray| tray.available()) == Some(true)
     }
     #[cfg(not(all(feature = "status-tray", target_os = "linux")))]
     {
@@ -1876,7 +2092,7 @@ fn reveal_if_no_tray(cx: &mut App) {
     let tray = {
         #[cfg(all(feature = "status-tray", target_os = "linux"))]
         {
-            cx.global::<LinkCore>().tray.available()
+            cx.global::<LinkCore>().tray.as_ref().and_then(|tray| tray.available())
         }
         #[cfg(not(all(feature = "status-tray", target_os = "linux")))]
         {
@@ -1915,7 +2131,7 @@ fn tray_tick(cx: &mut App) -> bool {
             crate::sound_map::toggle(token.clone(), cx);
         }
     }
-    if cx.global::<LinkCore>().hotkey.take() && cx.global::<LinkCore>().worker.view().phase == Phase::Running {
+    if cx.global::<LinkCore>().hotkey.as_ref().is_some_and(crate::hotkey::Hotkey::take) && cx.global::<LinkCore>().worker.view().phase == Phase::Running {
         crate::sound_map::toggle(None, cx);
     }
     if let Some(token) = requests.iter().find_map(|r| match r {
@@ -1923,7 +2139,7 @@ fn tray_tick(cx: &mut App) -> bool {
         _ => None,
     }) {
         if let Some(token) = token {
-            gpui_linux::set_pending_activation_token(token);
+            crate::platform_patch::set_pending_activation_token(token);
         }
         open_console(cx);
     }
@@ -1932,8 +2148,9 @@ fn tray_tick(cx: &mut App) -> bool {
         use beacn_linx_core::tray;
         let core = cx.global::<LinkCore>();
         let view = core.worker.view();
-        core.tray.update(status_of(&view), view.phase == Phase::Running);
-        core.tray.set_outputs(
+        let Some(tray) = core.tray.as_ref() else { return false };
+        tray.update(status_of(&view), view.phase == Phase::Running);
+        tray.set_outputs(
             view.outputs
                 .iter()
                 .filter(|o| {
@@ -1944,12 +2161,12 @@ fn tray_tick(cx: &mut App) -> bool {
                 .collect(),
             view.default_output.clone(),
         );
-        let actions = core.tray.actions();
+        let actions = tray.actions();
         if actions & tray::STOP != 0 {
             let _ = core.worker.send(LinkCommand::Pause);
         }
         if actions & tray::OUTPUT != 0 {
-            if let Some(name) = core.tray.take_output() {
+            if let Some(name) = tray.take_output() {
                 let _ = core.worker.send(LinkCommand::DefaultOutput(name));
             }
         }
@@ -1962,14 +2179,14 @@ fn tray_tick(cx: &mut App) -> bool {
         if actions & tray::SHOW != 0 {
             // Wayland: raise with the click's activation token, not just
             // request attention.
-            if let Some(token) = cx.global::<LinkCore>().tray.take_activation_token() {
-                gpui_linux::set_pending_activation_token(token);
+            if let Some(token) = cx.global::<LinkCore>().tray.as_ref().and_then(|t| t.take_activation_token()) {
+                crate::platform_patch::set_pending_activation_token(token);
             }
             open_console(cx);
         }
         // The tray host went away while the window was closed: quit rather
         // than keep running invisibly.
-        if cx.windows().is_empty() && cx.global::<LinkCore>().tray.available() == Some(false) {
+        if cx.windows().is_empty() && cx.global::<LinkCore>().tray.as_ref().and_then(|t| t.available()) == Some(false) {
             return true;
         }
     }

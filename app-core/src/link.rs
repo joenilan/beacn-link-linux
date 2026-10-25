@@ -100,6 +100,39 @@ pub struct OutputChoice {
     pub name: String,
     pub description: String,
 }
+
+#[cfg(feature = "perf-harness")]
+pub fn synthetic_fixture(app_count: usize, active: bool) -> LinkView {
+    let apps = (0..app_count.clamp(16, 64)).map(|i| LinkApp {
+        key: format!("benchmark-app-{i:02}"),
+        name: format!("Benchmark Application {i:02}"),
+        channel: (i % 5) as u8,
+        remembered: Some((i % 4 + 1) as u8),
+        pinned: None,
+        running: active,
+        streams: if active { 1 } else { 0 },
+        icon: "applications-multimedia".into(),
+        binary: format!("benchmark-app-{i:02}"),
+        volume: Some(1000),
+        mute: false,
+    }).collect();
+    let outputs = (0..6).map(|i| OutputChoice {
+        name: format!("benchmark-output-{i}"),
+        description: format!("Benchmark output {}", i + 1),
+    }).collect();
+    LinkView {
+        phase: Phase::Running,
+        auto_connect: false,
+        studio: true,
+        audio_ready: true,
+        host: true,
+        apps,
+        outputs,
+        default_output: Some("benchmark-output-0".into()),
+        ..Default::default()
+    }
+}
+
 impl LinkView {
     pub fn apps_on(&self, channel: u8) -> impl Iterator<Item = &LinkApp> {
         self.apps.iter().filter(move |a| a.channel == channel)
@@ -388,6 +421,18 @@ impl LinkWorker {
             thread: Some(thread),
         }
     }
+    /// In-memory Link view for the opt-in private UI benchmark. It never
+    /// constructs LinkService or reads/writes LinX settings.
+    #[cfg(feature = "perf-harness")]
+    pub fn synthetic(initial: LinkView) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<LinkCommand>(16);
+        let latest = Arc::new(Mutex::new(initial));
+        let stop = Arc::new(AtomicBool::new(false));
+        let view = latest.clone();
+        let ending = stop.clone();
+        let thread = thread::spawn(move || synthetic_run(rx, view, ending));
+        Self { tx, latest, stop, thread: Some(thread) }
+    }
     pub fn view(&self) -> LinkView {
         self.latest.lock().map(|v| v.clone()).unwrap_or_default()
     }
@@ -402,6 +447,61 @@ impl LinkWorker {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(feature = "perf-harness")]
+fn synthetic_run(
+    rx: mpsc::Receiver<LinkCommand>,
+    latest: Arc<Mutex<LinkView>>,
+    ending: Arc<AtomicBool>,
+) {
+    while !ending.load(Ordering::Acquire) {
+        let Ok(command) = rx.recv_timeout(Duration::from_millis(100)) else { continue };
+        let Ok(mut view) = latest.lock() else { continue };
+        match command {
+            LinkCommand::Connect => { view.phase = Phase::Running; view.message = None; }
+            LinkCommand::Pause => { view.phase = Phase::Paused; }
+            LinkCommand::Assign(key, channel) => {
+                if let Some(app) = view.apps.iter_mut().find(|app| app.key == key) {
+                    app.channel = channel;
+                    app.remembered = (channel > 0).then_some(channel);
+                }
+            }
+            LinkCommand::AutoConnect(value) => view.auto_connect = value,
+            LinkCommand::DefaultOutput(name) => view.default_output = Some(name),
+            LinkCommand::Place(key, target) => {
+                if let Some(app) = view.apps.iter_mut().find(|app| app.key == key) {
+                    app.pinned = target;
+                }
+            }
+            LinkCommand::Level { channel, volume, mute } => {
+                if let Some(level) = channel.checked_sub(1).and_then(|i| view.levels.get_mut(i as usize)) {
+                    if let Some(volume) = volume { level.volume = volume; level.known = true; }
+                    if let Some(mute) = mute { level.mute = mute; level.known = true; }
+                }
+            }
+            LinkCommand::PlaceAll(target) => {
+                for app in &mut view.apps {
+                    app.pinned = target.clone();
+                    if let Some(Target::Channel(channel)) = target { app.channel = channel; }
+                    if target.is_none() { app.channel = 0; }
+                }
+            }
+            LinkCommand::AppLevel { key, volume, mute } => {
+                if let Some(app) = view.apps.iter_mut().find(|app| app.key == key) {
+                    if let Some(volume) = volume { app.volume = Some((volume.clamp(0.0, 1.5) * 1000.0) as u16); }
+                    if let Some(mute) = mute { app.mute = mute; }
+                }
+            }
+            LinkCommand::Restore { key, pinned, remembered } => {
+                if let Some(app) = view.apps.iter_mut().find(|app| app.key == key) {
+                    app.pinned = pinned;
+                    app.remembered = remembered;
+                    app.channel = remembered.unwrap_or(0);
+                }
+            }
         }
     }
 }
