@@ -58,7 +58,7 @@ pub(crate) struct LinkCore {
     /// Sound outputs hidden from the Sound output panel and tray menu.
     pub(crate) hidden_outputs: std::collections::BTreeSet<String>,
     /// The console window, once opened.
-    console_window: Option<AnyWindowHandle>,
+    pub(crate) console_window: Option<AnyWindowHandle>,
     /// The Sound map overlay, while open.
     pub(crate) map_window: Option<AnyWindowHandle>,
     /// The Sound map shows lanes instead of orbits.
@@ -106,7 +106,7 @@ pub struct LinkInterface {
     /// Channel the picker order was built for.
     picker_for: Option<u8>,
     #[cfg(feature = "perf-harness")]
-    benchmark_scroll: ScrollHandle,
+    pub(crate) benchmark_scroll: ScrollHandle,
     pub(crate) appearance: crate::appearance::Appearance,
     pub(crate) feedback: Option<String>,
     meters: [ChannelMeter; 4],
@@ -1155,7 +1155,7 @@ impl Render for LinkInterface {
                                 .text_color(rgb(0x1b1408))
                                 .text_size(px(9.))
                                 .font_weight(FontWeight::BOLD)
-                                .child("DEV")
+                                .child(if cfg!(feature = "fast-memory-review") { "DEV · FAST MEMORY" } else { "DEV" })
                                 .test_support(),
                         )
                     })
@@ -1679,7 +1679,7 @@ impl Render for LinkInterface {
     }
 }
 
-fn open_console(cx: &mut App) {
+pub(crate) fn open_console(cx: &mut App) {
     if let Some(window) = cx.global::<LinkCore>().console_window {
         if cx.windows().contains(&window) {
             cx.activate(true);
@@ -1703,7 +1703,7 @@ fn open_console(cx: &mut App) {
                 // LinX draws its own title bar: drag the header to move,
                 // its own minimize/close buttons, edges to resize.
                 titlebar: Some(TitlebarOptions {
-                    title: Some(if crate::updates::dev_build() { "LinX Dev" } else { "LinX" }.into()),
+                    title: Some(if crate::updates::dev_build() { if cfg!(feature = "fast-memory-review") { "LinX Dev · Fast Memory Test" } else { "LinX Dev" } } else { "LinX" }.into()),
                     appears_transparent: true,
                     ..Default::default()
                 }),
@@ -1719,6 +1719,30 @@ fn open_console(cx: &mut App) {
         .expect("open LinX window");
     cx.global_mut::<LinkCore>().console_window = Some(handle.into());
     cx.activate(true);
+}
+
+/// Put the synthetic console in the same real picker state as list-scroll.
+#[cfg(feature = "perf-harness")]
+pub(crate) fn memory_probe_picker(cx: &mut App, direction: Option<f32>) -> Option<f32> {
+    let handle = cx.global::<LinkCore>().console_window?.downcast::<base::Root>()?;
+    let view = handle.update(cx, |root, _, _| root.view().clone().downcast::<LinkInterface>().ok()).ok()??;
+    if let Some(lines) = direction {
+        let any = AnyWindowHandle::from(handle);
+        let _ = any.update(cx, |_, window, cx| {
+            window.scroll(
+                SharedString::from("application-list"),
+                ScrollDelta::Pixels(point(px(0.), px(lines * 20.))),
+                cx,
+            );
+        });
+    } else {
+        view.update(cx, |ui, cx| {
+            ui.catalog_open = true;
+            ui.channel = 1;
+            cx.notify();
+        });
+    }
+    Some(f32::from(view.read(cx).benchmark_scroll.offset().y))
 }
 
 /// Like `gpui_kit::open_window`, but the root surface stays transparent: the
@@ -1860,14 +1884,20 @@ pub fn run(
 #[cfg(feature = "perf-harness")]
 pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<(), String> {
     crate::perf_harness::require_private_session()?;
-    if !["map-idle", "map-active", "list-scroll", "drag", "repeated-open-close"].contains(&scene.as_str()) {
+    if !["map-idle", "map-active", "list-scroll", "drag", "repeated-open-close", "memory-cycle"].contains(&scene.as_str()) {
         return Err(format!("unknown benchmark scene: {scene}"));
     }
     if !(5..=600).contains(&seconds) {
         return Err("benchmark duration must be 5..600 seconds".into());
     }
     let active = scene != "map-idle";
-    let initial = beacn_linx_core::link::synthetic_fixture(app_count, active);
+    let mut initial = beacn_linx_core::link::synthetic_fixture(app_count, active);
+    if scene == "memory-cycle" {
+        if let Ok(level) = std::env::var("LINX_MEMORY_APP_VOLUME") {
+            let level = level.parse::<u16>().unwrap_or(1000).min(1000);
+            for app in &mut initial.apps { app.volume = Some(level); }
+        }
+    }
     crate::shutdown::install();
     application().with_assets(crate::ui::Assets).run(move |cx| {
         init(cx);
@@ -1895,6 +1925,10 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
             LinkCore::stop(cx);
             async {}
         }).detach();
+        if scene == "memory-cycle" {
+            crate::path_memory_probe::start(cx);
+            return;
+        }
         match scene.as_str() {
             "map-idle" | "map-active" | "drag" => crate::sound_map::toggle(None, cx),
             "list-scroll" | "repeated-open-close" => open_console(cx),

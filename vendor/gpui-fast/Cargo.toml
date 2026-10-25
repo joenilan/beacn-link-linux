@@ -48,6 +48,7 @@ repository = "https://github.com/longbridge/gpui-fast"
 resolver = "2"
 
 [features]
+linx-path-probe = []
 bench = ["bench-support"]
 bench-support = [
     "profiler",

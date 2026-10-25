@@ -427,3 +427,6 @@ pub struct GpuSpecs {
     /// Further information about the driver, as reported by Vulkan.
     pub driver_info: String,
 }
+
+#[cfg(feature = "linx-path-probe")]
+pub use fast::path_cache::probe as path_cache_probe;

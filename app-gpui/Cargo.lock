@@ -578,6 +578,7 @@ dependencies = [
  "beacn-link-protocol",
  "beacn-linx-core",
  "futures-util",
+ "gpui-fast",
  "gpui-fast-linux",
  "gpui-kit",
  "gpui-pre-linux",

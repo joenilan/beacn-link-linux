@@ -4,8 +4,10 @@ mod meter;
 mod shutdown;
 #[cfg(target_os = "linux")]
 mod platform_patch;
-#[cfg(feature = "perf-harness")]
+#[cfg(any(feature = "perf-harness", all(test, feature = "gpui-fast")))]
 mod perf_harness;
+#[cfg(all(feature = "perf-harness", feature = "link", target_os = "linux"))]
+mod path_memory_probe;
 #[cfg(all(feature = "native-control", target_os = "linux"))]
 pub mod control;
 #[cfg(all(feature = "native-control", target_os = "linux"))]

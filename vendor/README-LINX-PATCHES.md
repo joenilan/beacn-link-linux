@@ -34,3 +34,5 @@ now with WAYLAND_DEBUG: a tray click activates with KDE's own token.
   so the desktop shows through the corners as on Windows.
 
 Experimental backend: `gpui-fast` 0.1.10 carries only Jawjack's inactive list-node budget (see `gpui-fast/LINX_PATCH.md`). `gpui-fast-linux` 0.1.10 carries the corresponding activation-token and standard background-blur patches ported in Wavelane. Select that platform's patch API when Fast owns the windows; GPUI Kit 0.8.0 remains on its default backend unless the app feature `gpui-fast` is enabled.
+
+The experimental Fast backend also includes an 8 MiB two-generation tessellated-path payload limit ported from Wavelane; see `gpui-fast/LINX_PATCH.md`. The limit excludes bookkeeping and allocations still owned by rendering scenes. Its diagnostic policy override/counters are enabled only by `perf-harness`; `fast-memory-review` is an ordinary DEV build with a distinct badge and title.

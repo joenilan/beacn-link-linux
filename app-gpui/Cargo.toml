@@ -7,8 +7,9 @@ publish = false
 license = "GPL-3.0-only"
 
 [features]
-gpui-fast = ["gpui-kit/gpui-fast", "dep:linx-fast-linux"]
-perf-harness = ["link", "native-control", "gpui-kit/profiler", "beacn-linx-core/perf-harness"]
+fast-memory-review = ["gpui-fast"]
+gpui-fast = ["gpui-kit/gpui-fast", "dep:linx-fast-linux", "dep:linx-fast"]
+perf-harness = ["link", "native-control", "gpui-kit/profiler", "beacn-linx-core/perf-harness", "linx-fast?/linx-path-probe"]
 default = ["native-catalog", "status-tray"]
 studio = ["native-catalog", "beacn-linx-core/desktop-session-test", "link"]
 link = ["native-catalog", "beacn-linx-core/link"]
@@ -43,6 +44,7 @@ debug = 1
 # reaches its LinX patch API (crate name gpui_linux).
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui-pre-linux = "=0.3.9"
+linx-fast = { package = "gpui-fast", version = "=0.1.10", optional = true, default-features = false }
 linx-fast-linux = { package = "gpui-fast-linux", version = "=0.1.10", optional = true }
 # The Sound map's system-wide shortcut (Global Shortcuts portal).
 ashpd = { version = "=0.13.13", default-features = false, features = ["global_shortcuts", "async-io"] }

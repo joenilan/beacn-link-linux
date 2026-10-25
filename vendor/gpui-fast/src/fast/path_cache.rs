@@ -22,6 +22,8 @@ use crate::{Bounds, Path, PathBuilder, PathStyle, Pixels, Point, point, px};
 
 /// How many shapes are kept before the least recently used half is let go.
 const KEPT: usize = 2048;
+/// Maximum retained key/vertex payload; bookkeeping is additional.
+const KEPT_BYTES: usize = 8 * 1024 * 1024;
 
 thread_local! {
     static KEPT_PATHS: RefCell<KeptPaths> = RefCell::new(KeptPaths::default());
@@ -33,26 +35,70 @@ thread_local! {
 struct KeptPaths {
     recent: FxHashMap<Vec<u32>, Rc<Path<Pixels>>>,
     older: FxHashMap<Vec<u32>, Rc<Path<Pixels>>>,
+    recent_bytes: usize,
+    older_bytes: usize,
+    #[cfg(feature = "linx-path-probe")]
+    hits: usize,
+    #[cfg(feature = "linx-path-probe")]
+    misses: usize,
 }
 
 impl KeptPaths {
     fn get(&mut self, key: &[u32]) -> Option<Rc<Path<Pixels>>> {
         if let Some(path) = self.recent.get(key) {
+            #[cfg(feature = "linx-path-probe")]
+            { self.hits += 1; }
             return Some(path.clone());
         }
-        let (key, path) = self.older.remove_entry(key)?;
+        let Some((key, path)) = self.older.remove_entry(key) else {
+            #[cfg(feature = "linx-path-probe")]
+            { self.misses += 1; }
+            return None;
+        };
+        #[cfg(feature = "linx-path-probe")]
+        { self.hits += 1; }
+        self.older_bytes -= entry_bytes(&key, &path);
         self.insert(key, path.clone());
         Some(path)
     }
 
     fn insert(&mut self, key: Vec<u32>, path: Rc<Path<Pixels>>) {
-        if self.recent.len() >= KEPT / 2 {
+        let bytes = entry_bytes(&key, &path);
+        let budget = byte_budget();
+        if budget > 0 && bytes > budget / 2 { return; }
+        if self.recent.len() >= KEPT / 2 || (budget > 0 && self.recent_bytes + bytes > budget / 2) {
             self.older = std::mem::take(&mut self.recent);
+            self.older_bytes = self.recent_bytes;
+            self.recent_bytes = 0;
         }
+        self.recent_bytes += bytes;
+        debug_assert!(!self.recent.contains_key(&key));
         self.recent.insert(key, path);
     }
+
 }
 
+fn byte_budget() -> usize {
+    #[cfg(feature = "linx-path-probe")]
+    {
+        static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *BUDGET.get_or_init(|| std::env::var("LINX_PATH_CACHE_BYTES")
+            .ok().and_then(|value| value.parse().ok()).unwrap_or(KEPT_BYTES))
+    }
+    #[cfg(not(feature = "linx-path-probe"))]
+    { KEPT_BYTES }
+}
+
+/// Diagnostic-only current-thread payload and reuse counters.
+#[cfg(feature = "linx-path-probe")]
+pub fn probe() -> [usize; 4] {
+    KEPT_PATHS.with_borrow(|cache| [cache.recent.len() + cache.older.len(),
+        cache.recent_bytes + cache.older_bytes, cache.hits, cache.misses])
+}
+
+fn entry_bytes(key: &Vec<u32>, path: &Path<Pixels>) -> usize {
+    key.capacity()*size_of::<u32>() + path.vertices.capacity()*size_of::<crate::PathVertex<Pixels>>() + size_of::<Path<Pixels>>()
+}
 /// Builds `builder` as [`PathBuilder::build`] does, from triangles kept from
 /// an earlier path of the same shape where there is one.
 #[inline]
