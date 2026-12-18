@@ -119,9 +119,11 @@ pub struct LinkInterface {
     /// The Sound output panel shows every output with hide/show buttons.
     pub(crate) outputs_edit: bool,
     pub(crate) catalog_open: bool,
-    /// The overlay panel currently open for its fade-in (see OVERLAY_FADE).
-    open_overlay: Option<u8>,
+    /// Overlay panel currently drawn, kept through its fade-out (see
+    /// OVERLAY_FADE), and when that fade started and when the panel opened.
+    shown_overlay: Option<u8>,
     overlay_opened: Option<Instant>,
+    overlay_closing: Option<Instant>,
     /// Rows of the open application picker, in a fixed order: applications
     /// that start or stop playing while it is open never move a row.
     picker: Vec<LinkApp>,
@@ -200,8 +202,9 @@ impl LinkInterface {
             outputs_open: false,
             outputs_edit: false,
             catalog_open: false,
-            open_overlay: None,
+            shown_overlay: None,
             overlay_opened: None,
+            overlay_closing: None,
             picker: Vec::new(),
             picker_for: None,
             #[cfg(feature = "perf-harness")]
@@ -1759,7 +1762,7 @@ impl Render for LinkInterface {
             self.native_icon = Some(status);
         }
         let connected = matches!(self.view.phase, Phase::Running | Phase::Retrying | Phase::Starting);
-        let overlay = if self.settings {
+        let wanted_overlay = if self.settings {
             Some(1)
         } else if self.updates_open {
             Some(2)
@@ -1770,19 +1773,53 @@ impl Render for LinkInterface {
         } else {
             None
         };
-        if overlay != self.open_overlay {
-            self.open_overlay = overlay;
-            self.overlay_opened = overlay.map(|_| Instant::now());
+        match (wanted_overlay, self.shown_overlay) {
+            (Some(id), Some(shown)) if id == shown => {
+                // Reopened while fading out: carry on from the current opacity.
+                if let Some(closed_at) = self.overlay_closing.take() {
+                    let fade = OVERLAY_FADE.as_secs_f32();
+                    let t_out = (closed_at.elapsed().as_secs_f32() / fade).min(1.);
+                    let remaining = (1. - t_out).powi(2);
+                    let t_in = 1. - (1. - remaining).cbrt();
+                    self.overlay_opened = Some(
+                        Instant::now()
+                            .checked_sub(Duration::from_secs_f32(fade * t_in))
+                            .unwrap_or_else(Instant::now),
+                    );
+                }
+            }
+            (Some(id), _) => {
+                self.shown_overlay = Some(id);
+                self.overlay_opened = Some(Instant::now());
+                self.overlay_closing = None;
+            }
+            (None, Some(_)) => {
+                self.overlay_closing.get_or_insert_with(Instant::now);
+            }
+            (None, None) => {}
         }
-        let overlay_fade = match overlay.and(self.overlay_opened) {
-            Some(opened) => {
+        if self.overlay_closing.is_some_and(|at| at.elapsed() >= OVERLAY_FADE) {
+            self.shown_overlay = None;
+            self.overlay_opened = None;
+            self.overlay_closing = None;
+        }
+        let overlay_fade = match (self.shown_overlay, self.overlay_opened, self.overlay_closing) {
+            (Some(_), _, Some(at)) => {
+                // Closing: fade out promptly and settle smoothly to zero.
+                let t = (at.elapsed().as_secs_f32() / OVERLAY_FADE.as_secs_f32()).min(1.);
+                if t < 1. {
+                    window.request_animation_frame();
+                }
+                (1. - t).powi(2)
+            }
+            (Some(_), Some(opened), None) => {
                 let t = (opened.elapsed().as_secs_f32() / OVERLAY_FADE.as_secs_f32()).min(1.);
                 if t < 1. {
                     window.request_animation_frame();
                 }
                 1. - (1. - t).powi(3)
             }
-            None => 1.,
+            _ => 1.,
         };
         let narrow = f32::from(console_width(window)) < 700.;
         let mut bank = div()
@@ -2173,7 +2210,7 @@ impl Render for LinkInterface {
                             }))
                     }),
             );
-        if self.settings {
+        if self.shown_overlay == Some(1) {
             let w = f32::from(console_width(window));
             let h = f32::from(console_height(window));
             let panel_w = (w - 40.).min(560.).max(360.);
@@ -2193,12 +2230,12 @@ impl Render for LinkInterface {
                         .child(self.settings_panel(&p, cx, panel_w, max_h).opacity(overlay_fade)),
                 );
         }
-        if self.updates_open {
+        if self.shown_overlay == Some(2) {
             body = body
                 .child(self.scrim("updates-scrim", cx).opacity(overlay_fade))
                 .child(self.updates_panel(&p, cx).opacity(overlay_fade));
         }
-        if self.outputs_open {
+        if self.shown_overlay == Some(3) {
             body = body
                 .child(self.scrim("outputs-scrim", cx).opacity(overlay_fade))
                 .child(self.outputs_panel(&p, cx).opacity(overlay_fade));
@@ -2229,7 +2266,7 @@ impl Render for LinkInterface {
             );
         }
         body = body.children(resize_handles());
-        if self.catalog_open {
+        if self.shown_overlay == Some(4) {
             let apps = self.filtered_apps(cx);
             let empty = apps.is_empty();
             let filtering = !self.search.read(cx).value().is_empty();
@@ -2240,60 +2277,62 @@ impl Render for LinkInterface {
             } else {
                 format!("Send to {}", crate::console::link_name(pair))
             };
-            body = body.child(self.scrim("applications-scrim", cx)).child(
-                panel(&p)
-                    .id("applications-panel")
-                    .top(px(62.))
-                    .left(px(14.))
-                    .right(px(14.))
-                    .max_h(px(470.))
-                    .p_3()
-                    .gap_2()
-                    .child(panel_header(&title, "close-applications", &p, cx))
-                    .child(
-                        Input::new(&self.search)
-                            .id("search-input")
-                            .small()
-                            .cleanable(true)
-                            .prefix(gpui_kit::component::Icon::new(IconName::Search).small()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(rgb(p.muted))
-                            .child(if pair == 0 {
-                                "Choose each application's channel with 1–4, or Off for the desktop output."
-                            } else {
-                                "Click an application to send it to this channel."
-                            }),
-                    )
-                    .child(
-                        { let list = div()
-                            .id("application-list")
-                            .min_h(px(52.))
-                            .max_h(px(340.))
-                            .overflow_y_scroll()
-                            .bg(rgb(p.well))
-                            .rounded(px(6.))
-                            .children(rows)
-                            .when(empty, |el| {
-                                el.child(div().p_3().text_xs().text_color(rgb(p.muted)).child(
-                                    if self.view.phase != Phase::Running {
-                                        "Connect LinX to see applications."
-                                    } else if filtering {
-                                        "No matching applications."
-                                    } else {
-                                        "Play audio in an app to see it here."
-                                    },
-                                ))
-                            })
-                            .test_support();
-                        #[cfg(feature = "perf-harness")]
-                        let list = list.track_scroll(&self.benchmark_scroll);
-                        list },
-                    )
-                    .opacity(overlay_fade),
-            );
+            body = body
+                .child(self.scrim("applications-scrim", cx).opacity(overlay_fade))
+                .child(
+                    panel(&p)
+                        .id("applications-panel")
+                        .top(px(62.))
+                        .left(px(14.))
+                        .right(px(14.))
+                        .max_h(px(470.))
+                        .p_3()
+                        .gap_2()
+                        .child(panel_header(&title, "close-applications", &p, cx))
+                        .child(
+                            Input::new(&self.search)
+                                .id("search-input")
+                                .small()
+                                .cleanable(true)
+                                .prefix(gpui_kit::component::Icon::new(IconName::Search).small()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgb(p.muted))
+                                .child(if pair == 0 {
+                                    "Choose each application's channel with 1–4, or Off for the desktop output."
+                                } else {
+                                    "Click an application to send it to this channel."
+                                }),
+                        )
+                        .child(
+                            { let list = div()
+                                .id("application-list")
+                                .min_h(px(52.))
+                                .max_h(px(340.))
+                                .overflow_y_scroll()
+                                .bg(rgb(p.well))
+                                .rounded(px(6.))
+                                .children(rows)
+                                .when(empty, |el| {
+                                    el.child(div().p_3().text_xs().text_color(rgb(p.muted)).child(
+                                        if self.view.phase != Phase::Running {
+                                            "Connect LinX to see applications."
+                                        } else if filtering {
+                                            "No matching applications."
+                                        } else {
+                                            "Play audio in an app to see it here."
+                                        },
+                                    ))
+                                })
+                                .test_support();
+                            #[cfg(feature = "perf-harness")]
+                            let list = list.track_scroll(&self.benchmark_scroll);
+                            list },
+                        )
+                        .opacity(overlay_fade),
+                );
         }
         body
     }
