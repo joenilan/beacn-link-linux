@@ -113,6 +113,7 @@ impl ksni::Tray for Item {
                 label: "Sound map".into(),
                 enabled: self.view.running,
                 activate: Box::new(|item: &mut Self| {
+                    item.remember_click_token();
                     item.actions.fetch_or(MAP, Ordering::Release);
                 }),
                 ..Default::default()

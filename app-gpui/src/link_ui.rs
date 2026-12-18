@@ -74,6 +74,15 @@ pub(crate) struct LinkCore {
     pub(crate) map_light: bool,
     /// The open Sound map should fade out and close.
     pub(crate) map_close_requested: bool,
+    /// Opening/rendering timings for the private UI benchmark only.
+    #[cfg(feature = "perf-harness")]
+    pub(crate) map_open_started: Option<std::time::Instant>,
+    #[cfg(feature = "perf-harness")]
+    pub(crate) map_window_ready_ms: Option<f64>,
+    #[cfg(feature = "perf-harness")]
+    pub(crate) map_first_frame_ms: Option<f64>,
+    #[cfg(feature = "perf-harness")]
+    pub(crate) map_fade_done_ms: Option<f64>,
     /// The system-wide Sound map shortcut.
     hotkey: Option<crate::hotkey::Hotkey>,
 }
@@ -1847,6 +1856,14 @@ pub fn run(
             map_minimal: false,
             map_light: std::env::var("VK_DRIVER_FILES").is_ok_and(|f| f.contains("lvp_icd")),
             map_close_requested: false,
+            #[cfg(feature = "perf-harness")]
+            map_open_started: None,
+            #[cfg(feature = "perf-harness")]
+            map_window_ready_ms: None,
+            #[cfg(feature = "perf-harness")]
+            map_first_frame_ms: None,
+            #[cfg(feature = "perf-harness")]
+            map_fade_done_ms: None,
             hotkey: Some(crate::hotkey::Hotkey::spawn()),
         });
         cx.on_app_quit(|cx| {
@@ -1854,13 +1871,38 @@ pub fn run(
             async {}
         })
         .detach();
+        crate::app_icons::warm();
+        let presses = cx
+            .global_mut::<LinkCore>()
+            .hotkey
+            .as_mut()
+            .and_then(crate::hotkey::Hotkey::take_presses);
+        if let Some(mut presses) = presses {
+            use futures_util::StreamExt as _;
+            cx.spawn(async move |cx| {
+                while presses.next().await.is_some() {
+                    cx.update(|cx| {
+                        if let Some(hotkey) = cx.global::<LinkCore>().hotkey.as_ref() {
+                            let _ = hotkey.take();
+                        }
+                        if cx.global::<LinkCore>().worker.view_arc().phase == Phase::Running {
+                            crate::sound_map::toggle(None, cx);
+                        }
+                    });
+                }
+            })
+            .detach();
+        }
         cx.on_window_closed(|cx, _| {
             let open = cx.windows();
-            let core = cx.global_mut::<LinkCore>();
-            if core.map_window.is_some_and(|w| !open.contains(&w)) {
-                core.map_window = None;
-            }
-            if cx.windows().is_empty() && !tray_available(cx) {
+            let opening = {
+                let core = cx.global_mut::<LinkCore>();
+                if core.map_window.is_some_and(|w| !open.contains(&w)) {
+                    core.map_window = None;
+                }
+                core.console_opening || core.map_opening
+            };
+            if cx.windows().is_empty() && !opening && !tray_available(cx) {
                 LinkCore::stop(cx);
                 cx.quit();
             }
@@ -1946,6 +1988,14 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
             map_minimal: false,
             map_light: std::env::var("VK_DRIVER_FILES").is_ok_and(|f| f.contains("lvp_icd")),
             map_close_requested: false,
+            #[cfg(feature = "perf-harness")]
+            map_open_started: None,
+            #[cfg(feature = "perf-harness")]
+            map_window_ready_ms: None,
+            #[cfg(feature = "perf-harness")]
+            map_first_frame_ms: None,
+            #[cfg(feature = "perf-harness")]
+            map_fade_done_ms: None,
             hotkey: None,
         });
         cx.on_app_quit(|cx| {
@@ -1955,6 +2005,15 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
         if scene == "memory-cycle" {
             crate::path_memory_probe::start(cx);
             return;
+        }
+        crate::app_icons::warm();
+        {
+            let view = cx.global::<LinkCore>().worker.view_arc();
+            crate::app_icons::prefetch(
+                view.apps
+                    .iter()
+                    .map(|a| (a.icon.as_str(), a.binary.as_str(), a.name.as_str())),
+            );
         }
         match scene.as_str() {
             "map-idle" | "map-active" | "drag" => crate::sound_map::toggle(None, cx),
@@ -2070,6 +2129,15 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
                             "backend": if cfg!(feature = "gpui-fast") { "fast-patched" } else { "default" },
                             "phase": format!("{:?}", view.phase),
                         });
+                        #[cfg(feature = "perf-harness")]
+                        {
+                            let core = cx.global::<LinkCore>();
+                            result["map_open"] = serde_json::json!({
+                                "window_ms": core.map_window_ready_ms,
+                                "first_frame_ms": core.map_first_frame_ms,
+                                "fade_done_ms": core.map_fade_done_ms,
+                            });
+                        }
                         let handle = cx.global::<LinkCore>().map_window.or(cx.global::<LinkCore>().console_window);
                         if let Some(handle) = handle {
                             if let Ok(frame) = handle.update(cx, |_, window, _| {
@@ -2192,8 +2260,13 @@ fn tray_tick(cx: &mut App) -> bool {
             crate::sound_map::toggle(token.clone(), cx);
         }
     }
-    if cx.global::<LinkCore>().hotkey.as_ref().is_some_and(crate::hotkey::Hotkey::take) && cx.global::<LinkCore>().worker.view().phase == Phase::Running {
-        crate::sound_map::toggle(None, cx);
+    {
+        let view = cx.global::<LinkCore>().worker.view_arc();
+        crate::app_icons::prefetch(
+            view.apps
+                .iter()
+                .map(|a| (a.icon.as_str(), a.binary.as_str(), a.name.as_str())),
+        );
     }
     if let Some(token) = requests.iter().find_map(|r| match r {
         crate::single_instance::Request::Show(token) => Some(token.clone()),
@@ -2208,7 +2281,7 @@ fn tray_tick(cx: &mut App) -> bool {
     {
         use beacn_linx_core::tray;
         let core = cx.global::<LinkCore>();
-        let view = core.worker.view();
+        let view = core.worker.view_arc();
         let Some(tray) = core.tray.as_ref() else { return false };
         tray.update(status_of(&view), view.phase == Phase::Running);
         tray.set_outputs(
@@ -2235,7 +2308,12 @@ fn tray_tick(cx: &mut App) -> bool {
             return true;
         }
         if actions & tray::MAP != 0 {
-            crate::sound_map::toggle(None, cx);
+            let token = cx
+                .global::<LinkCore>()
+                .tray
+                .as_ref()
+                .and_then(|t| t.take_activation_token());
+            crate::sound_map::toggle(token, cx);
         }
         if actions & tray::SHOW != 0 {
             // Wayland: raise with the click's activation token, not just
@@ -2246,8 +2324,12 @@ fn tray_tick(cx: &mut App) -> bool {
             open_console(cx);
         }
         // The tray host went away while the window was closed: quit rather
-        // than keep running invisibly.
-        if cx.windows().is_empty() && cx.global::<LinkCore>().tray.as_ref().and_then(|t| t.available()) == Some(false) {
+        // than keep running invisibly. A window being opened asynchronously
+        // is not closed.
+        let opening = cx.global::<LinkCore>().console_opening || cx.global::<LinkCore>().map_opening;
+        if cx.windows().is_empty() && !opening
+            && cx.global::<LinkCore>().tray.as_ref().and_then(|t| t.available()) == Some(false)
+        {
             return true;
         }
     }

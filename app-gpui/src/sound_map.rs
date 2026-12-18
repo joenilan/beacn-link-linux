@@ -8,6 +8,8 @@ use beacn_linx_core::link::{LinkApp, LinkCommand, LinkView, Phase, Target};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The map is laid out on a 1280x800 plane, scaled to fit the screen.
@@ -20,10 +22,13 @@ const ORB: P = P(800., 725.);
 const LOOSE: (f32, f32, f32, f32) = (30., 130., 140., 640.);
 /// How long a move shows as made before PipeWire confirms it.
 const SETTLE: Duration = Duration::from_millis(2500);
-/// Fade in and out, like Plasma's own overlays.
-const FADE: Duration = Duration::from_millis(650);
-/// The fade with light drawing: few frames, as each one is costly there.
-const FADE_LIGHT: Duration = Duration::from_millis(150);
+/// Fade in quickly so the shortcut feels immediate; fade out gently, like
+/// Plasma's own overlays.
+const FADE_IN: Duration = Duration::from_millis(180);
+const FADE_OUT: Duration = Duration::from_millis(280);
+/// The fades with light drawing: fewer frames, as each one is costly there.
+const FADE_LIGHT_IN: Duration = Duration::from_millis(110);
+const FADE_LIGHT_OUT: Duration = Duration::from_millis(150);
 /// How dark the tint over the blurred desktop gets.
 const DIM: f32 = 0.32;
 /// The tint without blur (light drawing), a little darker to keep it calm.
@@ -104,8 +109,33 @@ struct Drag {
     moved: bool,
 }
 
+/// Geometry and resolved icons for the current view, rebuilt only when the
+/// view, devices, pending placements or view mode changes. Rendered frames
+/// and pointer/keyboard handlers share it instead of recomputing it.
+struct Layout {
+    zones: Vec<Zone>,
+    slots: BTreeMap<String, P>,
+    spots: BTreeMap<String, Spot>,
+    counts: BTreeMap<Spot, usize>,
+    icons: BTreeMap<String, Option<std::path::PathBuf>>,
+    /// Apps in reading order for the arrow keys.
+    order: Vec<String>,
+}
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            zones: Vec::new(),
+            slots: BTreeMap::new(),
+            spots: BTreeMap::new(),
+            counts: BTreeMap::new(),
+            icons: BTreeMap::new(),
+            order: Vec::new(),
+        }
+    }
+}
+
 pub struct SoundMap {
-    view: LinkView,
+    view: Arc<LinkView>,
     viewed: Instant,
     #[cfg(feature = "native-control")]
     rendered_frames: u64,
@@ -130,8 +160,9 @@ pub struct SoundMap {
     undo: Option<Undo>,
     /// The application the keyboard is on (arrow keys).
     focused: Option<String>,
-    /// Apps in reading order, for the arrow keys (from the last frame).
-    order: Vec<String>,
+    /// Cached geometry, icons and reading order for the current state.
+    layout: Rc<Layout>,
+    layout_dirty: bool,
     /// Volume just set by scrolling, shown until PipeWire echoes it.
     volume_edit: Option<(String, f32, Instant)>,
     /// Mute just toggled (middle click), shown until PipeWire echoes it.
@@ -197,7 +228,7 @@ impl SoundMap {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         Self {
-            view: cx.global::<LinkCore>().worker.view(),
+            view: cx.global::<LinkCore>().worker.view_arc(),
             viewed: Instant::now(),
             #[cfg(feature = "native-control")]
             rendered_frames: 0,
@@ -214,7 +245,8 @@ impl SoundMap {
             toast_undo: false,
             undo: None,
             focused: None,
-            order: Vec::new(),
+            layout: Rc::new(Layout::default()),
+            layout_dirty: true,
             volume_edit: None,
             mute_edit: None,
             levels: [0.; 4],
@@ -231,8 +263,9 @@ impl SoundMap {
 
     #[cfg(feature = "perf-harness")]
     pub(crate) fn benchmark_drag_points(&self, cx: &App) -> Option<(Point<Pixels>, Point<Pixels>)> {
+        let _ = cx;
         let app_at = *self.shown.values().next()?;
-        let zone = self.zones(cx).into_iter().find(|zone| zone.spot == Spot::Port(2))?;
+        let zone = self.layout.zones.iter().find(|zone| zone.spot == Spot::Port(2))?;
         let (scale, ox, oy) = self.frame;
         let at = |p: P| point(px(ox + p.0 * scale), px(oy + p.1 * scale));
         Some((at(app_at), at(zone.center())))
@@ -278,14 +311,16 @@ impl SoundMap {
 
     /// Devices on this PC shown on the map: not hidden, or in use, or all of
     /// them while editing. (node.name, description, hidden, in use)
-    fn devices(&self, cx: &App) -> Vec<(String, String, bool, bool)> {
+    fn devices(
+        &self,
+        cx: &App,
+        spots: &BTreeMap<String, Spot>,
+    ) -> Vec<(String, String, bool, bool)> {
         let hidden = &cx.global::<LinkCore>().hidden_outputs;
-        let mut used: BTreeSet<String> = self
-            .view
-            .apps
-            .iter()
-            .filter_map(|a| match self.spot_of(a) {
-                Spot::Device(d) => Some(d),
+        let mut used: BTreeSet<String> = spots
+            .values()
+            .filter_map(|spot| match spot {
+                Spot::Device(d) => Some(d.clone()),
                 _ => None,
             })
             .collect();
@@ -299,9 +334,9 @@ impl SoundMap {
             .collect()
     }
 
-    fn zones(&self, cx: &App) -> Vec<Zone> {
+    fn zones_for(&self, cx: &App, spots: &BTreeMap<String, Spot>) -> Vec<Zone> {
         let colors = self.channels();
-        let devices = self.devices(cx);
+        let devices = self.devices(cx, spots);
         let zone = |spot: Spot, shape: Shape, label: String, color: u32| Zone {
             spot,
             shape,
@@ -411,10 +446,14 @@ impl SoundMap {
     /// Slot centers for every application, by zone. Crowded zones pack
     /// tighter; a lane that still cannot hold them all leaves the rest out
     /// (shown as "+N more").
-    fn slots(&self, zones: &[Zone]) -> BTreeMap<String, P> {
+    fn slots_for(
+        &self,
+        zones: &[Zone],
+        spots: &BTreeMap<String, Spot>,
+    ) -> BTreeMap<String, P> {
         let mut groups: BTreeMap<Spot, Vec<&LinkApp>> = BTreeMap::new();
         for app in &self.view.apps {
-            let mut spot = self.spot_of(app);
+            let mut spot = spots.get(&app.key).cloned().unwrap_or(Spot::Loose);
             if !zones.iter().any(|z| z.spot == spot) {
                 spot = Spot::Loose;
             }
@@ -491,6 +530,52 @@ impl SoundMap {
         out
     }
 
+    /// Rebuild cached zones, slots, spots, icons and reading order only when
+    /// something they depend on changed.
+    fn ensure_layout(&mut self, cx: &App) {
+        if !self.layout_dirty {
+            return;
+        }
+        self.layout_dirty = false;
+        let mut spots = BTreeMap::new();
+        for app in &self.view.apps {
+            spots.insert(app.key.clone(), self.spot_of(app));
+        }
+        let zones = self.zones_for(cx, &spots);
+        let slots = self.slots_for(&zones, &spots);
+        let mut counts: BTreeMap<Spot, usize> = BTreeMap::new();
+        for spot in spots.values() {
+            *counts.entry(spot.clone()).or_insert(0) += 1;
+        }
+        let mut icons = BTreeMap::new();
+        for app in &self.view.apps {
+            icons.insert(
+                app.key.clone(),
+                crate::app_icons::find(&app.icon, &app.binary, &app.name),
+            );
+        }
+        let mut order: Vec<(usize, i32, i32, String)> = slots
+            .iter()
+            .filter_map(|(key, p)| {
+                let spot = spots.get(key)?;
+                let zone = zones
+                    .iter()
+                    .position(|z| &z.spot == spot)
+                    .unwrap_or(usize::MAX);
+                Some((zone, (p.1 / 8.) as i32, p.0 as i32, key.clone()))
+            })
+            .collect();
+        order.sort();
+        self.layout = Rc::new(Layout {
+            zones,
+            slots,
+            spots,
+            counts,
+            icons,
+            order: order.into_iter().map(|(_, _, _, key)| key).collect(),
+        });
+    }
+
     /// Hide/Show for a device while editing. The device in use stays.
     fn visibility_pill(&self, zone: &Zone, left: Pixels, top: Pixels, width: Pixels, s: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let Spot::Device(name) = zone.spot.clone() else { unreachable!() };
@@ -518,12 +603,14 @@ impl SoundMap {
             })
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(!locked, |pill| {
-                pill.cursor_pointer().hover(|b| b.bg(rgb(0x363a40))).on_click(cx.listener(move |_, _, _, cx| {
+                pill.cursor_pointer().hover(|b| b.bg(rgb(0x363a40))).on_click(cx.listener(move |this, _, _, cx| {
+                    this.layout_dirty = true;
                     let core = cx.global_mut::<LinkCore>();
                     if !core.hidden_outputs.remove(&name) {
                         core.hidden_outputs.insert(name.clone());
                     }
                     let _ = beacn_linx_core::link::HiddenOutputs::user().save(&core.hidden_outputs);
+                    // Device visibility can change which zones exist.
                     cx.notify();
                 }))
             })
@@ -573,6 +660,7 @@ impl SoundMap {
         }
         for (key, pinned, remembered) in undo.apps {
             self.pending.remove(&key);
+            self.layout_dirty = true;
             self.send(LinkCommand::Restore { key, pinned, remembered }, cx);
         }
         self.toast = Some(("Undone".into(), Instant::now()));
@@ -597,6 +685,7 @@ impl SoundMap {
                     for app in &self.view.apps {
                         self.pending.insert(app.key.clone(), (spot.clone(), Instant::now()));
                     }
+                    self.layout_dirty = true;
                     self.toast = Some((format!("Everything → {name}"), Instant::now()));
                     self.toast_undo = true;
                 }
@@ -621,6 +710,9 @@ impl SoundMap {
                         self.pending.insert(key.clone(), (spot.clone(), Instant::now()));
                         moved.push(key);
                     }
+                }
+                if !moved.is_empty() {
+                    self.layout_dirty = true;
                 }
                 let who = match moved.as_slice() {
                     [] => return,
@@ -662,6 +754,7 @@ impl SoundMap {
                         let spot = app.remembered.map_or(Spot::Loose, Spot::Port);
                         self.pending.insert(app.key.clone(), (spot, Instant::now()));
                     }
+                    self.layout_dirty = true;
                     self.toast = Some(("Everything → BEACN Studio, each on its own channel".into(), Instant::now()));
                 }
             }
@@ -685,6 +778,9 @@ impl SoundMap {
                         moved.push((app.name.clone(), channel));
                     }
                 }
+                if !moved.is_empty() {
+                    self.layout_dirty = true;
+                }
                 self.toast = match moved.as_slice() {
                     [] => return,
                     [(name, channel)] => Some((format!("{name} → Link In {channel}"), Instant::now())),
@@ -704,6 +800,22 @@ impl SoundMap {
         }
     }
 
+    /// Cancel a fade-out and continue opening from the current opacity.
+    fn reopen(&mut self) {
+        let Some(at) = self.closing.take() else {
+            self.closing = None;
+            return;
+        };
+        let fade_out = self.fade_out().as_secs_f32();
+        let fade_in = self.fade_in().as_secs_f32().max(0.001);
+        let t_out = (at.elapsed().as_secs_f32() / fade_out).min(1.);
+        let fade = 1. - (1. - (1. - t_out)).powi(3);
+        let t_in = 1. - (1. - fade).cbrt();
+        self.started = Instant::now()
+            .checked_sub(Duration::from_secs_f32(fade_in * t_in))
+            .unwrap_or_else(Instant::now);
+    }
+
     /// 0 (hidden) to 1 (shown), eased.
     /// While the map fades in, time its frames. A machine that cannot keep
     /// up (weak graphics, or the desktop struggling with the blur) gets light
@@ -716,9 +828,9 @@ impl SoundMap {
             frames.push(interval);
             return;
         }
-        // The first frames load icons and fonts; they say little.
-        let mut frames: Vec<Duration> = self.opening_frames.take().unwrap_or_default().into_iter().skip(3).collect();
-        if frames.len() < 5 {
+        // The first two frames load icons and fonts; they say little.
+        let mut frames: Vec<Duration> = self.opening_frames.take().unwrap_or_default().into_iter().skip(2).collect();
+        if frames.len() < 3 {
             return;
         }
         frames.sort();
@@ -731,15 +843,17 @@ impl SoundMap {
         }
     }
 
-    fn fade(&self) -> Duration {
-        if self.light { FADE_LIGHT } else { FADE }
+    fn fade_in(&self) -> Duration {
+        if self.light { FADE_LIGHT_IN } else { FADE_IN }
+    }
+    fn fade_out(&self) -> Duration {
+        if self.light { FADE_LIGHT_OUT } else { FADE_OUT }
     }
 
     fn shown_amount(&self) -> f32 {
-        let fade = self.fade().as_secs_f32();
         let t = match self.closing {
-            Some(at) => 1. - (at.elapsed().as_secs_f32() / fade).min(1.),
-            None => (self.started.elapsed().as_secs_f32() / fade).min(1.),
+            Some(at) => 1. - (at.elapsed().as_secs_f32() / self.fade_out().as_secs_f32()).min(1.),
+            None => (self.started.elapsed().as_secs_f32() / self.fade_in().as_secs_f32()).min(1.),
         };
         1. - (1. - t).powi(3)
     }
@@ -802,7 +916,10 @@ impl SoundMap {
             return;
         }
         let p = self.plane(event.position);
-        let zones = self.zones(cx);
+        self.refresh(cx);
+        self.ensure_layout(cx);
+        let layout = self.layout.clone();
+        let zones = &layout.zones;
         if let Some(drag) = self.drag.take() {
             if drag.moved {
                 if let Some(zone) = zones.iter().find(|z| z.hit(p)) {
@@ -838,19 +955,22 @@ impl SoundMap {
         }
         let key = event.keystroke.key.as_str();
         let m = &event.keystroke.modifiers;
-        let zones = self.zones(cx);
+        self.refresh(cx);
+        self.ensure_layout(cx);
+        let layout = self.layout.clone();
+        let zones = &layout.zones;
         let step = |this: &mut Self, forward: bool| {
-            if this.order.is_empty() {
+            if layout.order.is_empty() {
                 return;
             }
-            let at = this.focused.as_ref().and_then(|f| this.order.iter().position(|k| k == f));
+            let at = this.focused.as_ref().and_then(|f| layout.order.iter().position(|k| k == f));
             let next = match (at, forward) {
                 (None, true) => 0,
-                (None, false) => this.order.len() - 1,
-                (Some(i), true) => (i + 1) % this.order.len(),
-                (Some(i), false) => (i + this.order.len() - 1) % this.order.len(),
+                (None, false) => layout.order.len() - 1,
+                (Some(i), true) => (i + 1) % layout.order.len(),
+                (Some(i), false) => (i + layout.order.len() - 1) % layout.order.len(),
             };
-            this.focused = Some(this.order[next].clone());
+            this.focused = Some(layout.order[next].clone());
         };
         let target = match key {
             "escape" => return self.close(window, cx),
@@ -982,7 +1102,7 @@ impl SoundMap {
         {
             return true;
         }
-        let view = cx.global::<LinkCore>().worker.view();
+        let view = cx.global::<LinkCore>().worker.view_arc();
         view.phase != self.view.phase
             || view.apps != self.view.apps
             || view.outputs != self.view.outputs
@@ -993,7 +1113,7 @@ impl SoundMap {
     /// Poll live meter buffers without repainting an unchanged scene.
     fn levels_changed(&self, cx: &App) -> bool {
         if self.light { return false; }
-        let view = cx.global::<LinkCore>().worker.view();
+        let view = cx.global::<LinkCore>().worker.view_arc();
         self.levels.iter().enumerate().any(|(i, old)| {
             let used = view.apps.iter().any(|a| a.channel as usize == i + 1);
             let peak = view.meters[i].as_ref()
@@ -1011,11 +1131,27 @@ impl SoundMap {
 
     fn refresh(&mut self, cx: &App) {
         if self.viewed.elapsed() >= Duration::from_millis(100) {
-            self.view = cx.global::<LinkCore>().worker.view();
+            let view = cx.global::<LinkCore>().worker.view_arc();
+            let apps_changed = view.apps != self.view.apps;
+            let changed = apps_changed
+                || view.phase != self.view.phase
+                || view.outputs != self.view.outputs
+                || view.default_output != self.view.default_output
+                || view.local_output != self.view.local_output;
+            let before = self.pending.len();
+            let pending = &mut self.pending;
+            pending.retain(|key, (_, at)| {
+                at.elapsed() < SETTLE && view.apps.iter().any(|a| &a.key == key)
+            });
+            let pending_changed = self.pending.len() != before;
+            if apps_changed {
+                self.selected.retain(|key| view.apps.iter().any(|a| &a.key == key));
+            }
+            self.view = view;
             self.viewed = Instant::now();
-            let apps = &self.view.apps;
-            self.pending.retain(|key, (_, at)| at.elapsed() < SETTLE && apps.iter().any(|a| &a.key == key));
-            self.selected.retain(|key| apps.iter().any(|a| &a.key == key));
+            if changed || pending_changed {
+                self.layout_dirty = true;
+            }
         }
         if self.light {
             self.levels = [0.; 4];
@@ -1115,14 +1251,34 @@ impl Render for SoundMap {
         if std::mem::take(&mut cx.global_mut::<LinkCore>().map_close_requested) {
             self.close(window, cx);
         }
-        if self.closing.is_some_and(|at| at.elapsed() >= self.fade()) {
+        if self.closing.is_some_and(|at| at.elapsed() >= self.fade_out()) {
             window.defer(cx, |window, _| window.remove_window());
         }
         #[cfg(feature = "native-control")]
         { self.rendered_frames += 1; }
         self.refresh(cx);
         let fade = self.shown_amount();
+        #[cfg(feature = "perf-harness")]
+        {
+            let started = cx.global::<LinkCore>().map_open_started;
+            if let Some(started) = started {
+                let core = cx.global_mut::<LinkCore>();
+                if core.map_first_frame_ms.is_none() {
+                    core.map_first_frame_ms = Some(started.elapsed().as_secs_f64() * 1000.);
+                }
+                if fade >= 1. && core.map_fade_done_ms.is_none() {
+                    core.map_fade_done_ms = Some(started.elapsed().as_secs_f64() * 1000.);
+                }
+            }
+        }
+        let frame_dt = (Instant::now() - self.last_frame).as_secs_f32().clamp(0.0, 0.05);
         self.judge_frames(fade, window, cx);
+        self.ensure_layout(cx);
+        let layout = self.layout.clone();
+        let zones: &[Zone] = &layout.zones;
+        let slots = &layout.slots;
+        let spot_of = &layout.spots;
+        let hover = self.hover(zones);
         let viewport = window.viewport_size();
         let (vw, vh) = (f32::from(viewport.width), f32::from(viewport.height));
         let s = (vw / (PLANE.0 + 40.)).min(vh / (PLANE.1 + 40.)).clamp(0.5, 1.4);
@@ -1132,14 +1288,12 @@ impl Render for SoundMap {
         let y = |v: f32| px(oy + v * s);
         let d = |v: f32| px(v * s);
 
-        let zones = self.zones(cx);
-        let slots = self.slots(&zones);
-        let hover = self.hover(&zones);
         let colors = self.channels();
         // Light drawing holds the cables and glows still.
         let phase = if self.light { 0. } else { self.started.elapsed().as_secs_f32() };
 
-        // Ease every puck toward its slot; dragged ones follow the pointer.
+        // Ease every puck toward its slot, frame-rate independently; dragged
+        // ones follow the pointer.
         let (dragged, everything, delta) = match &self.drag {
             Some(Drag { grab: Grab::Apps(keys), start, at, moved: true }) => {
                 (keys.clone(), false, P(at.0 - start.0, at.1 - start.1))
@@ -1149,9 +1303,9 @@ impl Render for SoundMap {
             }
             _ => (vec![], false, P(0., 0.)),
         };
-        let mut shown = BTreeMap::new();
-        for (key, slot) in &slots {
-            let was = self.shown.get(key).copied().unwrap_or(*slot);
+        self.shown.retain(|key, _| slots.contains_key(key));
+        let ease = 1. - (-frame_dt * 13.4).exp();
+        for (key, slot) in slots {
             let p = if dragged.contains(key) {
                 // Pulled a little toward a hovered target, like a magnet.
                 let mut p = P(slot.0 + delta.0, slot.1 + delta.1);
@@ -1160,24 +1314,17 @@ impl Render for SoundMap {
                 }
                 p
             } else {
-                was.lerp(*slot, 0.2)
+                let was = self.shown.get(key).copied().unwrap_or(*slot);
+                was.lerp(*slot, ease)
             };
-            shown.insert(key.clone(), p);
+            match self.shown.get_mut(key) {
+                Some(shown) => *shown = p,
+                None => {
+                    self.shown.insert(key.clone(), p);
+                }
+            }
         }
-        self.shown = shown;
-        // Reading order for the arrow keys: by target, then top to bottom.
-        let mut order: Vec<(usize, i32, i32, String)> = slots
-            .iter()
-            .filter_map(|(k, p)| {
-                let app = self.view.apps.iter().find(|a| &a.key == k)?;
-                let spot = self.spot_of(app);
-                let zone = zones.iter().position(|z| z.spot == spot).unwrap_or(usize::MAX);
-                Some((zone, (p.1 / 8.) as i32, p.0 as i32, k.clone()))
-            })
-            .collect();
-        order.sort();
-        self.order = order.into_iter().map(|(_, _, _, k)| k).collect();
-        if self.focused.as_ref().is_some_and(|f| !self.order.contains(f)) {
+        if self.focused.as_ref().is_some_and(|f| !layout.order.contains(f)) {
             self.focused = None;
         }
         let orb = if everything {
@@ -1190,11 +1337,9 @@ impl Render for SoundMap {
             ORB
         };
 
-        let spot_of: BTreeMap<String, Spot> =
-            self.view.apps.iter().map(|a| (a.key.clone(), self.spot_of(a))).collect();
         let on_studio = spot_of.values().filter(|s| matches!(s, Spot::Port(_))).count();
         let dark = on_studio == 0;
-        let count = |spot: &Spot| spot_of.values().filter(|s| *s == spot).count();
+        let count = |spot: &Spot| layout.counts.get(spot).copied().unwrap_or(0);
         let zone_color = |spot: &Spot| zones.iter().find(|z| &z.spot == spot).map_or(LOOSE_COLOR, |z| z.color);
 
         // Cables (orbit view only).
@@ -1220,7 +1365,7 @@ impl Render for SoundMap {
                         None => continue,
                     }
                 } else {
-                    spot_of[&app.key].clone()
+                    spot_of.get(&app.key).cloned().unwrap_or(Spot::Loose)
                 };
                 if spot == Spot::Loose {
                     continue;
@@ -1275,7 +1420,7 @@ impl Render for SoundMap {
                 if volume > 0.995 && !muted && !self.adjusting(&app.key) {
                     continue;
                 }
-                let spot = &spot_of[&app.key];
+                let Some(spot) = spot_of.get(&app.key) else { continue };
                 let crowd = count(spot);
                 let size = zones.iter().find(|z| &z.spot == spot).map_or(puck_size(crowd), |z| zone_puck(z, crowd));
                 rings.push((p, size / 2. + 5., volume, zone_color(spot), muted));
@@ -1353,6 +1498,7 @@ impl Render for SoundMap {
                                 .child(if self.edit { "Done" } else { "Devices" })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.edit = !this.edit;
+                                    this.layout_dirty = true;
                                     cx.notify();
                                 }))
                                 .test_support(),
@@ -1372,6 +1518,7 @@ impl Render for SoundMap {
                                 .child(if self.minimal { "Orbit view" } else { "Minimal view" })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.minimal = !this.minimal;
+                                    this.layout_dirty = true;
                                     cx.global_mut::<LinkCore>().map_minimal = this.minimal;
                                     cx.notify();
                                 }))
@@ -1470,7 +1617,7 @@ impl Render for SoundMap {
         let mut badges: Vec<(f32, f32, String)> = Vec::new();
         let devices_in_order: Vec<&Spot> =
             zones.iter().filter(|z| matches!(z.spot, Spot::Device(_))).map(|z| &z.spot).collect();
-        for zone in &zones {
+        for zone in zones {
             let hot = hover.as_ref() == Some(&zone.spot);
             // Its key, in a small badge on its corner.
             let key = match &zone.spot {
@@ -1679,7 +1826,7 @@ impl Render for SoundMap {
         // Applications.
         for app in &self.view.apps {
             let Some(p) = self.shown.get(&app.key).copied() else { continue };
-            let spot = &spot_of[&app.key];
+            let Some(spot) = spot_of.get(&app.key) else { continue };
             let lifted = dragged.contains(&app.key) || everything;
             let color = if everything {
                 TEXT
@@ -1691,7 +1838,7 @@ impl Render for SoundMap {
             let selected = self.selected.contains(&app.key);
             let key = app.key.clone();
             let initial = app.name.chars().next().unwrap_or('?').to_uppercase().to_string();
-            let icon = crate::app_icons::find(&app.icon, &app.binary, &app.name);
+            let icon = layout.icons.get(&app.key).and_then(|icon| icon.as_ref());
             let crowd = count(spot);
             let focused = self.focused.as_ref() == Some(&app.key);
             let volume = self.volume_of(&app.key);
@@ -1752,7 +1899,7 @@ impl Render for SoundMap {
                             .flex()
                             .items_center()
                             .justify_center();
-                        match &icon {
+                        match icon {
                             Some(path) => tile
                                 .bg(alpha(color, 0.22))
                                 .child(img(path.clone()).size(d((chip - 16.).min(24.)))),
@@ -1844,7 +1991,7 @@ impl Render for SoundMap {
                         spread_radius: d(if selected || focused { 4. } else { 0. }),
                         inset: false,
                     }]))
-                    .child(match &icon {
+                    .child(match icon {
                         Some(path) => img(path.clone()).size(d(size * 0.6)).into_any_element(),
                         None => div().child(initial).into_any_element(),
                     })
@@ -2067,6 +2214,23 @@ fn zone_label(label: &str, sub: &str, left: Pixels, top: Pixels, width: Pixels, 
 pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
     if let Some(handle) = cx.global::<LinkCore>().map_window {
         if cx.windows().contains(&handle) {
+            // Pressing the shortcut again while the map fades out brings it
+            // back from its current opacity instead of closing it.
+            let closing = cx.global::<LinkCore>().map_close_requested
+                || handle
+                    .downcast::<SoundMap>()
+                    .is_some_and(|map| map.update(cx, |map, _, _| map.closing.is_some()).unwrap_or(false));
+            if closing {
+                cx.global_mut::<LinkCore>().map_close_requested = false;
+                if let Some(map) = handle.downcast::<SoundMap>() {
+                    let _ = map.update(cx, |map, window, _| {
+                        map.reopen();
+                        window.refresh();
+                    });
+                }
+                cx.activate(true);
+                return;
+            }
             // Fades out, then closes.
             cx.global_mut::<LinkCore>().map_close_requested = true;
             let _ = handle.update(cx, |_, window, _| window.refresh());
@@ -2079,6 +2243,14 @@ pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
     }
     cx.global_mut::<LinkCore>().map_opening = true;
     cx.global_mut::<LinkCore>().map_close_requested = false;
+    #[cfg(feature = "perf-harness")]
+    {
+        let core = cx.global_mut::<LinkCore>();
+        core.map_open_started = Some(Instant::now());
+        core.map_window_ready_ms = None;
+        core.map_first_frame_ms = None;
+        core.map_fade_done_ms = None;
+    }
     if let Some(token) = token {
         crate::platform_patch::set_pending_activation_token(token);
     }
@@ -2145,6 +2317,13 @@ pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
             cx.global_mut::<LinkCore>().map_opening = false;
             match opened {
                 Ok(handle) => {
+                    #[cfg(feature = "perf-harness")]
+                    {
+                        let core = cx.global_mut::<LinkCore>();
+                        if let Some(started) = core.map_open_started {
+                            core.map_window_ready_ms = Some(started.elapsed().as_secs_f64() * 1000.);
+                        }
+                    }
                     cx.global_mut::<LinkCore>().map_window = Some(handle.into());
                     cx.activate(true);
                 }
@@ -2255,9 +2434,12 @@ pub(crate) fn control(op: &str, request: &serde_json::Value, cx: &mut App) -> Re
     handle
         .update(cx, |map, window, cx| match op {
             "map-state" => {
+                map.refresh(cx);
+                map.ensure_layout(cx);
+                let layout = map.layout.clone();
                 let (s, ox, oy) = map.frame;
                 let at = |p: P| json!({"x": ox + p.0 * s, "y": oy + p.1 * s});
-                let zones = map.zones(cx);
+                let zones = &layout.zones;
                 let orb = if map.minimal { P(1150., 112.) } else { ORB };
                 Ok(json!({
                     "rendered_frames": map.rendered_frames,
@@ -2272,7 +2454,7 @@ pub(crate) fn control(op: &str, request: &serde_json::Value, cx: &mut App) -> Re
                         let p = *map.shown.get(&a.key)?;
                         Some(json!({"key": a.key, "spot": spot_name(&map.spot_of(a)), "at": at(p),
                             "volume": a.volume, "mute": a.mute,
-                            "icon": crate::app_icons::find(&a.icon, &a.binary, &a.name).is_some()}))
+                            "icon": layout.icons.get(&a.key).is_some_and(|icon| icon.is_some())}))
                     }).collect::<Vec<_>>(),
                     "everything": at(orb),
                     "empty": at(P(700., 760.)),
@@ -2284,11 +2466,13 @@ pub(crate) fn control(op: &str, request: &serde_json::Value, cx: &mut App) -> Re
             }
             "map-devices" => {
                 map.edit = !map.edit;
+                map.layout_dirty = true;
                 cx.notify();
                 Ok(json!({"edit": map.edit}))
             }
             "map-minimal" => {
                 map.minimal = !map.minimal;
+                map.layout_dirty = true;
                 cx.global_mut::<LinkCore>().map_minimal = map.minimal;
                 cx.notify();
                 Ok(json!({"minimal": map.minimal}))

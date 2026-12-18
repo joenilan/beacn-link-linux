@@ -3,17 +3,21 @@
 //! looked up in the user's icon theme, the themes it inherits, hicolor and
 //! pixmaps (Flatpak exports included). Results are cached for the session.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Condvar, Mutex, OnceLock},
 };
+
+fn cache_key(icon: &str, binary: &str, name: &str) -> String {
+    format!("{icon}\u{1}{binary}\u{1}{name}")
+}
 
 /// An icon file for an application: its icon name, process binary and
 /// display name, in that order of preference.
 pub(crate) fn find(icon: &str, binary: &str, name: &str) -> Option<PathBuf> {
     static CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
-    let key = format!("{icon}\u{1}{binary}\u{1}{name}");
+    let key = cache_key(icon, binary, name);
     let cache = CACHE.get_or_init(Default::default);
     if let Some(found) = cache.lock().ok()?.get(&key) {
         return found.clone();
@@ -23,6 +27,74 @@ pub(crate) fn find(icon: &str, binary: &str, name: &str) -> Option<PathBuf> {
         cache.insert(key, found.clone());
     }
     found
+}
+
+struct WarmRequest {
+    key: String,
+    icon: String,
+    binary: String,
+    name: String,
+}
+#[derive(Default)]
+struct WarmQueue {
+    seen: HashSet<String>,
+    pending: VecDeque<WarmRequest>,
+}
+
+/// Start the background icon index (launcher entries and theme directories)
+/// so the first Sound map open does not pay for the scans.
+pub(crate) fn warm() {
+    let _ = warm_queue();
+}
+
+fn warm_queue() -> &'static (Mutex<WarmQueue>, Condvar) {
+    static WARM: OnceLock<(Mutex<WarmQueue>, Condvar)> = OnceLock::new();
+    WARM.get_or_init(|| {
+        let state = (Mutex::new(WarmQueue::default()), Condvar::new());
+        let _ = std::thread::Builder::new().name("linx-app-icons".into()).spawn(|| {
+            let _ = launchers();
+            let _ = themes();
+            loop {
+                let request = {
+                    let (lock, ready) = warm_queue();
+                    let Ok(mut queue) = lock.lock() else { return };
+                    loop {
+                        if let Some(request) = queue.pending.pop_front() {
+                            break request;
+                        }
+                        let Ok(next) = ready.wait(queue) else { return };
+                        queue = next;
+                    }
+                };
+                let _ = find(&request.icon, &request.binary, &request.name);
+                let _ = request.key;
+            }
+        });
+        state
+    })
+}
+
+/// Resolve icons for current applications off the UI thread.
+pub(crate) fn prefetch<'a>(items: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) {
+    let (lock, ready) = warm_queue();
+    let Ok(mut queue) = lock.lock() else { return };
+    let mut added = false;
+    for (icon, binary, name) in items {
+        let key = cache_key(icon, binary, name);
+        if !queue.seen.insert(key.clone()) {
+            continue;
+        }
+        queue.pending.push_back(WarmRequest {
+            key,
+            icon: icon.to_owned(),
+            binary: binary.to_owned(),
+            name: name.to_owned(),
+        });
+        added = true;
+    }
+    if added {
+        ready.notify_one();
+    }
 }
 
 fn resolve(icon: &str, binary: &str, name: &str) -> Option<PathBuf> {

@@ -3,6 +3,7 @@
 //! later in System Settings → Shortcuts. Without the portal, `linx --studio
 //! --map` can be bound to a key by hand.
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
+use futures_channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
 use futures_util::StreamExt;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -15,29 +16,38 @@ const PREFERRED: &str = "CTRL+ALT+M";
 
 pub(crate) struct Hotkey {
     pressed: Arc<AtomicBool>,
+    presses: Option<UnboundedReceiver<()>>,
 }
 impl Hotkey {
     pub(crate) fn spawn() -> Self {
         let pressed = Arc::new(AtomicBool::new(false));
         let flag = pressed.clone();
+        let (sender, receiver) = unbounded();
+        let wake: UnboundedSender<()> = sender.clone();
         let _ = std::thread::Builder::new().name("linx-hotkey".into()).spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(runtime) => runtime,
                 Err(error) => return eprintln!("LinX shortcut unavailable: {error}"),
             };
-            if let Err(error) = runtime.block_on(listen(flag)) {
+            if let Err(error) = runtime.block_on(listen(flag, sender)) {
                 eprintln!("LinX shortcut unavailable: {error}");
             }
+            drop(wake);
         });
-        Self { pressed }
+        Self { pressed, presses: Some(receiver) }
     }
     /// The shortcut was pressed since the last call.
     pub(crate) fn take(&self) -> bool {
         self.pressed.swap(false, Ordering::AcqRel)
     }
+    /// Immediate wakeups for GUI event loops; headless keeps polling
+    /// [`Self::take`] instead.
+    pub(crate) fn take_presses(&mut self) -> Option<UnboundedReceiver<()>> {
+        self.presses.take()
+    }
 }
 
-async fn listen(pressed: Arc<AtomicBool>) -> ashpd::Result<()> {
+async fn listen(pressed: Arc<AtomicBool>, wake: UnboundedSender<()>) -> ashpd::Result<()> {
     // A connection of its own: the portal ties the app ID to the connection
     // that registers it, before any other portal call on it.
     let connection = ashpd::zbus::Connection::session().await?;
@@ -60,6 +70,7 @@ async fn listen(pressed: Arc<AtomicBool>) -> ashpd::Result<()> {
     while let Some(event) = activated.next().await {
         if event.shortcut_id() == SHORTCUT {
             pressed.store(true, Ordering::Release);
+            let _ = wake.unbounded_send(());
         }
     }
     Ok(())

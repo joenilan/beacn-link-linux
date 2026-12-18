@@ -187,6 +187,30 @@ pub enum LinkCommand {
     },
 }
 
+/// Write a small state file atomically: temp file in the same directory,
+/// fsync the contents, rename into place, then best-effort fsync the directory.
+fn save_atomic(path: &std::path::Path, temp_name: &str, bytes: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or("No LinX settings directory.")?;
+    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let temp = parent.join(format!(".{temp_name}-{}", std::process::id()));
+    let result = (|| {
+        let mut file = fs::File::create(&temp).map_err(|e| e.to_string())?;
+        file.write_all(bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|e| e.to_string())?;
+        drop(file);
+        fs::rename(&temp, path).map_err(|e| e.to_string())?;
+        if let Ok(directory) = fs::File::open(parent) {
+            let _ = directory.sync_all();
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
 /// Per-application channel memory: `~/.config/linx/channels`.
 pub struct ChannelStore {
     path: Option<PathBuf>,
@@ -209,14 +233,7 @@ impl ChannelStore {
     }
     pub fn save(&self, channels: &BTreeMap<String, u8>) -> Result<(), String> {
         let path = self.path.as_ref().ok_or("No LinX settings directory.")?;
-        let parent = path.parent().ok_or("No LinX settings directory.")?;
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let temp = parent.join(format!(".channels-{}", std::process::id()));
-        let mut file = fs::File::create(&temp).map_err(|e| e.to_string())?;
-        file.write_all(format_channels(channels).as_bytes())
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())?;
-        fs::rename(&temp, path).map_err(|e| e.to_string())
+        save_atomic(path, "channels", format_channels(channels).as_bytes())
     }
 }
 pub fn format_channels(channels: &BTreeMap<String, u8>) -> String {
@@ -269,14 +286,7 @@ impl PlacementStore {
     }
     pub fn save(&self, placements: &BTreeMap<String, Target>, released: &BTreeSet<String>) -> Result<(), String> {
         let path = self.path.as_ref().ok_or("No LinX settings directory.")?;
-        let parent = path.parent().ok_or("No LinX settings directory.")?;
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let temp = parent.join(format!(".placements-{}", std::process::id()));
-        let mut file = fs::File::create(&temp).map_err(|e| e.to_string())?;
-        file.write_all(format_placements(placements, released).as_bytes())
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())?;
-        fs::rename(&temp, path).map_err(|e| e.to_string())
+        save_atomic(path, "placements", format_placements(placements, released).as_bytes())
     }
 }
 fn hex(text: &str) -> String {
@@ -360,14 +370,7 @@ impl HiddenOutputs {
     }
     pub fn save(&self, hidden: &std::collections::BTreeSet<String>) -> Result<(), String> {
         let path = self.path.as_ref().ok_or("No LinX settings directory.")?;
-        let parent = path.parent().ok_or("No LinX settings directory.")?;
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let temp = parent.join(format!(".hidden-outputs-{}", std::process::id()));
-        let mut file = fs::File::create(&temp).map_err(|e| e.to_string())?;
-        file.write_all(format_hidden(hidden).as_bytes())
-            .and_then(|_| file.sync_all())
-            .map_err(|e| e.to_string())?;
-        fs::rename(&temp, path).map_err(|e| e.to_string())
+        save_atomic(path, "hidden-outputs", format_hidden(hidden).as_bytes())
     }
 }
 pub fn format_hidden(hidden: &std::collections::BTreeSet<String>) -> String {
@@ -402,14 +405,14 @@ const RETRY: Duration = Duration::from_secs(2);
 
 pub struct LinkWorker {
     tx: SyncSender<LinkCommand>,
-    latest: Arc<Mutex<LinkView>>,
+    latest: Arc<Mutex<Arc<LinkView>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 impl LinkWorker {
     pub fn spawn() -> Self {
         let (tx, rx) = mpsc::sync_channel::<LinkCommand>(16);
-        let latest = Arc::new(Mutex::new(LinkView::default()));
+        let latest = Arc::new(Mutex::new(Arc::new(LinkView::default())));
         let stop = Arc::new(AtomicBool::new(false));
         let view = latest.clone();
         let ending = stop.clone();
@@ -426,7 +429,7 @@ impl LinkWorker {
     #[cfg(feature = "perf-harness")]
     pub fn synthetic(initial: LinkView) -> Self {
         let (tx, rx) = mpsc::sync_channel::<LinkCommand>(16);
-        let latest = Arc::new(Mutex::new(initial));
+        let latest = Arc::new(Mutex::new(Arc::new(initial)));
         let stop = Arc::new(AtomicBool::new(false));
         let view = latest.clone();
         let ending = stop.clone();
@@ -434,6 +437,11 @@ impl LinkWorker {
         Self { tx, latest, stop, thread: Some(thread) }
     }
     pub fn view(&self) -> LinkView {
+        self.latest.lock().map(|v| (**v).clone()).unwrap_or_default()
+    }
+    /// Shared immutable view: cheap to poll from UI loops when the graph
+    /// has not changed.
+    pub fn view_arc(&self) -> Arc<LinkView> {
         self.latest.lock().map(|v| v.clone()).unwrap_or_default()
     }
     pub fn send(&self, command: LinkCommand) -> Result<(), String> {
@@ -454,12 +462,13 @@ impl LinkWorker {
 #[cfg(feature = "perf-harness")]
 fn synthetic_run(
     rx: mpsc::Receiver<LinkCommand>,
-    latest: Arc<Mutex<LinkView>>,
+    latest: Arc<Mutex<Arc<LinkView>>>,
     ending: Arc<AtomicBool>,
 ) {
     while !ending.load(Ordering::Acquire) {
         let Ok(command) = rx.recv_timeout(Duration::from_millis(100)) else { continue };
-        let Ok(mut view) = latest.lock() else { continue };
+        let Ok(shared) = latest.lock() else { continue };
+        let mut view = (**shared).clone();
         match command {
             LinkCommand::Connect => { view.phase = Phase::Running; view.message = None; }
             LinkCommand::Pause => { view.phase = Phase::Paused; }
@@ -503,6 +512,10 @@ fn synthetic_run(
                 }
             }
         }
+        drop(shared);
+        if let Ok(mut shared) = latest.lock() {
+            *shared = Arc::new(view);
+        }
     }
 }
 impl Drop for LinkWorker {
@@ -511,7 +524,7 @@ impl Drop for LinkWorker {
     }
 }
 
-fn run(rx: mpsc::Receiver<LinkCommand>, latest: Arc<Mutex<LinkView>>, ending: Arc<AtomicBool>) {
+fn run(rx: mpsc::Receiver<LinkCommand>, latest: Arc<Mutex<Arc<LinkView>>>, ending: Arc<AtomicBool>) {
     let mut preferences = crate::preferences::Preferences::user_path()
         .ok_or_else(|| "No user configuration directory.".to_string())
         .and_then(crate::preferences::Preferences::load);
@@ -536,7 +549,7 @@ fn run(rx: mpsc::Receiver<LinkCommand>, latest: Arc<Mutex<LinkView>>, ending: Ar
     let mut next_tick = Instant::now();
     let publish = |view: &LinkView| {
         if let Ok(mut latest) = latest.lock() {
-            *latest = view.clone();
+            *latest = Arc::new(view.clone());
         }
     };
     while !ending.load(Ordering::Acquire) {

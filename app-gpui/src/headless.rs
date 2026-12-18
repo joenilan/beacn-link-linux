@@ -68,7 +68,7 @@ pub fn run(instance: Option<crate::single_instance::Instance>, gui_args: Vec<Str
                 break Next::Interface { map: false, token: tray.take_activation_token() };
             }
             if actions & tray::MAP != 0 {
-                break Next::Interface { map: true, token: None };
+                break Next::Interface { map: true, token: tray.take_activation_token() };
             }
             // The tray host went away: nothing could show LinX any more.
             if tray.available() == Some(false) {

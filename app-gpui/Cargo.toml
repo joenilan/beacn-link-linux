@@ -50,6 +50,7 @@ linx-fast-linux = { package = "gpui-fast-linux", version = "=0.1.23", optional =
 ashpd = { version = "=0.14.3", default-features = false, features = ["global_shortcuts", "async-io"] }
 tokio = { version = "1", features = ["rt", "net", "time"] }
 futures-util = "0.3"
+futures-channel = "0.3"
 
 [patch.crates-io]
 gpui-fast = { path = "../vendor/gpui-fast" }
