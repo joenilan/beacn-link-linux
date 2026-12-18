@@ -8,7 +8,7 @@ Codename: stable
 Architectures: amd64
 Components: main
 Description: LinX, unofficial BEACN Link app for Linux
-Date: Fri, 18 Dec 2026 20:17:39 UTC
+Date: Fri, 18 Dec 2026 20:21:07 UTC
 MD5Sum:
  9fd46fb8b56e15f19e6f4fb41f00b3eb 3293 main/binary-amd64/Packages
  5d675e0745b61c0fe088e1f829ed6937 936 main/binary-amd64/Packages.gz
@@ -17,8 +17,8 @@ SHA256:
  bc3605496ac6d4afcf52898a7ec71c6492fd7240df1137d1238a971835388a73 936 main/binary-amd64/Packages.gz
 -----BEGIN PGP SIGNATURE-----
 
-iHUEARYKAB0WIQTnLW7pxBcBLs4oASThS4eAdiHSXQUCayWU4wAKCRDhS4eAdiHS
-XV3gAP96Oqf9blGzLRJpFm0f62S31cdd6KY7AcYtDTunsIiN5AEAyIxBtGhRmeui
-qK65DWRzi0d6QGjGV6c3fE/FtaXDgw4=
-=K+hx
+iHUEARYKAB0WIQTnLW7pxBcBLs4oASThS4eAdiHSXQUCayWVswAKCRDhS4eAdiHS
+Xf/9AQCcmu7FQhXBocOH4xlEwIXzDKtZvpbhKdSxOkgUuy2sjAD+IRZHRucCJWhz
+S+coaBzGAKT5wpRjNgE13hl8vZmu9AY=
+=spcw
 -----END PGP SIGNATURE-----
