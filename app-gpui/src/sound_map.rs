@@ -1,7 +1,7 @@
 //! Sound map: every application that plays sound as a puck orbiting where it
 //! plays (a Link In of the BEACN Studio, a device on this PC, or the default
 //! output), moved by drag and drop. The map opens over the whole screen on
-//! the overlay layer, with the desktop dimmed behind it, so a shortcut can
+//! the overlay layer, over LinX's own ambient backdrop, so a shortcut can
 //! bring it up for a quick move. "Minimal" shows the same routing as lanes.
 use crate::link_ui::{key_id, LinkCore};
 use beacn_linx_core::link::{LinkApp, LinkCommand, LinkView, Phase, Target};
@@ -29,10 +29,6 @@ const FADE_OUT: Duration = Duration::from_millis(180);
 /// The fades with light drawing: fewer frames, as each one is costly there.
 const FADE_LIGHT_IN: Duration = Duration::from_millis(100);
 const FADE_LIGHT_OUT: Duration = Duration::from_millis(110);
-/// How dark the tint over the blurred desktop gets.
-const DIM: f32 = 0.32;
-/// The tint without blur (light drawing), a little darker to keep it calm.
-const DIM_LIGHT: f32 = 0.5;
 /// Opening frames slower than this (median) switch to light drawing.
 const SLOW_FRAME: Duration = Duration::from_millis(26);
 
@@ -173,8 +169,8 @@ pub struct SoundMap {
     closing: Option<Instant>,
     /// The next frame while nothing moves.
     tick: Option<Task<()>>,
-    /// Light drawing: no blur, shadows, glows or flowing cables, and few
-    /// frames. For weak graphics; see `SLOW_FRAME`.
+    /// Light drawing: flat backdrop, no shadows, glows or flowing cables,
+    /// and few frames. For weak graphics; see `SLOW_FRAME`.
     light: bool,
     /// Frame intervals while fading in, to judge the machine (then None).
     opening_frames: Option<Vec<Duration>>,
@@ -188,6 +184,49 @@ fn alpha(color: u32, a: f32) -> Hsla {
     let mut c: Hsla = rgb(color).into();
     c.a = a;
     c
+}
+
+/// LinX's own map backdrop: a deep slate gradient washed with the four Link
+/// channel accents. Painted in-app so every desktop gets the same look and
+/// it fades with the map, without relying on compositor blur.
+fn backdrop(colors: [u32; 4], light: bool) -> Div {
+    if light {
+        return div().absolute().inset_0().bg(rgb(0x171b22));
+    }
+    let wash = |angle: f32, color: u32, strength: f32, end: f32| {
+        div()
+            .absolute()
+            .inset_0()
+            .bg(linear_gradient(
+                angle,
+                linear_color_stop(alpha(color, strength), 0.),
+                linear_color_stop(alpha(color, 0.), end),
+            ))
+    };
+    div()
+        .absolute()
+        .inset_0()
+        .bg(linear_gradient(
+            160.,
+            linear_color_stop(rgb(0x12161d), 0.),
+            linear_color_stop(rgb(0x1e2330), 1.),
+        ))
+        // One soft wash from each corner in its channel's accent color.
+        .child(wash(135., colors[0], 0.16, 0.62))
+        .child(wash(225., colors[1], 0.13, 0.56))
+        .child(wash(45., colors[2], 0.12, 0.56))
+        .child(wash(315., colors[3], 0.12, 0.58))
+        // A faint top sheen and deeper bottom settle the edges.
+        .child(div().absolute().inset_0().bg(linear_gradient(
+            180.,
+            linear_color_stop(alpha(0xffffff, 0.045), 0.),
+            linear_color_stop(alpha(0xffffff, 0.), 0.26),
+        )))
+        .child(div().absolute().inset_0().bg(linear_gradient(
+            0.,
+            linear_color_stop(alpha(0x000000, 0.36), 0.),
+            linear_color_stop(alpha(0x000000, 0.), 0.32),
+        )))
 }
 
 const TEXT: u32 = 0xe5e7e8;
@@ -791,24 +830,17 @@ impl SoundMap {
         }
     }
 
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if self.closing.is_none() {
             self.closing = Some(Instant::now());
             self.drag = None;
             self.lasso = None;
-            // The compositor keeps blurring behind a transparent surface;
-            // drop the blur at once so it does not linger after the content
-            // has faded away.
-            window.set_background_appearance(WindowBackgroundAppearance::Transparent);
             cx.notify();
         }
     }
 
     /// Cancel a fade-out and continue opening from the current opacity.
-    fn reopen(&mut self, window: &mut Window) {
-        if !self.light {
-            window.set_background_appearance(WindowBackgroundAppearance::Blurred);
-        }
+    fn reopen(&mut self) {
         let Some(at) = self.closing.take() else {
             self.closing = None;
             return;
@@ -825,9 +857,8 @@ impl SoundMap {
 
     /// 0 (hidden) to 1 (shown), eased.
     /// While the map fades in, time its frames. A machine that cannot keep
-    /// up (weak graphics, or the desktop struggling with the blur) gets light
-    /// drawing, now and for later opens.
-    fn judge_frames(&mut self, fade: f32, window: &mut Window, cx: &mut Context<Self>) {
+    /// up (weak graphics) gets light drawing, now and for later opens.
+    fn judge_frames(&mut self, fade: f32, cx: &mut Context<Self>) {
         let now = Instant::now();
         let interval = now - std::mem::replace(&mut self.last_frame, now);
         let Some(frames) = self.opening_frames.as_mut() else { return };
@@ -846,7 +877,6 @@ impl SoundMap {
             eprintln!("LinX sound map: slow frames ({} ms); drawing light", median.as_millis());
             self.light = true;
             cx.global_mut::<LinkCore>().map_light = true;
-            window.set_background_appearance(WindowBackgroundAppearance::Transparent);
         }
     }
 
@@ -1285,7 +1315,7 @@ impl Render for SoundMap {
             }
         }
         let frame_dt = (Instant::now() - self.last_frame).as_secs_f32().clamp(0.0, 0.05);
-        self.judge_frames(fade, window, cx);
+        self.judge_frames(fade, cx);
         self.ensure_layout(cx);
         let layout = self.layout.clone();
         let zones: &[Zone] = &layout.zones;
@@ -1446,7 +1476,6 @@ impl Render for SoundMap {
             .size_full()
             .relative()
             .overflow_hidden()
-            .bg(hsla(0., 0., 0.02, if self.light { DIM_LIGHT } else { DIM } * fade))
             .opacity(fade)
             .text_color(rgb(TEXT))
             .font_family("Segoe UI")
@@ -1454,6 +1483,7 @@ impl Render for SoundMap {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::mouse_up))
+            .child(backdrop(colors, self.light))
             .child(
                 canvas(|_, _, _| (), move |_, _, window, _| {
                     paint_cables(cables, frame, phase, window);
@@ -2237,7 +2267,7 @@ pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
                 cx.global_mut::<LinkCore>().map_close_requested = false;
                 if let Some(map) = handle.downcast::<SoundMap>() {
                     let _ = map.update(cx, |map, window, _| {
-                        map.reopen(window);
+                        map.reopen();
                         window.refresh();
                     });
                 }
@@ -2286,12 +2316,9 @@ pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
         // Anchored to every edge with no size: the compositor stretches it
         // over the whole monitor it opens on.
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(point(px(0.), px(0.)), size(px(0.), px(0.))))),
-        // The desktop shows through, blurred, as behind Plasma's overlays.
-        window_background: if cx.global::<LinkCore>().map_light {
-            WindowBackgroundAppearance::Transparent
-        } else {
-            WindowBackgroundAppearance::Blurred
-        },
+        // The map paints its own ambient backdrop; transparency is only for
+        // the open/close fade on every desktop.
+        window_background: WindowBackgroundAppearance::Transparent,
         app_id: Some("io.github.linx".into()),
         focus: true,
         ..Default::default()

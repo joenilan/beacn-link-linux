@@ -69,8 +69,9 @@ pub(crate) struct LinkCore {
     pub(crate) map_opening: bool,
     /// The Sound map shows lanes instead of orbits.
     pub(crate) map_minimal: bool,
-    /// The Sound map draws light (no blur, shadows or flowing cables): the
-    /// software renderer, or slow frames measured when it last opened.
+    /// The Sound map draws light (flat backdrop, no shadows or flowing
+    /// cables): the software renderer, or slow frames measured when it last
+    /// opened.
     pub(crate) map_light: bool,
     /// The open Sound map should fade out and close.
     pub(crate) map_close_requested: bool,

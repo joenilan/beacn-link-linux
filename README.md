@@ -55,8 +55,8 @@ Windows.
 - The Sound map (orbit button in the header, *Sound map* in the tray, or
   the system-wide shortcut, Ctrl+Alt+M by default: LinX registers it with
   the desktop, and KDE lists it under System Settings → Shortcuts → LinX)
-  opens over the screen with
-  the desktop blurred behind it. Every application that plays sound orbits
+  opens over the screen with its own ambient dark backdrop (the same on
+  every desktop). Every application that plays sound orbits
   where it plays; drag it onto a Link In, a device on this PC or *Not
   linked*. Spotify can play on the speakers while everything else stays on
   the BEACN. Drag across empty space (or Ctrl-click) to move several at

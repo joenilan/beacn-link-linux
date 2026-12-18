@@ -18,12 +18,13 @@ the published crate source with the changes below; licenses are unchanged.
   verified earlier with WAYLAND_DEBUG: a tray click activates with KDE's own
   token. Official GPUI 0.3.0 already uses the standard
   `ext_background_effect_v1` blur protocol, so the older blur patch is no
-  longer needed.
+  longer needed; the Sound map now paints its own universal backdrop and
+  does not request compositor blur.
 
 - `gpui-fast-linux` 0.1.23 (Apache-2.0, Longbridge; modified), the Linux
   platform for the optional GPUI Fast backend: the same two
   activation-token functions as above. Upstream already supports the standard
-  background-blur protocol.
+  background-blur protocol, which LinX no longer requests.
 
 - `gpui-fast` 0.1.23 (Apache-2.0, Longbridge; modified): experimental,
   opt-in backend patch. Upstream 0.1.23 now carries a node-count budget for
