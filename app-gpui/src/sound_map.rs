@@ -22,13 +22,13 @@ const ORB: P = P(800., 725.);
 const LOOSE: (f32, f32, f32, f32) = (30., 130., 140., 640.);
 /// How long a move shows as made before PipeWire confirms it.
 const SETTLE: Duration = Duration::from_millis(2500);
-/// Fade in quickly so the shortcut feels immediate; fade out gently, like
-/// Plasma's own overlays.
-const FADE_IN: Duration = Duration::from_millis(180);
-const FADE_OUT: Duration = Duration::from_millis(280);
+/// Fade in quickly so the shortcut feels immediate; fade out promptly and
+/// smoothly, like Plasma's own overlays.
+const FADE_IN: Duration = Duration::from_millis(160);
+const FADE_OUT: Duration = Duration::from_millis(220);
 /// The fades with light drawing: fewer frames, as each one is costly there.
-const FADE_LIGHT_IN: Duration = Duration::from_millis(110);
-const FADE_LIGHT_OUT: Duration = Duration::from_millis(150);
+const FADE_LIGHT_IN: Duration = Duration::from_millis(100);
+const FADE_LIGHT_OUT: Duration = Duration::from_millis(140);
 /// How dark the tint over the blurred desktop gets.
 const DIM: f32 = 0.32;
 /// The tint without blur (light drawing), a little darker to keep it calm.
@@ -809,8 +809,8 @@ impl SoundMap {
         let fade_out = self.fade_out().as_secs_f32();
         let fade_in = self.fade_in().as_secs_f32().max(0.001);
         let t_out = (at.elapsed().as_secs_f32() / fade_out).min(1.);
-        let fade = 1. - (1. - (1. - t_out)).powi(3);
-        let t_in = 1. - (1. - fade).cbrt();
+        let remaining = t_out * t_out * (3. - 2. * t_out);
+        let t_in = 1. - remaining.cbrt();
         self.started = Instant::now()
             .checked_sub(Duration::from_secs_f32(fade_in * t_in))
             .unwrap_or_else(Instant::now);
@@ -851,11 +851,18 @@ impl SoundMap {
     }
 
     fn shown_amount(&self) -> f32 {
-        let t = match self.closing {
-            Some(at) => 1. - (at.elapsed().as_secs_f32() / self.fade_out().as_secs_f32()).min(1.),
-            None => (self.started.elapsed().as_secs_f32() / self.fade_in().as_secs_f32()).min(1.),
-        };
-        1. - (1. - t).powi(3)
+        match self.closing {
+            Some(at) => {
+                // Ease in-out toward transparent: visibly starts fading at
+                // once and settles smoothly.
+                let t = (at.elapsed().as_secs_f32() / self.fade_out().as_secs_f32()).min(1.);
+                1. - t * t * (3. - 2. * t)
+            }
+            None => {
+                let t = (self.started.elapsed().as_secs_f32() / self.fade_in().as_secs_f32()).min(1.);
+                1. - (1. - t).powi(3)
+            }
+        }
     }
 
     fn mouse_down(&mut self, event: &MouseDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
