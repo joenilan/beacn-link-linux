@@ -100,10 +100,19 @@ stage() { # stage <binary> <destdir>
 # ---- Fedora RPM (native) ---------------------------------------------------
 source "$HOME/.cargo/env" 2>/dev/null || true
 FEDORA_TARGET="$ROOT/local/release-target/fedora"
-CARGO_TARGET_DIR="$FEDORA_TARGET" cargo build --release --locked --features studio,native-control \
+# Use the pinned toolchain's real cargo: some local cargo wrappers ignore
+# CARGO_TARGET_DIR and would otherwise leave a stale binary at FEDORA_TARGET.
+TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$ROOT/app-gpui/rust-toolchain.toml")
+FEDORA_CARGO=$(rustup which --toolchain "$TOOLCHAIN" cargo 2>/dev/null || echo cargo)
+FEDORA_BIN="$FEDORA_TARGET/release/beacn-linx-gpui"
+rm -f "$FEDORA_BIN"
+CARGO_TARGET_DIR="$FEDORA_TARGET" "$FEDORA_CARGO" build --release --locked --features studio,native-control \
   --manifest-path app-gpui/Cargo.toml --bin beacn-linx-gpui
+[ -x "$FEDORA_BIN" ] || die "cargo did not write $FEDORA_BIN"
+built=$("$FEDORA_BIN" --version 2>/dev/null || true)
+[ "$built" = "LinX $VERSION" ] || die "built binary reported '$built', expected 'LinX $VERSION'"
 rm -rf "$OUT/stage-rpm"
-stage "$FEDORA_TARGET/release/beacn-linx-gpui" "$OUT/stage-rpm"
+stage "$FEDORA_BIN" "$OUT/stage-rpm"
 rpmbuild -bb packaging/linx.spec \
   --define "_topdir $OUT/rpmbuild" \
   --define "linx_version $VERSION" \
