@@ -839,11 +839,12 @@ pub fn execute(action: Action, window: &mut Window, cx: &mut App) {
         }
         Action::ScrollAndSave(first) => {
             window.dispatch_event(
-                PlatformInput::ScrollWheel(ScrollWheelEvent {
+                PlatformInput::Scroll(ScrollEvent {
                     position: point(px(430.), px(300.)),
                     delta: ScrollDelta::Pixels(point(px(0.), px(-500.))),
                     modifiers: Modifiers::default(),
                     touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
                 }),
                 cx,
             );

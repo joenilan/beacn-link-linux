@@ -26,13 +26,13 @@ desktop-session-test = ["ui-qualification", "beacn-linx-core/desktop-session-tes
 [dependencies]
 beacn-linx-core = { path = "../app-core" }
 beacn-link-protocol = { path = ".." }
-gpui-kit = "=0.8.0"
+gpui-kit = "=1.0.0"
 anyhow = "1"
 raw-window-handle = "=0.6.2"
 serde_json = "1"
 semver = "=1.0.28"
-sha2 = "=0.10.9"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "rustls-tls-native-roots"] }
+sha2 = "=0.11.3"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls"] }
 
 [workspace]
 
@@ -40,20 +40,18 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 debug = 1
 
 # Raise the window from the tray on Wayland (see vendor/README-LINX-PATCHES.md).
-# gpui-pre-linux is the Linux platform gpui-kit runs on; the direct dependency
-# reaches its LinX patch API (crate name gpui_linux).
+# gpui_platform_linux is the Linux platform official GPUI (gpui-kit's default)
+# runs on; the direct dependency reaches its LinX patch API.
 [target.'cfg(target_os = "linux")'.dependencies]
-gpui-pre-linux = "=0.3.9"
-linx-fast = { package = "gpui-fast", version = "=0.1.10", optional = true, default-features = false }
-linx-fast-linux = { package = "gpui-fast-linux", version = "=0.1.10", optional = true }
+gpui_platform_linux = { version = "=0.3.0", default-features = false }
+linx-fast = { package = "gpui-fast", version = "=0.1.23", optional = true, default-features = false }
+linx-fast-linux = { package = "gpui-fast-linux", version = "=0.1.23", optional = true, default-features = false }
 # The Sound map's system-wide shortcut (Global Shortcuts portal).
-ashpd = { version = "=0.13.13", default-features = false, features = ["global_shortcuts", "async-io"] }
+ashpd = { version = "=0.14.3", default-features = false, features = ["global_shortcuts", "async-io"] }
 tokio = { version = "1", features = ["rt", "net", "time"] }
 futures-util = "0.3"
 
 [patch.crates-io]
 gpui-fast = { path = "../vendor/gpui-fast" }
 gpui-fast-linux = { path = "../vendor/gpui-fast-linux" }
-ksni = { path = "../vendor/ksni" }
-gpui-pre-linux = { path = "../vendor/gpui-pre-linux" }
-gpui-component = { path = "../vendor/gpui-component" }
+gpui_platform_linux = { path = "../vendor/gpui_platform_linux" }

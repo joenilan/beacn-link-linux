@@ -29,10 +29,23 @@ struct Item {
     /// xdg-activation token from the tray host for the latest click.
     token: Arc<Mutex<Option<String>>>,
 }
-impl ksni::Tray for Item {
-    fn provide_xdg_activation_token(&mut self, token: String) {
-        *self.token.lock().unwrap() = Some(token);
+/// xdg-activation token of the click being handled, if the tray host gave
+/// one. KDE may deliver it a moment after the click event starts.
+fn click_token() -> Option<String> {
+    if let Some(token) = ksni::current_xdg_activation_token() {
+        return Some(token);
     }
+    std::thread::sleep(std::time::Duration::from_millis(1));
+    ksni::current_xdg_activation_token()
+}
+impl Item {
+    fn remember_click_token(&mut self) {
+        if let Some(token) = click_token() {
+            *self.token.lock().unwrap() = Some(token);
+        }
+    }
+}
+impl ksni::Tray for Item {
     fn id(&self) -> String {
         "beacn-linx".into()
     }
@@ -75,6 +88,7 @@ impl ksni::Tray for Item {
         self.icon_pixmap()
     }
     fn activate(&mut self, _: i32, _: i32) {
+        self.remember_click_token();
         self.actions.fetch_or(SHOW, Ordering::Release);
     }
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
@@ -89,6 +103,7 @@ impl ksni::Tray for Item {
             StandardItem {
                 label: "Open LinX".into(),
                 activate: Box::new(|item: &mut Self| {
+                    item.remember_click_token();
                     item.actions.fetch_or(SHOW, Ordering::Release);
                 }),
                 ..Default::default()

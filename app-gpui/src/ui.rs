@@ -5,6 +5,7 @@ use beacn_linx_core::{
     worker::{Connection, Worker},
 };
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::TaskExt as _;
 use gpui_kit::{
     component::{
         Disableable, IconName, Sizable, Theme, ThemeMode,
@@ -1082,6 +1083,7 @@ impl Render for Interface {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.appearance.light = false;
                                         Theme::change(ThemeMode::Dark, Some(window), cx);
+                                        Theme::update(cx, |theme| theme.window_radius = px(10.));
                                         cx.notify();
                                     })),
                             )
@@ -1093,6 +1095,7 @@ impl Render for Interface {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.appearance.light = true;
                                         Theme::change(ThemeMode::Light, Some(window), cx);
+                                        Theme::update(cx, |theme| theme.window_radius = px(10.));
                                         cx.notify();
                                     })),
                             ),
@@ -1229,6 +1232,7 @@ fn launch(
             eprintln!("STUDIO GUI components initialized");
         }
         Theme::change(ThemeMode::Dark, None, cx);
+        Theme::update(cx, |theme| theme.window_radius = px(10.));
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -1270,7 +1274,7 @@ fn launch(
                 })
             },
         )
-        .expect("open LinX window");
+        .detach_and_log_err(cx);
         cx.activate(true);
     });
 }

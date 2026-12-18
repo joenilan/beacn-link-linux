@@ -914,11 +914,13 @@ impl SoundMap {
     }
 
     /// Scroll on an application: its own volume, in 5% steps.
-    fn scroll_volume(&mut self, key: String, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+    fn scroll_volume(&mut self, key: String, event: &ScrollEvent, cx: &mut Context<Self>) {
         cx.stop_propagation();
         let lines = match event.delta {
             ScrollDelta::Lines(p) => p.y,
             ScrollDelta::Pixels(p) => f32::from(p.y) / 40.,
+            #[cfg(feature = "gpui-fast")]
+            ScrollDelta::Pages(p) => p.y * 40.,
         };
         if lines == 0. {
             return;
@@ -1860,7 +1862,7 @@ impl Render for SoundMap {
                         MouseButton::Middle,
                         cx.listener(move |this, _: &MouseDownEvent, _, cx| this.toggle_mute(mute_key.clone(), cx)),
                     )
-                    .on_scroll_wheel(cx.listener(move |this, event: &ScrollWheelEvent, _, cx| {
+                    .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
                         this.scroll_volume(scroll_key.clone(), event, cx)
                     }))
                     .test_support(),
@@ -2070,7 +2072,12 @@ pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
             let _ = handle.update(cx, |_, window, _| window.refresh());
             return;
         }
+        cx.global_mut::<LinkCore>().map_window = None;
     }
+    if cx.global::<LinkCore>().map_opening {
+        return;
+    }
+    cx.global_mut::<LinkCore>().map_opening = true;
     cx.global_mut::<LinkCore>().map_close_requested = false;
     if let Some(token) = token {
         crate::platform_patch::set_pending_activation_token(token);
@@ -2080,8 +2087,6 @@ pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
         .primary_display()
         .map(|d| d.bounds())
         .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.))));
-    // No window frame: its shadow margin would offset the overlay.
-    let build = move |window: &mut Window, cx: &mut App| cx.new(|cx| SoundMap::new(minimal, window, cx));
     let overlay = WindowOptions {
         kind: WindowKind::LayerShell(layer_shell::LayerShellOptions {
             namespace: "linx-sound-map".into(),
@@ -2106,32 +2111,48 @@ pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
         focus: true,
         ..Default::default()
     };
-    let handle = match cx.open_window(overlay, build) {
-        Ok(handle) => Some(handle),
-        Err(error) => {
-            // No overlay layer (GNOME): a transparent fullscreen window.
-            eprintln!("LinX sound map: {error}; using a fullscreen window");
-            cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Fullscreen(bounds)),
-                    window_background: WindowBackgroundAppearance::Transparent,
-                    window_decorations: Some(WindowDecorations::Client),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("LinX Sound map".into()),
-                        appears_transparent: true,
+    // No window frame: its shadow margin would offset the overlay.
+    cx.spawn(async move |cx| {
+        let opened = match cx
+            .open_window(overlay, move |window, cx| {
+                cx.new(|cx| SoundMap::new(minimal, window, cx))
+            })
+            .await
+        {
+            Ok(handle) => Ok(handle),
+            Err(error) => {
+                // No overlay layer (GNOME): a transparent fullscreen window.
+                eprintln!("LinX sound map: {error}; using a fullscreen window");
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Fullscreen(bounds)),
+                        window_background: WindowBackgroundAppearance::Transparent,
+                        window_decorations: Some(WindowDecorations::Client),
+                        titlebar: Some(TitlebarOptions {
+                            title: Some("LinX Sound map".into()),
+                            appears_transparent: true,
+                            ..Default::default()
+                        }),
+                        app_id: Some("io.github.linx".into()),
                         ..Default::default()
-                    }),
-                    app_id: Some("io.github.linx".into()),
-                    ..Default::default()
-                },
-                build,
-            )
-            .map_err(|e| eprintln!("LinX sound map unavailable: {e}"))
-            .ok()
-        }
-    };
-    cx.global_mut::<LinkCore>().map_window = handle.map(|h| h.into());
-    cx.activate(true);
+                    },
+                    move |window, cx| cx.new(|cx| SoundMap::new(minimal, window, cx)),
+                )
+                .await
+            }
+        };
+        cx.update(|cx| {
+            cx.global_mut::<LinkCore>().map_opening = false;
+            match opened {
+                Ok(handle) => {
+                    cx.global_mut::<LinkCore>().map_window = Some(handle.into());
+                    cx.activate(true);
+                }
+                Err(error) => eprintln!("LinX sound map unavailable: {error}"),
+            }
+        });
+    })
+    .detach();
 }
 
 /// Same-user diagnostics: inspect the open map and feed it real pointer and
@@ -2196,11 +2217,12 @@ pub(crate) fn control(op: &str, request: &serde_json::Value, cx: &mut App) -> Re
                                 modifiers,
                                 click_count: 1,
                             }),
-                            Some("scroll") => PlatformInput::ScrollWheel(ScrollWheelEvent {
+                            Some("scroll") => PlatformInput::Scroll(ScrollEvent {
                             position,
                             delta: ScrollDelta::Lines(point(0., e["lines"].as_f64().unwrap_or(1.) as f32)),
                             modifiers,
                             touch_phase: TouchPhase::Moved,
+                            source: ScrollSource::Pointer,
                         }),
                         Some("middle") => PlatformInput::MouseDown(MouseDownEvent {
                             button: MouseButton::Middle,
@@ -2219,7 +2241,7 @@ pub(crate) fn control(op: &str, request: &serde_json::Value, cx: &mut App) -> Re
                 }
                 "map-key" => {
                     let key = request["key"].as_str().ok_or("Missing key")?;
-                    let keystroke = Keystroke::parse(key).map_err(|e| e.to_string())?;
+                    let keystroke = Keystroke::parse_with_os(key, OperatingSystem::Linux).map_err(|e| e.to_string())?;
                     window.dispatch_event(
                         PlatformInput::KeyDown(KeyDownEvent { keystroke, is_held: false, prefer_character_input: false }),
                         cx,

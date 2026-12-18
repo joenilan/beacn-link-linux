@@ -124,6 +124,7 @@ pub(crate) fn start(cx: &mut App) {
         let mut baseline = false;
         let mut last_scroll = Instant::now();
         let mut opened_picker = [false; 2];
+        let mut reported_closed = [false; 2];
         let mut closed_first = [false; 2];
         let mut closed_second = [false; 2];
         let mut closed_marks = [false; 2];
@@ -159,11 +160,17 @@ pub(crate) fn start(cx: &mut App) {
                     close_probe_windows(cx);
                     closed_first[cycle] = true;
                 }
-                if t >= 8.0 && !opened_picker[cycle] {
+                if t >= 8.0 && !reported_closed[cycle] {
                     mark(cx, "closed", cycle + 1, sample(cx));
-                    link_ui::open_console(cx);
-                    let _ = link_ui::memory_probe_picker(cx, None);
-                    opened_picker[cycle] = true;
+                    reported_closed[cycle] = true;
+                }
+                if t >= 8.0 && !opened_picker[cycle] {
+                    if cx.global::<LinkCore>().console_window.is_none() {
+                        link_ui::open_console(cx);
+                    }
+                    if link_ui::memory_probe_picker(cx, None).is_some() {
+                        opened_picker[cycle] = true;
+                    }
                 }
                 if (9.0..15.0).contains(&t) && last_scroll.elapsed() >= Duration::from_millis(100) {
                     let forward = t < 12.0;

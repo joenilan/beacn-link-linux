@@ -1,8 +1,8 @@
 // Modified by Longbridge for gpui-fast.
 //! `LayoutStats`: counters and timings describing the work a frame did, for benchmarks and profiling.
 
-use crate::{TaffyLayoutEngine, Window};
-use scheduler::Instant;
+use crate::{Window, taffy::TaffyLayoutEngine};
+use gpui_scheduler::Instant;
 use std::time::Duration;
 
 /// Counters describing the work the layout engine performed, for benchmarking
@@ -101,13 +101,13 @@ pub(crate) struct FramePhaseTimes {
     prepaint: Duration,
     paint: Duration,
     /// When the phase being timed began.
-    phase_started_at: Option<scheduler::Instant>,
+    phase_started_at: Option<gpui_scheduler::Instant>,
 }
 
 impl FramePhaseTimes {
     /// Starts timing the first phase of a frame.
     pub(crate) fn begin(&mut self) {
-        self.phase_started_at = Some(scheduler::Instant::now());
+        self.phase_started_at = Some(gpui_scheduler::Instant::now());
     }
 
     /// Ends the build phase, which [`LayoutStats::build_time`] reports, and
@@ -132,7 +132,7 @@ impl FramePhaseTimes {
 
     /// The time since the phase being timed began, starting the next one.
     fn lap(&mut self) -> Duration {
-        let now = scheduler::Instant::now();
+        let now = gpui_scheduler::Instant::now();
         let started_at = self.phase_started_at.replace(now).unwrap_or(now);
         now - started_at
     }
@@ -171,6 +171,19 @@ impl MeasureTally {
         if let Some(started_at) = started_at {
             self.time += started_at.elapsed();
         }
+    }
+
+    /// Counts a measurement of `node` started by [`Self::start`], under the
+    /// constraints it was measured under, noting the leaf measured.
+    pub(crate) fn measured(
+        &mut self,
+        started_at: Option<Instant>,
+        node: taffy::NodeId,
+        known_dimensions: crate::Size<Option<crate::Pixels>>,
+        available_space: crate::Size<crate::AvailableSpace>,
+    ) {
+        self.finish(started_at);
+        self.leaves.note(node, known_dimensions, available_space);
     }
 }
 

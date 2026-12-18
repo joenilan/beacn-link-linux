@@ -3,36 +3,47 @@
 Applied through `[patch.crates-io]` in `app-gpui/Cargo.toml`. Each directory is
 the published crate source with the changes below; licenses are unchanged.
 
-- `ksni` 0.3.6 (Unlicense): implements KDE's
-  `org.kde.StatusNotifierItem.ProvideXdgActivationToken` and passes the token
-  to the new `Tray::provide_xdg_activation_token` callback.
-- `gpui-pre-linux` 0.3.9 (Apache-2.0; modified), the Linux platform
-  `gpui-kit` 0.8.0 runs on (its crate name is `gpui_linux`): adds
-  `gpui_linux::set_pending_activation_token`. On Wayland the next new toplevel
-  window, or the next `activate` of an existing one, uses that xdg-activation
-  token so the compositor raises and focuses the window. Also adds
-  `gpui_linux::request_launch_activation_token`: the next `activate` asks the
-  compositor for a token from the latest click instead, for a process LinX
-  starts (the updater's *Restart LinX*), so the new window opens in front.
+- `gpui_platform_linux` 0.3.0 (Apache-2.0; modified), the Linux platform of
+  official GPUI 0.3.0 that `gpui-kit` 1.0.0 runs on by default: adds
+  `gpui_platform_linux::set_pending_activation_token`. On Wayland the next new
+  toplevel window, or the next `activate` of an existing one, uses that
+  xdg-activation token so the compositor raises and focuses the window instead
+  of only marking it urgent. Also adds
+  `gpui_platform_linux::request_launch_activation_token`: the next `activate`
+  asks the compositor for a token from the latest click instead, for a process
+  LinX starts (the updater's *Restart LinX*), so the new window opens in front.
 
-  Also: newer KWin offers blur only through the standard
-  `ext_background_effect_v1` protocol, not `org_kde_kwin_blur`; a window
-  with `WindowBackgroundAppearance::Blurred` now uses it when present
-  (`globals.background_effect`, `update_window`). The Sound map blurs the
-  desktop behind it this way.
+  Both let a tray click bring LinX's window to the front on Wayland (KWin's
+  focus stealing prevention otherwise only marks it as wanting attention);
+  verified earlier with WAYLAND_DEBUG: a tray click activates with KDE's own
+  token. Official GPUI 0.3.0 already uses the standard
+  `ext_background_effect_v1` blur protocol, so the older blur patch is no
+  longer needed.
 
-Both let a tray click bring LinX's window to the front on Wayland (KWin's focus
-stealing prevention otherwise only marks it as wanting attention). Until
-0.1.10 this patch lived in `gpui-fast-linux`, which `gpui-kit` does not use
-without its `gpui-fast` feature, so it never reached the windows; verified
-now with WAYLAND_DEBUG: a tray click activates with KDE's own token.
+- `gpui-fast-linux` 0.1.23 (Apache-2.0, Longbridge; modified), the Linux
+  platform for the optional GPUI Fast backend: the same two
+  activation-token functions as above. Upstream already supports the standard
+  background-blur protocol.
 
-- `gpui-component` 0.8.0 (Apache-2.0, Longbridge; modified): the Linux
-  client-side window frame (`src/window_border.rs`) rounds all four corners at
-  10px instead of drawing a square frame, border and shadow. LinX opens its
-  window with a transparent root surface and paints its own rounded console,
-  so the desktop shows through the corners as on Windows.
+- `gpui-fast` 0.1.23 (Apache-2.0, Longbridge; modified): experimental,
+  opt-in backend patch. Upstream 0.1.23 now carries a node-count budget for
+  inactive list rows (`LIST_ROW_NODE_LINGER_MAX`, 8192) and per-cache byte
+  limits for its three path caches. LinX adds a single total payload budget
+  across those caches and diagnostic probe counters behind `linx-path-probe`,
+  forwarded only by the opt-in `perf-harness` build when Fast is selected; see
+  `gpui-fast/LINX_PATCH.md`. `fast-memory-review` labels a separate ordinary DEV
+  candidate and does not enable the synthetic benchmark harness. The default
+  release backend stays GPUI Kit 1.0.0 on official GPUI.
 
-Experimental backend: `gpui-fast` 0.1.10 carries only Jawjack's inactive list-node budget (see `gpui-fast/LINX_PATCH.md`). `gpui-fast-linux` 0.1.10 carries the corresponding activation-token and standard background-blur patches ported in Wavelane. Select that platform's patch API when Fast owns the windows; GPUI Kit 0.8.0 remains on its default backend unless the app feature `gpui-fast` is enabled.
+Removed vendored crates after the GPUI Kit 1.0 upgrade:
 
-The experimental Fast backend also includes an 8 MiB two-generation tessellated-path payload limit ported from Wavelane; see `gpui-fast/LINX_PATCH.md`. The limit excludes bookkeeping and allocations still owned by rendering scenes. Its diagnostic policy override/counters are enabled only by `perf-harness`; `fast-memory-review` is an ordinary DEV build with a distinct badge and title.
+- `ksni` 0.3.6: upstream 0.3.9 implements
+  `org.kde.StatusNotifierItem.ProvideXdgActivationToken` and exposes
+  `ksni::current_xdg_activation_token()`, which the tray now reads inside its
+  click callbacks.
+- `gpui-component` 0.8.0: upstream 1.0.0 implements rounded client-side window
+  corners through `Theme::window_radius` and `window.set_client_corner_radii`;
+  LinX sets the theme window radius to 10px.
+- `gpui-pre-linux` 0.3.9: superseded by `gpui_platform_linux` 0.3.0 when
+  `gpui-kit` 1.0.0 moved its default backend from the `gpui-pre` snapshot to
+  official GPUI 0.3.0.

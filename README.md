@@ -166,7 +166,7 @@ check and link to the release page.
 
 Use a Linux desktop with
 PipeWire and WirePlumber, connect BEACN Studio to the Linux PC, and run
-BEACN App on the Windows streaming PC. The GPUI app uses the Rust 1.99.0
+BEACN App on the Windows streaming PC. The GPUI app uses the Rust 1.100.1
 toolchain pinned in `app-gpui/rust-toolchain.toml`. The native build needs a
 C compiler, `pkg-config`, PipeWire/SPA development headers 1.0 or newer
 (`libpipewire-0.3-dev` on Debian/Ubuntu, `pipewire-devel` on Fedora) and

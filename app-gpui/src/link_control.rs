@@ -171,7 +171,7 @@ fn execute(
         "map-state" | "map-input" | "map-key" | "map-minimal" | "map-devices" => crate::sound_map::control(op, request, cx),
         "map" => {
             crate::sound_map::toggle(None, cx);
-            Ok(json!({"open":cx.global::<super::LinkCore>().map_window.is_some()}))
+            Ok(json!({"open":cx.global::<super::LinkCore>().map_window.is_some() || cx.global::<super::LinkCore>().map_opening}))
         }
         _ => Err(
             "Unknown op. Use state, components, click, text, scroll, resize, screenshot, pause, connect, place, place-all, map or quit."

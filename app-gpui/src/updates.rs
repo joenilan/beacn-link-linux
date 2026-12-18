@@ -1072,8 +1072,6 @@ fn client(timeout: Duration) -> Result<reqwest::blocking::Client, String> {
                 attempt.error("redirect not allowed")
             }
         }))
-        .tls_built_in_webpki_certs(false)
-        .tls_built_in_native_certs(true)
         .https_only(true)
         .user_agent(concat!("LinX/", env!("CARGO_PKG_VERSION")))
         .build()

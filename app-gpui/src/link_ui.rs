@@ -59,8 +59,14 @@ pub(crate) struct LinkCore {
     pub(crate) hidden_outputs: std::collections::BTreeSet<String>,
     /// The console window, once opened.
     pub(crate) console_window: Option<AnyWindowHandle>,
+    /// The console window is being opened (window creation is asynchronous).
+    pub(crate) console_opening: bool,
+    /// Show the console minimized once it opens (no tray at login).
+    console_minimize_on_open: bool,
     /// The Sound map overlay, while open.
     pub(crate) map_window: Option<AnyWindowHandle>,
+    /// The Sound map window is being opened (window creation is asynchronous).
+    pub(crate) map_opening: bool,
     /// The Sound map shows lanes instead of orbits.
     pub(crate) map_minimal: bool,
     /// The Sound map draws light (no blur, shadows or flowing cables): the
@@ -1543,6 +1549,7 @@ impl Render for LinkInterface {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.appearance.light = false;
                                         Theme::change(ThemeMode::Dark, Some(window), cx);
+                                        Theme::update(cx, |theme| theme.window_radius = px(FRAME_RADIUS));
                                         cx.notify();
                                     })),
                             )
@@ -1554,6 +1561,7 @@ impl Render for LinkInterface {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.appearance.light = true;
                                         Theme::change(ThemeMode::Light, Some(window), cx);
+                                        Theme::update(cx, |theme| theme.window_radius = px(FRAME_RADIUS));
                                         cx.notify();
                                     })),
                             ),
@@ -1682,43 +1690,68 @@ impl Render for LinkInterface {
 pub(crate) fn open_console(cx: &mut App) {
     if let Some(window) = cx.global::<LinkCore>().console_window {
         if cx.windows().contains(&window) {
+            cx.global_mut::<LinkCore>().console_minimize_on_open = false;
             cx.activate(true);
             let _ = window.update(cx, |_, window, _| window.activate_window());
             return;
         }
+        cx.global_mut::<LinkCore>().console_window = None;
     }
-    let handle = open_console_window(
-            WindowOptions {
-                // The console is designed at 788x568; the window adds the
-                // client-side shadow margin around it so nothing scrolls.
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(788. + 2. * FRAME_SHADOW), px(568. + 2. * FRAME_SHADOW)),
-                    cx,
-                ))),
-                window_min_size: Some(size(
-                    px(420. + 2. * FRAME_SHADOW),
-                    px(380. + 2. * FRAME_SHADOW),
-                )),
-                // LinX draws its own title bar: drag the header to move,
-                // its own minimize/close buttons, edges to resize.
-                titlebar: Some(TitlebarOptions {
-                    title: Some(if crate::updates::dev_build() { if cfg!(feature = "fast-memory-review") { "LinX Dev · Fast Memory Test" } else { "LinX Dev" } } else { "LinX" }.into()),
-                    appears_transparent: true,
-                    ..Default::default()
-                }),
-                window_decorations: Some(WindowDecorations::Client),
-                window_background: WindowBackgroundAppearance::Transparent,
-                // Matches io.github.linx.desktop so docks show LinX's icon.
-                app_id: Some("io.github.linx".into()),
-                ..Default::default()
-            },
+    if cx.global::<LinkCore>().console_opening {
+        return;
+    }
+    cx.global_mut::<LinkCore>().console_opening = true;
+    let options = WindowOptions {
+        // The console is designed at 788x568; the window adds the
+        // client-side shadow margin around it so nothing scrolls.
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(788. + 2. * FRAME_SHADOW), px(568. + 2. * FRAME_SHADOW)),
             cx,
-            |window, cx| cx.new(|cx| LinkInterface::new(window, cx)),
-        )
-        .expect("open LinX window");
-    cx.global_mut::<LinkCore>().console_window = Some(handle.into());
-    cx.activate(true);
+        ))),
+        window_min_size: Some(size(
+            px(420. + 2. * FRAME_SHADOW),
+            px(380. + 2. * FRAME_SHADOW),
+        )),
+        // LinX draws its own title bar: drag the header to move,
+        // its own minimize/close buttons, edges to resize.
+        titlebar: Some(TitlebarOptions {
+            title: Some(if crate::updates::dev_build() { if cfg!(feature = "fast-memory-review") { "LinX Dev · Fast Memory Test" } else { "LinX Dev" } } else { "LinX" }.into()),
+            appears_transparent: true,
+            ..Default::default()
+        }),
+        window_decorations: Some(WindowDecorations::Client),
+        window_background: WindowBackgroundAppearance::Transparent,
+        // Matches io.github.linx.desktop so docks show LinX's icon.
+        app_id: Some("io.github.linx".into()),
+        ..Default::default()
+    };
+    cx.spawn(async move |cx| {
+        let opened = cx
+            .open_window(options, |window, cx| {
+                let view = cx.new(|cx| LinkInterface::new(window, cx));
+                cx.new(|cx| base::Root::new(view, window, cx).bg(transparent_black()))
+            })
+            .await;
+        cx.update(|cx| {
+            cx.global_mut::<LinkCore>().console_opening = false;
+            match opened {
+                Ok(handle) => {
+                    let minimize =
+                        std::mem::take(&mut cx.global_mut::<LinkCore>().console_minimize_on_open);
+                    let handle: AnyWindowHandle = handle.into();
+                    cx.global_mut::<LinkCore>().console_window = Some(handle);
+                    if minimize {
+                        let _ = handle.update(cx, |_, window, _| window.minimize_window());
+                    } else {
+                        cx.activate(true);
+                    }
+                }
+                Err(error) => eprintln!("LinX console unavailable: {error}"),
+            }
+        });
+    })
+    .detach();
 }
 
 /// Put the synthetic console in the same real picker state as list-scroll.
@@ -1743,20 +1776,6 @@ pub(crate) fn memory_probe_picker(cx: &mut App, direction: Option<f32>) -> Optio
         });
     }
     Some(f32::from(view.read(cx).benchmark_scroll.offset().y))
-}
-
-/// Like `gpui_kit::open_window`, but the root surface stays transparent: the
-/// client-side frame is rounded (see vendor/README-LINX-PATCHES.md), and only
-/// the console body paints, so no square background shows at the corners.
-fn open_console_window<V: Render>(
-    options: WindowOptions,
-    cx: &mut App,
-    build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
-) -> anyhow::Result<WindowHandle<base::Root>> {
-    cx.open_window(options, |window, cx| {
-        let view = build(window, cx);
-        cx.new(|cx| base::Root::new(view, window, cx).bg(transparent_black()))
-    })
 }
 
 /// Round the console body inside the frame's 1px border, square on the
@@ -1807,6 +1826,7 @@ pub fn run(
     application().with_assets(crate::ui::Assets).run(move |cx| {
         init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
+        Theme::update(cx, |theme| theme.window_radius = px(FRAME_RADIUS));
         cx.set_quit_mode(QuitMode::Explicit);
         cx.set_global(LinkCore {
             worker: LinkWorker::spawn(),
@@ -1820,7 +1840,10 @@ pub fn run(
             update_unseen: false,
             hidden_outputs: beacn_linx_core::link::HiddenOutputs::user().load(),
             console_window: None,
+            console_opening: false,
+            console_minimize_on_open: false,
             map_window: None,
+            map_opening: false,
             map_minimal: false,
             map_light: std::env::var("VK_DRIVER_FILES").is_ok_and(|f| f.contains("lvp_icd")),
             map_close_requested: false,
@@ -1902,6 +1925,7 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
     application().with_assets(crate::ui::Assets).run(move |cx| {
         init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
+        Theme::update(cx, |theme| theme.window_radius = px(FRAME_RADIUS));
         cx.set_quit_mode(QuitMode::Explicit);
         cx.set_global(LinkCore {
             worker: LinkWorker::synthetic(initial),
@@ -1915,7 +1939,10 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
             update_unseen: false,
             hidden_outputs: Default::default(),
             console_window: None,
+            console_opening: false,
+            console_minimize_on_open: false,
             map_window: None,
+            map_opening: false,
             map_minimal: false,
             map_light: std::env::var("VK_DRIVER_FILES").is_ok_and(|f| f.contains("lvp_icd")),
             map_close_requested: false,
@@ -1934,15 +1961,6 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
             "list-scroll" | "repeated-open-close" => open_console(cx),
             _ => unreachable!(),
         }
-        if scene == "list-scroll" {
-            if let Some(handle) = cx.global::<LinkCore>().console_window.and_then(|h| h.downcast::<base::Root>()) {
-                if let Ok(view) = handle.update(cx, |root, _, _| root.view().clone().downcast::<LinkInterface>().ok()) {
-                    if let Some(view) = view {
-                        view.update(cx, |ui, cx| { ui.catalog_open = true; ui.channel = 1; cx.notify(); });
-                    }
-                }
-            }
-        }
         cx.spawn(async move |cx| {
             let start = std::time::Instant::now();
             let mut sampled = false;
@@ -1956,6 +1974,7 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
             let mut scroll_forward = 0u64;
             let mut scroll_backward = 0u64;
             let mut max_scroll_px = 0.0f32;
+            let mut picker_prepared = scene != "list-scroll";
             eprintln!("BENCH_READY scene={scene} pid={}", std::process::id());
             loop {
                 cx.background_executor().timer(Duration::from_millis(80)).await;
@@ -1963,6 +1982,16 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
                 let finish = elapsed >= Duration::from_secs(seconds + 3)
                     && (scene != "list-scroll" || scroll_step % 16 == 0);
                 let _ = cx.update(|cx| {
+                    if !picker_prepared && elapsed >= Duration::from_millis(200) {
+                        if let Some(handle) = cx.global::<LinkCore>().console_window.and_then(|h| h.downcast::<base::Root>()) {
+                            if let Ok(view) = handle.update(cx, |root, _, _| root.view().clone().downcast::<LinkInterface>().ok()) {
+                                if let Some(view) = view {
+                                    view.update(cx, |ui, cx| { ui.catalog_open = true; ui.channel = 1; cx.notify(); });
+                                    picker_prepared = true;
+                                }
+                            }
+                        }
+                    }
                     if !sampled && elapsed >= Duration::from_secs(3) {
                         (ui_start, map_start) = crate::perf_harness::counter_snapshot();
                         let handle = cx.global::<LinkCore>().map_window.or(cx.global::<LinkCore>().console_window);
@@ -2143,10 +2172,8 @@ fn reveal_if_no_tray(cx: &mut App) {
         return;
     }
     cx.global_mut::<LinkCore>().hidden_since = None;
+    cx.global_mut::<LinkCore>().console_minimize_on_open = true;
     open_console(cx);
-    if let Some(window) = cx.global::<LinkCore>().console_window {
-        let _ = window.update(cx, |_, window, _| window.minimize_window());
-    }
 }
 
 /// Mirror status into the tray and handle its menu. True requests Quit.

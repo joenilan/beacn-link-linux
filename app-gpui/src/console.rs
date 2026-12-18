@@ -439,7 +439,7 @@ fn interactive_fader(pair: u8, block: Div, current: Level, on_level: OnLevel) ->
                 drag(event.position.y, window, cx)
             }
         })
-        .on_scroll_wheel(move |event, window, cx| {
+        .on_scroll(move |event, window, cx| {
             let dy = f32::from(event.delta.pixel_delta(px(20.)).y);
             if dy == 0.0 {
                 return;
