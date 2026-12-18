@@ -673,6 +673,564 @@ impl LinkInterface {
 }
 
 impl LinkInterface {
+    /// The Settings sheet: grouped connection, appearance, updates and app
+    /// guidance in a centered modal.
+    fn settings_panel(
+        &self,
+        p: &crate::appearance::Colors,
+        cx: &mut Context<Self>,
+        width: f32,
+    ) -> Stateful<Div> {
+        let accent = p.channels[0];
+        let quit_fg = if self.appearance.light { 0xa1373d } else { 0xe58a8a };
+        let autostart = cx.global::<LinkCore>().autostart;
+        let headless = beacn_linx_core::autostart::headless();
+        let update = cx.global::<LinkCore>().updates.view();
+        let checking = update.phase == crate::updates::Phase::Checking;
+        let update_dot = match &update.phase {
+            crate::updates::Phase::Failed => 0xe58a8a,
+            crate::updates::Phase::Available
+            | crate::updates::Phase::Ready
+            | crate::updates::Phase::Downloading { .. }
+            | crate::updates::Phase::Installing
+            | crate::updates::Phase::Installed => p.channels[3],
+            crate::updates::Phase::Checking => p.channels[2],
+            _ => if self.appearance.light { 0x2e8b57 } else { 0x61d889 },
+        };
+
+        let connection = settings_card(p)
+            .child(setting_row(
+                "Connect on launch",
+                "Open the Studio link automatically when LinX starts.",
+                p,
+                false,
+                Switch::new("auto-connect")
+                    .small()
+                    .color(rgb(accent))
+                    .checked(self.view.auto_connect)
+                    .accessibility_label("Connect on launch")
+                    .on_change(cx.listener(|this, enabled, _, cx| {
+                        this.send(LinkCommand::AutoConnect(*enabled), cx)
+                    })),
+            ))
+            .child(settings_divider(p))
+            .child(setting_row(
+                "Launch at login",
+                "Start LinX in the background when you sign in.",
+                p,
+                false,
+                Switch::new("launch-at-login")
+                    .small()
+                    .color(rgb(accent))
+                    .checked(autostart)
+                    .accessibility_label("Launch at login")
+                    .on_change(cx.listener(|this, enabled: &bool, _, cx| {
+                        let mut args = cx.global::<LinkCore>().login_args.clone();
+                        if beacn_linx_core::autostart::headless() {
+                            args.push("--headless".into());
+                        }
+                        match beacn_linx_core::autostart::set(*enabled, &args) {
+                            Ok(()) => {
+                                cx.global_mut::<LinkCore>().autostart = *enabled;
+                                this.feedback = None;
+                            }
+                            Err(error) => this.feedback = Some(error),
+                        }
+                        cx.notify();
+                    })),
+            ))
+            .child(settings_divider(p))
+            .child(setting_row(
+                "Background at login",
+                "Routing and the tray only — about 30 MB instead of the full window.",
+                p,
+                !autostart,
+                Switch::new("launch-headless")
+                    .small()
+                    .color(rgb(accent))
+                    .checked(headless)
+                    .disabled(!autostart)
+                    .accessibility_label("Background at login")
+                    .on_change(cx.listener(|this, headless: &bool, _, cx| {
+                        let mut args = cx.global::<LinkCore>().login_args.clone();
+                        if *headless {
+                            args.push("--headless".into());
+                        }
+                        this.feedback = beacn_linx_core::autostart::set(true, &args).err();
+                        cx.notify();
+                    })),
+            ));
+
+        let tip = settings_card(p).child(
+            div()
+                .p(px(12.))
+                .flex()
+                .items_start()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .size(px(28.))
+                        .flex_shrink_0()
+                        .rounded(px(8.))
+                        .bg(tint(p.channels[2], 0.14))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            svg()
+                                .path("console/orbit.svg")
+                                .size(px(15.))
+                                .text_color(rgb(p.channels[2])),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.text))
+                                .child("Route apps from anywhere"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .line_height(px(14.))
+                                .text_color(rgb(p.muted))
+                                .child("Open the Sound map to drag apps onto a Link channel or device. Scroll on an app for volume, middle-click to mute."),
+                        )
+                        .child(
+                            div()
+                                .mt(px(2.))
+                                .self_start()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(tint(p.line, 0.8))
+                                .bg(tint(p.surface, 0.55))
+                                .font_family("Consolas")
+                                .text_size(px(9.))
+                                .text_color(rgb(p.muted))
+                                .child("Ctrl + Alt + M"),
+                        ),
+                ),
+        );
+
+        let left = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(settings_label("CONNECTION", p))
+            .child(connection)
+            .child(div().h(px(6.)))
+            .child(settings_label("SOUND MAP", p))
+            .child(tip);
+
+        let mut theme_tiles = div().flex().gap(px(8.));
+        for (dark_mode, label) in [(true, "Dark"), (false, "Light")] {
+            let selected = self.appearance.light != dark_mode;
+            let id = if dark_mode { "theme-dark" } else { "theme-light" };
+            let preview = crate::appearance::Appearance {
+                light: !dark_mode,
+                accent: self.appearance.accent,
+            }
+            .colors();
+            let mut strips = div().flex().flex_1().gap(px(3.));
+            for channel in 0..4 {
+                strips = strips.child(
+                    div()
+                        .flex_1()
+                        .h_full()
+                        .rounded(px(2.))
+                        .bg(rgb(preview.surface))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h(px(2.))
+                                .w_full()
+                                .bg(rgb(preview.channels[channel])),
+                        ),
+                );
+            }
+            let mode = if dark_mode { ThemeMode::Dark } else { ThemeMode::Light };
+            theme_tiles = theme_tiles.child(
+                div()
+                    .id(id)
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.appearance.light = !dark_mode;
+                        Theme::change(mode, Some(window), cx);
+                        Theme::update(cx, |theme| theme.window_radius = px(FRAME_RADIUS));
+                        cx.notify();
+                    }))
+                    .test_support()
+                    .child(
+                        div()
+                            .h(px(54.))
+                            .w_full()
+                            .rounded(px(8.))
+                            .border(px(if selected { 1.5 } else { 1. }))
+                            .border_color(if selected { tint(accent, 1.0) } else { tint(p.line, 0.85) })
+                            .bg(rgb(preview.background))
+                            .p(px(6.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(div().size(px(5.)).rounded_full().bg(rgb(preview.channels[0])))
+                                    .child(
+                                        div()
+                                            .w(px(22.))
+                                            .h(px(3.))
+                                            .rounded(px(1.5))
+                                            .bg(rgb(preview.muted)),
+                                    )
+                                    .child(div().flex_1())
+                                    .child(
+                                        div()
+                                            .w(px(14.))
+                                            .h(px(3.))
+                                            .rounded(px(1.5))
+                                            .bg(rgb(preview.line)),
+                                    ),
+                            )
+                            .child(strips),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(5.))
+                            .when(selected, |row| {
+                                row.child(div().size(px(4.)).rounded_full().bg(rgb(accent)))
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .when(selected, |t| t.font_weight(FontWeight::MEDIUM))
+                                    .text_color(rgb(if selected { p.text } else { p.muted }))
+                                    .child(label),
+                            ),
+                    ),
+            );
+        }
+
+        let mut swatches = div().flex().items_start().justify_between().gap(px(2.));
+        for option in crate::appearance::Accent::ALL {
+            let selected = self.appearance.accent == option;
+            let colors = crate::appearance::Appearance {
+                light: self.appearance.light,
+                accent: option,
+            }
+            .colors()
+            .channels;
+            swatches = swatches.child(
+                div()
+                    .id(SharedString::from(format!("accent-{}", option.label().to_lowercase())))
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(4.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.appearance.accent = option;
+                        cx.notify();
+                    }))
+                    .test_support()
+                    .child(
+                        div()
+                            .size(px(26.))
+                            .rounded_full()
+                            .border(px(1.5))
+                            .border_color(if selected { tint(p.text, 1.0) } else { tint(p.background, 0.0) })
+                            .p(px(3.))
+                            .child(
+                                div()
+                                    .size_full()
+                                    .rounded_full()
+                                    .bg(linear_gradient(
+                                        135.,
+                                        linear_color_stop(rgb(colors[0]), 0.),
+                                        linear_color_stop(rgb(colors[1]), 1.),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(8.5))
+                            .text_color(rgb(if selected { p.text } else { p.muted }))
+                            .child(option.label()),
+                    ),
+            );
+        }
+
+        let appearance = settings_card(p).child(
+            div()
+                .p(px(12.))
+                .flex()
+                .flex_col()
+                .gap(px(11.))
+                .child(theme_tiles)
+                .child(div().h(px(1.)).w_full().bg(tint(p.line, 0.55)))
+                .child(swatches),
+        );
+
+        let updates = settings_card(p)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .px(px(12.))
+                    .py(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_start()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .mt(px(4.))
+                                    .size(px(7.))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(rgb(update_dot)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(p.text))
+                                            .child("Software update"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .line_height(px(13.))
+                                            .text_color(rgb(p.muted))
+                                            .child(update_status(&update)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Button::new("check-updates")
+                            .ghost()
+                            .small()
+                            .px(px(8.))
+                            .text_color(rgb(accent))
+                            .label(if checking { "Checking…" } else { "Check now" })
+                            .disabled(checking)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.global_mut::<LinkCore>().updates.check_now();
+                                this.feedback = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(settings_divider(p))
+            .child(setting_row(
+                "Check automatically",
+                "Look for new releases every six hours.",
+                p,
+                false,
+                Switch::new("update-checks")
+                    .small()
+                    .color(rgb(accent))
+                    .checked(update.mode == crate::updates::UpdateMode::Notify)
+                    .accessibility_label("Check for updates automatically")
+                    .on_change(cx.listener(|this, enabled: &bool, _, cx| {
+                        let mode = if *enabled {
+                            crate::updates::UpdateMode::Notify
+                        } else {
+                            crate::updates::UpdateMode::Off
+                        };
+                        this.feedback =
+                            cx.global_mut::<LinkCore>().updates.set_mode(mode).err();
+                        cx.notify();
+                    })),
+            ));
+
+        let right = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(settings_label("APPEARANCE", p))
+            .child(appearance)
+            .child(div().h(px(6.)))
+            .child(settings_label("UPDATES", p))
+            .child(updates);
+
+        panel(p)
+            .id("settings-panel")
+            .w(px(width))
+            .rounded(px(14.))
+            .shadow(vec![BoxShadow {
+                color: tint(0x000000, if self.appearance.light { 0.28 } else { 0.55 }),
+                offset: point(px(0.), px(14.)),
+                blur_radius: px(40.),
+                spread_radius: px(0.),
+                inset: false,
+            }])
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(rgb(blend(p.surface, p.background, 34)), 0.),
+                linear_color_stop(rgb(p.background), 1.),
+            ))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px(px(20.))
+                    .pt(px(15.))
+                    .pb(px(11.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(11.))
+                            .child(
+                                div()
+                                    .size(px(34.))
+                                    .flex_shrink_0()
+                                    .rounded(px(9.))
+                                    .border_1()
+                                    .border_color(tint(accent, 0.35))
+                                    .bg(tint(accent, 0.13))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        svg()
+                                            .path("console/sliders.svg")
+                                            .size(px(17.))
+                                            .text_color(rgb(accent)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(p.text))
+                                            .child("Settings"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(rgb(p.muted))
+                                            .child(format!(
+                                                "LinX {} · Audio routing & appearance",
+                                                env!("CARGO_PKG_VERSION")
+                                            )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        Button::new("close-settings")
+                            .ghost()
+                            .small()
+                            .size(px(28.))
+                            .p_0()
+                            .rounded(px(8.))
+                            .text_color(rgb(p.muted))
+                            .icon(IconName::Close)
+                            .tooltip("Close")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.catalog_open = false;
+                                this.settings = false;
+                                this.updates_open = false;
+                                this.outputs_open = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .gap(px(16.))
+                    .px(px(20.))
+                    .pb(px(12.))
+                    .child(left)
+                    .child(right),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(14.))
+                    .px(px(20.))
+                    .py(px(10.))
+                    .border_t_1()
+                    .border_color(tint(p.line, 0.6))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(10.))
+                            .line_height(px(14.))
+                            .text_color(rgb(p.muted))
+                            .child("Apps keep their channel through pauses and restarts. Faders set what this PC sends on each Link Out; the streaming PC's mix is unchanged."),
+                    )
+                    .child(
+                        Button::new("quit-app")
+                            .ghost()
+                            .small()
+                            .h(px(30.))
+                            .px(px(11.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(tint(quit_fg, 0.32))
+                            .bg(tint(quit_fg, 0.08))
+                            .text_color(rgb(quit_fg))
+                            .label("Quit LinX")
+                            .tooltip("Stop routing and quit. Closing the window keeps LinX running.")
+                            .on_click(|_, _, cx| {
+                                LinkCore::stop(cx);
+                                cx.quit();
+                            }),
+                    ),
+            )
+    }
+
     /// While sound plays on a device on this PC, shows that output's volume
     /// fader and mute in place of the Link channels, with the way back to
     /// BEACN Studio.
@@ -1013,6 +1571,98 @@ fn update_status(update: &crate::updates::UpdateView) -> String {
         (_, Some(latest)) => format!("LinX {latest} is available."),
         _ => format!("LinX {}", update.current),
     }
+}
+
+fn tint(color: u32, a: f32) -> Hsla {
+    let mut c: Hsla = rgb(color).into();
+    c.a = a;
+    c
+}
+
+fn blend(foreground: u32, background: u32, percent: u32) -> u32 {
+    let channel = |shift: u32| {
+        let a = ((foreground >> shift) & 0xff) * percent;
+        let b = ((background >> shift) & 0xff) * (100 - percent);
+        (a + b) / 100
+    };
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
+fn settings_label(title: &'static str, p: &crate::appearance::Colors) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .child(
+            div()
+                .w(px(10.))
+                .h(px(1.5))
+                .rounded(px(1.))
+                .bg(rgb(p.channels[0])),
+        )
+        .child(
+            crate::ui::tracked(title, 9., 1.15)
+                .text_color(rgb(p.muted)),
+        )
+}
+
+fn settings_card(p: &crate::appearance::Colors) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(tint(p.line, 0.75))
+        .bg(tint(p.well, 0.82))
+        .overflow_hidden()
+}
+
+fn settings_divider(p: &crate::appearance::Colors) -> Div {
+    div()
+        .h(px(1.))
+        .mx(px(12.))
+        .bg(tint(p.line, 0.5))
+}
+
+fn setting_row(
+    title: &'static str,
+    detail: &'static str,
+    p: &crate::appearance::Colors,
+    dimmed: bool,
+    control: impl IntoElement,
+) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(12.))
+        .px(px(12.))
+        .py(px(9.))
+        .when(dimmed, |row| row.opacity(0.45))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(p.text))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .line_height(px(13.5))
+                        .text_color(rgb(p.muted))
+                        .child(detail),
+                ),
+        )
+        .child(control)
 }
 
 fn panel(p: &crate::appearance::Colors) -> Div {
@@ -1467,172 +2117,11 @@ impl Render for LinkInterface {
                     }),
             );
         if self.settings {
-            let mut accents = div().flex().gap_2();
-            for accent in crate::appearance::Accent::ALL {
-                accents = accents.child(
-                    Button::new(SharedString::from(format!("accent-{}", accent.label().to_lowercase())))
-                        .ghost()
-                        .small()
-                        .label(accent.label())
-                        .bg(rgb(if self.appearance.accent == accent { p.surface } else { p.background }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.appearance.accent = accent;
-                            cx.notify();
-                        })),
-                );
-            }
+            let w = f32::from(console_width(window));
+            let panel_w = (w - 40.).min(560.).max(360.);
+            let left = ((w - panel_w) / 2.).max(12.);
             body = body.child(self.scrim("settings-scrim", cx)).child(
-                panel(&p)
-                    .id("settings-panel")
-                    .top(px(62.))
-                    .right(px(14.))
-                    .w(px(340.))
-                    .p_4()
-                    .gap_3()
-                    .child(panel_header("Settings", "close-settings", &p, cx))
-                    .child(
-                        Switch::new("auto-connect")
-                            .small()
-                            .label("Connect automatically when LinX opens")
-                            .checked(self.view.auto_connect)
-                            .on_change(cx.listener(|this, enabled, _, cx| {
-                                this.send(LinkCommand::AutoConnect(*enabled), cx)
-                            })),
-                    )
-                    .child(
-                        Switch::new("launch-at-login")
-                            .small()
-                            .label("Start LinX when you log in")
-                            .checked(cx.global::<LinkCore>().autostart)
-                            .on_change(cx.listener(|this, enabled: &bool, _, cx| {
-                                let mut args = cx.global::<LinkCore>().login_args.clone();
-                                if beacn_linx_core::autostart::headless() {
-                                    args.push("--headless".into());
-                                }
-                                match beacn_linx_core::autostart::set(*enabled, &args) {
-                                    Ok(()) => {
-                                        cx.global_mut::<LinkCore>().autostart = *enabled;
-                                        this.feedback = None;
-                                    }
-                                    Err(error) => this.feedback = Some(error),
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Switch::new("launch-headless")
-                            .small()
-                            .label("At login, start in the background without the window (uses less memory)")
-                            .disabled(!cx.global::<LinkCore>().autostart)
-                            .checked(beacn_linx_core::autostart::headless())
-                            .on_change(cx.listener(|this, headless: &bool, _, cx| {
-                                let mut args = cx.global::<LinkCore>().login_args.clone();
-                                if *headless {
-                                    args.push("--headless".into());
-                                }
-                                this.feedback = beacn_linx_core::autostart::set(true, &args).err();
-                                cx.notify();
-                            })),
-                    )
-                    .child({
-                        let update = cx.global::<LinkCore>().updates.view();
-                        let checking = update.phase == crate::updates::Phase::Checking;
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
-                            .child(
-                                Switch::new("update-checks")
-                                    .small()
-                                    .label("Check for updates automatically")
-                                    .checked(update.mode == crate::updates::UpdateMode::Notify)
-                                    .on_change(cx.listener(|this, enabled: &bool, _, cx| {
-                                        let mode = if *enabled {
-                                            crate::updates::UpdateMode::Notify
-                                        } else {
-                                            crate::updates::UpdateMode::Off
-                                        };
-                                        this.feedback =
-                                            cx.global_mut::<LinkCore>().updates.set_mode(mode).err();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .text_color(rgb(p.muted))
-                                            .child(update_status(&update)),
-                                    )
-                                    .child(
-                                        Button::new("check-updates")
-                                            .ghost()
-                                            .small()
-                                            .label(if checking { "Checking…" } else { "Check now" })
-                                            .disabled(checking)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                cx.global_mut::<LinkCore>().updates.check_now();
-                                                this.feedback = None;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                    })
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(p.muted))
-                            .child("Apps keep their channel when paused or restarted. Faders and mute set what this PC sends on each Link Out; the streaming PC's mix is unchanged."),
-                    )
-                    .child(div().text_xs().text_color(rgb(p.muted)).child("Appearance"))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                Button::new("theme-dark")
-                                    .ghost()
-                                    .small()
-                                    .label("Dark")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.appearance.light = false;
-                                        Theme::change(ThemeMode::Dark, Some(window), cx);
-                                        Theme::update(cx, |theme| theme.window_radius = px(FRAME_RADIUS));
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("theme-light")
-                                    .ghost()
-                                    .small()
-                                    .label("Light")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.appearance.light = true;
-                                        Theme::change(ThemeMode::Light, Some(window), cx);
-                                        Theme::update(cx, |theme| theme.window_radius = px(FRAME_RADIUS));
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(accents)
-                    .child(
-                        div().pt_2().child(
-                            Button::new("quit-app")
-                                .ghost()
-                                .small()
-                                .label("Quit LinX")
-                                .tooltip("Stop routing and quit. Closing the window keeps LinX running.")
-                                .on_click(|_, _, cx| {
-                                    LinkCore::stop(cx);
-                                    cx.quit();
-                                }),
-                        ),
-                    ),
+                self.settings_panel(&p, cx, panel_w).left(px(left)).top(px(62.)),
             );
         }
         if self.updates_open {
