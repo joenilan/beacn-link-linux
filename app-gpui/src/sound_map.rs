@@ -25,10 +25,10 @@ const SETTLE: Duration = Duration::from_millis(2500);
 /// Fade in quickly so the shortcut feels immediate; fade out promptly and
 /// smoothly, like Plasma's own overlays.
 const FADE_IN: Duration = Duration::from_millis(160);
-const FADE_OUT: Duration = Duration::from_millis(220);
+const FADE_OUT: Duration = Duration::from_millis(180);
 /// The fades with light drawing: fewer frames, as each one is costly there.
 const FADE_LIGHT_IN: Duration = Duration::from_millis(100);
-const FADE_LIGHT_OUT: Duration = Duration::from_millis(140);
+const FADE_LIGHT_OUT: Duration = Duration::from_millis(110);
 /// How dark the tint over the blurred desktop gets.
 const DIM: f32 = 0.32;
 /// The tint without blur (light drawing), a little darker to keep it calm.
@@ -791,17 +791,24 @@ impl SoundMap {
         }
     }
 
-    fn close(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing.is_none() {
             self.closing = Some(Instant::now());
             self.drag = None;
             self.lasso = None;
+            // The compositor keeps blurring behind a transparent surface;
+            // drop the blur at once so it does not linger after the content
+            // has faded away.
+            window.set_background_appearance(WindowBackgroundAppearance::Transparent);
             cx.notify();
         }
     }
 
     /// Cancel a fade-out and continue opening from the current opacity.
-    fn reopen(&mut self) {
+    fn reopen(&mut self, window: &mut Window) {
+        if !self.light {
+            window.set_background_appearance(WindowBackgroundAppearance::Blurred);
+        }
         let Some(at) = self.closing.take() else {
             self.closing = None;
             return;
@@ -809,7 +816,7 @@ impl SoundMap {
         let fade_out = self.fade_out().as_secs_f32();
         let fade_in = self.fade_in().as_secs_f32().max(0.001);
         let t_out = (at.elapsed().as_secs_f32() / fade_out).min(1.);
-        let remaining = t_out * t_out * (3. - 2. * t_out);
+        let remaining = (1. - t_out).powi(2);
         let t_in = 1. - remaining.cbrt();
         self.started = Instant::now()
             .checked_sub(Duration::from_secs_f32(fade_in * t_in))
@@ -853,10 +860,9 @@ impl SoundMap {
     fn shown_amount(&self) -> f32 {
         match self.closing {
             Some(at) => {
-                // Ease in-out toward transparent: visibly starts fading at
-                // once and settles smoothly.
+                // Starts fading immediately and settles smoothly to zero.
                 let t = (at.elapsed().as_secs_f32() / self.fade_out().as_secs_f32()).min(1.);
-                1. - t * t * (3. - 2. * t)
+                (1. - t).powi(2)
             }
             None => {
                 let t = (self.started.elapsed().as_secs_f32() / self.fade_in().as_secs_f32()).min(1.);
@@ -2231,7 +2237,7 @@ pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
                 cx.global_mut::<LinkCore>().map_close_requested = false;
                 if let Some(map) = handle.downcast::<SoundMap>() {
                     let _ = map.update(cx, |map, window, _| {
-                        map.reopen();
+                        map.reopen(window);
                         window.refresh();
                     });
                 }
