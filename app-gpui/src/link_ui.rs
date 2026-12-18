@@ -680,6 +680,7 @@ impl LinkInterface {
         p: &crate::appearance::Colors,
         cx: &mut Context<Self>,
         width: f32,
+        max_height: f32,
     ) -> Stateful<Div> {
         let accent = p.channels[0];
         let quit_fg = if self.appearance.light { 0xa1373d } else { 0xe58a8a };
@@ -701,7 +702,7 @@ impl LinkInterface {
         let connection = settings_card(p)
             .child(setting_row(
                 "Connect on launch",
-                "Open the Studio link automatically when LinX starts.",
+                "Open the Studio link when LinX starts.",
                 p,
                 false,
                 Switch::new("auto-connect")
@@ -716,7 +717,7 @@ impl LinkInterface {
             .child(settings_divider(p))
             .child(setting_row(
                 "Launch at login",
-                "Start LinX in the background when you sign in.",
+                "Start LinX when you sign in.",
                 p,
                 false,
                 Switch::new("launch-at-login")
@@ -742,7 +743,7 @@ impl LinkInterface {
             .child(settings_divider(p))
             .child(setting_row(
                 "Background at login",
-                "Routing and the tray only — about 30 MB instead of the full window.",
+                "Routing and tray only — about 30 MB.",
                 p,
                 !autostart,
                 Switch::new("launch-headless")
@@ -763,15 +764,15 @@ impl LinkInterface {
 
         let tip = settings_card(p).child(
             div()
-                .p(px(12.))
+                .p(px(10.))
                 .flex()
                 .items_start()
-                .gap(px(10.))
+                .gap(px(9.))
                 .child(
                     div()
-                        .size(px(28.))
+                        .size(px(26.))
                         .flex_shrink_0()
-                        .rounded(px(8.))
+                        .rounded(px(7.))
                         .bg(tint(p.channels[2], 0.14))
                         .flex()
                         .items_center()
@@ -779,7 +780,7 @@ impl LinkInterface {
                         .child(
                             svg()
                                 .path("console/orbit.svg")
-                                .size(px(15.))
+                                .size(px(14.))
                                 .text_color(rgb(p.channels[2])),
                         ),
                 )
@@ -789,7 +790,7 @@ impl LinkInterface {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(3.))
+                        .gap(px(2.))
                         .child(
                             div()
                                 .text_size(px(11.5))
@@ -800,22 +801,22 @@ impl LinkInterface {
                         .child(
                             div()
                                 .text_size(px(10.))
-                                .line_height(px(14.))
+                                .line_height(px(13.5))
                                 .text_color(rgb(p.muted))
-                                .child("Open the Sound map to drag apps onto a Link channel or device. Scroll on an app for volume, middle-click to mute."),
+                                .child("Drag apps to a channel or device. Scroll an app for volume, middle-click to mute."),
                         )
                         .child(
                             div()
-                                .mt(px(2.))
+                                .mt(px(1.))
                                 .self_start()
-                                .px(px(6.))
-                                .py(px(2.))
+                                .px(px(5.))
+                                .py(px(1.5))
                                 .rounded(px(4.))
                                 .border_1()
                                 .border_color(tint(p.line, 0.8))
                                 .bg(tint(p.surface, 0.55))
                                 .font_family("Consolas")
-                                .text_size(px(9.))
+                                .text_size(px(8.5))
                                 .text_color(rgb(p.muted))
                                 .child("Ctrl + Alt + M"),
                         ),
@@ -823,18 +824,17 @@ impl LinkInterface {
         );
 
         let left = div()
-            .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(6.))
             .child(settings_label("CONNECTION", p))
             .child(connection)
-            .child(div().h(px(6.)))
+            .child(div().h(px(4.)))
             .child(settings_label("SOUND MAP", p))
             .child(tip);
 
-        let mut theme_tiles = div().flex().gap(px(8.));
+        let mut theme_tiles = div().flex().gap(px(6.));
         for (dark_mode, label) in [(true, "Dark"), (false, "Light")] {
             let selected = self.appearance.light != dark_mode;
             let id = if dark_mode { "theme-dark" } else { "theme-light" };
@@ -868,7 +868,7 @@ impl LinkInterface {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(px(5.))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.appearance.light = !dark_mode;
@@ -879,16 +879,16 @@ impl LinkInterface {
                     .test_support()
                     .child(
                         div()
-                            .h(px(54.))
+                            .h(px(48.))
                             .w_full()
                             .rounded(px(8.))
                             .border(px(if selected { 1.5 } else { 1. }))
                             .border_color(if selected { tint(accent, 1.0) } else { tint(p.line, 0.85) })
                             .bg(rgb(preview.background))
-                            .p(px(6.))
+                            .p(px(5.))
                             .flex()
                             .flex_col()
-                            .gap(px(5.))
+                            .gap(px(4.))
                             .child(
                                 div()
                                     .flex()
@@ -949,7 +949,7 @@ impl LinkInterface {
                     .flex()
                     .flex_col()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(3.))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.appearance.accent = option;
@@ -958,7 +958,7 @@ impl LinkInterface {
                     .test_support()
                     .child(
                         div()
-                            .size(px(26.))
+                            .size(px(24.))
                             .rounded_full()
                             .border(px(1.5))
                             .border_color(if selected { tint(p.text, 1.0) } else { tint(p.background, 0.0) })
@@ -985,10 +985,10 @@ impl LinkInterface {
 
         let appearance = settings_card(p).child(
             div()
-                .p(px(12.))
+                .p(px(10.))
                 .flex()
                 .flex_col()
-                .gap(px(11.))
+                .gap(px(8.))
                 .child(theme_tiles)
                 .child(div().h(px(1.)).w_full().bg(tint(p.line, 0.55)))
                 .child(swatches),
@@ -1000,9 +1000,9 @@ impl LinkInterface {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(10.))
+                    .gap(px(8.))
                     .px(px(12.))
-                    .py(px(10.))
+                    .py(px(8.))
                     .child(
                         div()
                             .flex_1()
@@ -1080,20 +1080,40 @@ impl LinkInterface {
             ));
 
         let right = div()
-            .flex_1()
             .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(6.))
             .child(settings_label("APPEARANCE", p))
             .child(appearance)
-            .child(div().h(px(6.)))
+            .child(div().h(px(4.)))
             .child(settings_label("UPDATES", p))
             .child(updates);
 
+        let columns = if width >= 500. {
+            div()
+                .flex()
+                .items_start()
+                .gap(px(16.))
+                .child(left.flex_1())
+                .child(right.flex_1())
+        } else {
+            // Narrow windows: stack the groups in one scrollable column.
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(left.w_full())
+                .child(right.w_full())
+        };
+
         panel(p)
             .id("settings-panel")
+            // Positioned by the centering overlay in the console; never
+            // taller than the window, with the groups scrolling inside.
+            .relative()
             .w(px(width))
+            .max_h(px(max_height))
             .rounded(px(14.))
             .shadow(vec![BoxShadow {
                 color: tint(0x000000, if self.appearance.light { 0.28 } else { 0.55 }),
@@ -1110,22 +1130,23 @@ impl LinkInterface {
             .overflow_hidden()
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
                     .px(px(20.))
-                    .pt(px(15.))
-                    .pb(px(11.))
+                    .pt(px(12.))
+                    .pb(px(9.))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(11.))
+                            .gap(px(10.))
                             .child(
                                 div()
-                                    .size(px(34.))
+                                    .size(px(32.))
                                     .flex_shrink_0()
-                                    .rounded(px(9.))
+                                    .rounded(px(8.))
                                     .border_1()
                                     .border_color(tint(accent, 0.35))
                                     .bg(tint(accent, 0.13))
@@ -1135,7 +1156,7 @@ impl LinkInterface {
                                     .child(
                                         svg()
                                             .path("console/sliders.svg")
-                                            .size(px(17.))
+                                            .size(px(16.))
                                             .text_color(rgb(accent)),
                                     ),
                             )
@@ -1183,22 +1204,25 @@ impl LinkInterface {
             )
             .child(
                 div()
-                    .flex()
-                    .items_start()
-                    .gap(px(16.))
+                    .id("settings-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .px(px(20.))
-                    .pb(px(12.))
-                    .child(left)
-                    .child(right),
+                    .pb(px(10.))
+                    .child(columns)
+                    .test_support(),
             )
             .child(
                 div()
+                    .id("settings-footer")
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(14.))
+                    .gap(px(12.))
                     .px(px(20.))
-                    .py(px(10.))
+                    .py(px(8.))
                     .border_t_1()
                     .border_color(tint(p.line, 0.6))
                     .child(
@@ -1206,7 +1230,7 @@ impl LinkInterface {
                             .flex_1()
                             .min_w_0()
                             .text_size(px(10.))
-                            .line_height(px(14.))
+                            .line_height(px(13.))
                             .text_color(rgb(p.muted))
                             .child("Apps keep their channel through pauses and restarts. Faders set what this PC sends on each Link Out; the streaming PC's mix is unchanged."),
                     )
@@ -1214,9 +1238,9 @@ impl LinkInterface {
                         Button::new("quit-app")
                             .ghost()
                             .small()
-                            .h(px(30.))
-                            .px(px(11.))
-                            .rounded(px(8.))
+                            .h(px(28.))
+                            .px(px(10.))
+                            .rounded(px(7.))
                             .border_1()
                             .border_color(tint(quit_fg, 0.32))
                             .bg(tint(quit_fg, 0.08))
@@ -1636,9 +1660,9 @@ fn setting_row(
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(12.))
+        .gap(px(10.))
         .px(px(12.))
-        .py(px(9.))
+        .py(px(7.))
         .when(dimmed, |row| row.opacity(0.45))
         .child(
             div()
@@ -1657,7 +1681,7 @@ fn setting_row(
                 .child(
                     div()
                         .text_size(px(10.))
-                        .line_height(px(13.5))
+                        .line_height(px(13.))
                         .text_color(rgb(p.muted))
                         .child(detail),
                 ),
@@ -2118,10 +2142,20 @@ impl Render for LinkInterface {
             );
         if self.settings {
             let w = f32::from(console_width(window));
+            let h = f32::from(console_height(window));
             let panel_w = (w - 40.).min(560.).max(360.);
-            let left = ((w - panel_w) / 2.).max(12.);
+            let max_h = (h - 24.).max(220.);
             body = body.child(self.scrim("settings-scrim", cx)).child(
-                self.settings_panel(&p, cx, panel_w).left(px(left)).top(px(62.)),
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(self.settings_panel(&p, cx, panel_w, max_h)),
             );
         }
         if self.updates_open {

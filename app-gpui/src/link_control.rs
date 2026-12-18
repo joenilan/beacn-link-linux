@@ -203,6 +203,7 @@ impl LinkInterface {
             "application-list",
             "close-applications",
             "close-settings",
+            "settings-body",
             "applications-scrim",
             "settings-scrim",
             "update-checks",
