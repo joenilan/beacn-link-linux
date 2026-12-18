@@ -20,6 +20,9 @@ use gpui_kit::{
 };
 use std::time::{Duration, Instant};
 
+/// How quickly an open panel and its dimmed backdrop fade in.
+const OVERLAY_FADE: Duration = Duration::from_millis(160);
+
 #[cfg(all(feature = "native-control", target_os = "linux"))]
 #[path = "link_control.rs"]
 mod link_control;
@@ -116,6 +119,9 @@ pub struct LinkInterface {
     /// The Sound output panel shows every output with hide/show buttons.
     pub(crate) outputs_edit: bool,
     pub(crate) catalog_open: bool,
+    /// The overlay panel currently open for its fade-in (see OVERLAY_FADE).
+    open_overlay: Option<u8>,
+    overlay_opened: Option<Instant>,
     /// Rows of the open application picker, in a fixed order: applications
     /// that start or stop playing while it is open never move a row.
     picker: Vec<LinkApp>,
@@ -194,6 +200,8 @@ impl LinkInterface {
             outputs_open: false,
             outputs_edit: false,
             catalog_open: false,
+            open_overlay: None,
+            overlay_opened: None,
             picker: Vec::new(),
             picker_for: None,
             #[cfg(feature = "perf-harness")]
@@ -1751,6 +1759,31 @@ impl Render for LinkInterface {
             self.native_icon = Some(status);
         }
         let connected = matches!(self.view.phase, Phase::Running | Phase::Retrying | Phase::Starting);
+        let overlay = if self.settings {
+            Some(1)
+        } else if self.updates_open {
+            Some(2)
+        } else if self.outputs_open {
+            Some(3)
+        } else if self.catalog_open {
+            Some(4)
+        } else {
+            None
+        };
+        if overlay != self.open_overlay {
+            self.open_overlay = overlay;
+            self.overlay_opened = overlay.map(|_| Instant::now());
+        }
+        let overlay_fade = match overlay.and(self.overlay_opened) {
+            Some(opened) => {
+                let t = (opened.elapsed().as_secs_f32() / OVERLAY_FADE.as_secs_f32()).min(1.);
+                if t < 1. {
+                    window.request_animation_frame();
+                }
+                1. - (1. - t).powi(3)
+            }
+            None => 1.,
+        };
         let narrow = f32::from(console_width(window)) < 700.;
         let mut bank = div()
             .id("console-bank")
@@ -2145,28 +2178,30 @@ impl Render for LinkInterface {
             let h = f32::from(console_height(window));
             let panel_w = (w - 40.).min(560.).max(360.);
             let max_h = (h - 24.).max(220.);
-            body = body.child(self.scrim("settings-scrim", cx)).child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(self.settings_panel(&p, cx, panel_w, max_h)),
-            );
+            body = body
+                .child(self.scrim("settings-scrim", cx).opacity(overlay_fade))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(self.settings_panel(&p, cx, panel_w, max_h).opacity(overlay_fade)),
+                );
         }
         if self.updates_open {
             body = body
-                .child(self.scrim("updates-scrim", cx))
-                .child(self.updates_panel(&p, cx));
+                .child(self.scrim("updates-scrim", cx).opacity(overlay_fade))
+                .child(self.updates_panel(&p, cx).opacity(overlay_fade));
         }
         if self.outputs_open {
             body = body
-                .child(self.scrim("outputs-scrim", cx))
-                .child(self.outputs_panel(&p, cx));
+                .child(self.scrim("outputs-scrim", cx).opacity(overlay_fade))
+                .child(self.outputs_panel(&p, cx).opacity(overlay_fade));
         }
         let notice = self
             .feedback
@@ -2256,7 +2291,8 @@ impl Render for LinkInterface {
                         #[cfg(feature = "perf-harness")]
                         let list = list.track_scroll(&self.benchmark_scroll);
                         list },
-                    ),
+                    )
+                    .opacity(overlay_fade),
             );
         }
         body
