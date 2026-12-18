@@ -6,7 +6,7 @@
 use gpui_kit::test::TestWindowExt;
 use beacn_linx_core::{
     icon::Status,
-    link::{LinkApp, LinkCommand, LinkView, LinkWorker, Phase},
+    link::{LinkApp, LinkCommand, LinkView, LinkWorker, OutputChoice, Phase},
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -130,6 +130,8 @@ pub struct LinkInterface {
     out_meters: [ChannelMeter; 4],
     /// Level just set from the UI, shown until PipeWire echoes it.
     pending_levels: [Option<(crate::console::Level, Instant)>; 4],
+    /// Active desktop output level just set from the UI.
+    pending_output: Option<(String, crate::console::Level, Instant)>,
     _poll: Task<()>,
     #[cfg(all(feature = "native-control", target_os = "linux"))]
     control: crate::control::Control,
@@ -201,6 +203,7 @@ impl LinkInterface {
             meters: Default::default(),
             out_meters: Default::default(),
             pending_levels: [None; 4],
+            pending_output: None,
             _poll: poll,
             #[cfg(all(feature = "native-control", target_os = "linux"))]
             control: crate::control::Control::from_configuration()
@@ -218,12 +221,21 @@ impl LinkInterface {
             || next.message != self.view.message
             || next.audio_error != self.view.audio_error
             || next.auto_connect != self.view.auto_connect
-            || next.levels != self.view.levels;
+            || next.levels != self.view.levels
+            || next.outputs != self.view.outputs
+            || next.default_output != self.view.default_output
+            || next.local_output != self.view.local_output
+            || next.output_volume != self.view.output_volume
+            || next.output_mute != self.view.output_mute;
         for pending in &mut self.pending_levels {
             if pending.is_some_and(|(_, at)| at.elapsed() > Duration::from_millis(1500)) {
                 *pending = None;
                 changed = true;
             }
+        }
+        if self.pending_output.as_ref().is_some_and(|(_, _, at)| at.elapsed() > Duration::from_millis(1500)) {
+            self.pending_output = None;
+            changed = true;
         }
         let now = Instant::now();
         for (index, meter) in self.meters.iter_mut().enumerate() {
@@ -300,6 +312,57 @@ impl LinkInterface {
             .global::<LinkCore>()
             .worker
             .send(LinkCommand::Level { channel, volume, mute });
+        cx.notify();
+    }
+
+    /// Whether the current default output is a device on this PC (not LinX).
+    fn local_output_choice(&self) -> Option<OutputChoice> {
+        let name = self.view.default_output.as_deref()?;
+        self.view
+            .outputs
+            .iter()
+            .find(|o| o.name == name && o.description != beacn_linx_core::link::LINX_OUTPUT)
+            .cloned()
+    }
+
+    /// Active desktop output level, preferring a just-set value until
+    /// PipeWire echoes it.
+    fn output_level(&self) -> crate::console::Level {
+        let name = self.view.default_output.as_deref().unwrap_or("");
+        if let Some((pending_name, level, at)) = &self.pending_output {
+            if pending_name == name && at.elapsed() < Duration::from_millis(1500) {
+                return *level;
+            }
+        }
+        self.view
+            .output_volume
+            .map(|volume| crate::console::Level::from_linear(volume, self.view.output_mute))
+            .unwrap_or(crate::console::Level {
+                db: 0.0,
+                muted: self.view.output_mute,
+            })
+    }
+
+    fn set_output_level(&mut self, volume: Option<f32>, mute: Option<bool>, cx: &mut Context<Self>) {
+        let Some(output) = self.local_output_choice() else {
+            return;
+        };
+        let mut level = self.output_level();
+        if let Some(volume) = volume {
+            level.db = crate::console::Level::from_linear(volume, level.muted).db;
+        }
+        if let Some(mute) = mute {
+            level.muted = mute;
+        }
+        self.pending_output = Some((output.name.clone(), level, Instant::now()));
+        let _ = cx
+            .global::<LinkCore>()
+            .worker
+            .send(LinkCommand::OutputLevel {
+                name: output.name,
+                volume,
+                mute,
+            });
         cx.notify();
     }
 
@@ -610,71 +673,41 @@ impl LinkInterface {
 }
 
 impl LinkInterface {
-    /// Covers the Link channels while sound plays on a device on this PC:
-    /// blocks faders, mute and application boxes, and offers the way back.
-    fn local_banner(&self, p: &crate::appearance::Colors, cx: &mut Context<Self>) -> impl IntoElement {
+    /// While sound plays on a device on this PC, shows that output's volume
+    /// fader and mute in place of the Link channels, with the way back to
+    /// BEACN Studio.
+    fn local_output_strip(&self, p: &crate::appearance::Colors, cx: &mut Context<Self>) -> impl IntoElement {
         let device = self
-            .view
-            .default_output
-            .as_ref()
-            .and_then(|d| self.view.outputs.iter().find(|o| &o.name == d))
-            .map(|o| o.description.clone())
-            .unwrap_or_else(|| "this PC".into());
+            .local_output_choice()
+            .map(|o| o.description)
+            .unwrap_or_else(|| "this PC output".into());
+        let current = self.output_level();
+        let weak = cx.entity().downgrade();
+        let on_level: crate::console::OnLevel = std::rc::Rc::new(move |volume, mute, _window, cx| {
+            let _ = weak.update(cx, |this, cx| this.set_output_level(volume, mute, cx));
+        });
         let linx = self
             .view
             .outputs
             .iter()
             .find(|o| o.description == beacn_linx_core::link::LINX_OUTPUT)
             .map(|o| o.name.clone());
-        div()
-            .id("local-banner")
-            .absolute()
-            .top_0()
-            .left_0()
-            .right_0()
-            .bottom_0()
-            // Nothing beneath reacts while LinX channels are not in use.
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_2()
-                    .px_4()
-                    .py_3()
-                    .rounded(px(8.))
-                    .bg(rgb(p.background))
-                    .border_1()
-                    .border_color(rgb(p.line))
-                    .shadow_lg()
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(format!("Playing on {device}")),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(p.muted))
-                            .child("LinX channels are off; nothing here changes your BEACN settings."),
-                    )
-                    .when_some(linx, |card, name| {
-                        card.child(
-                            Button::new("use-linx")
-                                .small()
-                                .label("Use BEACN Studio")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.send(LinkCommand::DefaultOutput(name.clone()), cx);
-                                })),
-                        )
-                    }),
-            )
-            .test_support()
+        let use_linx: Option<Box<dyn Fn(&mut Window, &mut App)>> = linx.map(|name| {
+            let weak = cx.entity().downgrade();
+            Box::new(move |_window: &mut Window, cx: &mut App| {
+                let name = name.clone();
+                let _ = weak.update(cx, |this, cx| {
+                    this.send(LinkCommand::DefaultOutput(name), cx);
+                });
+            }) as Box<dyn Fn(&mut Window, &mut App)>
+        });
+        crate::console::local_output(
+            self.appearance.light,
+            p.channels[0],
+            device,
+            (current, on_level),
+            use_linx,
+        )
     }
 
     /// The desktop's default output. Applications on a LinX channel stay
@@ -1380,8 +1413,11 @@ impl Render for LinkInterface {
                 div()
                     .relative()
                     .flex_shrink_0()
-                    .child(bank.when(local, |bank| bank.opacity(0.35)))
-                    .when(local, |wrap| wrap.child(self.local_banner(&p, cx))),
+                    .child(if local {
+                        self.local_output_strip(&p, cx).into_any_element()
+                    } else {
+                        bank.into_any_element()
+                    }),
             )
             .child(
                 div()

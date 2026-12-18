@@ -92,6 +92,9 @@ pub struct LinkView {
     pub default_output: Option<String>,
     /// Sound plays on a device on this PC; LinX channels are not in use.
     pub local_output: bool,
+    /// The default desktop output's own volume (0..1 linear) and mute.
+    pub output_volume: Option<f32>,
+    pub output_mute: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,6 +170,12 @@ pub enum LinkCommand {
     AutoConnect(bool),
     /// Make a desktop output (node.name) the default.
     DefaultOutput(String),
+    /// Set a desktop output's own volume (linear 0..1) and/or mute.
+    OutputLevel {
+        name: String,
+        volume: Option<f32>,
+        mute: Option<bool>,
+    },
     /// Place one application (key) on a channel or device, or `None` to
     /// unlink it.
     Place(String, Option<Target>),
@@ -480,6 +489,16 @@ fn synthetic_run(
             }
             LinkCommand::AutoConnect(value) => view.auto_connect = value,
             LinkCommand::DefaultOutput(name) => view.default_output = Some(name),
+            LinkCommand::OutputLevel { name, volume, mute } => {
+                if view.default_output.as_deref() == Some(name.as_str()) {
+                    if let Some(volume) = volume {
+                        view.output_volume = Some(volume.clamp(0.0, 1.0));
+                    }
+                    if let Some(mute) = mute {
+                        view.output_mute = mute;
+                    }
+                }
+            }
             LinkCommand::Place(key, target) => {
                 if let Some(app) = view.apps.iter_mut().find(|app| app.key == key) {
                     app.pinned = target;
@@ -595,6 +614,12 @@ fn run(rx: mpsc::Receiver<LinkCommand>, latest: Arc<Mutex<Arc<LinkView>>>, endin
                     };
                     view.message = result.err();
                 }
+                LinkCommand::OutputLevel { name, volume, mute } => {
+                    // Dragging a fader sends many; a stale one is not worth a message.
+                    if let Some(s) = service.as_mut() {
+                        let _ = s.set_output_level(&name, volume, mute);
+                    }
+                }
                 LinkCommand::Place(key, target) => {
                     let result = match service.as_mut() {
                         Some(s) => s.place(&key, target),
@@ -684,6 +709,8 @@ fn run(rx: mpsc::Receiver<LinkCommand>, latest: Arc<Mutex<Arc<LinkView>>>, endin
             view.outputs.clear();
             view.default_output = None;
             view.local_output = false;
+            view.output_volume = None;
+            view.output_mute = false;
             view.meters = Default::default();
             view.out_meters = Default::default();
             view.levels = Default::default();
@@ -750,6 +777,11 @@ fn fill(view: &mut LinkView, service: &LinkService) {
         other => other.clone(),
     };
     view.local_output = state.local_output;
+    let active_output = state.default_output.as_ref().and_then(|name| {
+        state.outputs.iter().find(|o| &o.name == name)
+    });
+    view.output_volume = active_output.and_then(|o| o.volume);
+    view.output_mute = active_output.is_some_and(|o| o.mute);
     view.apps = state
         .apps
         .iter()

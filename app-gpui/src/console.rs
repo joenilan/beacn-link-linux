@@ -1,4 +1,5 @@
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::component::{Sizable, button::Button};
 use gpui_kit::*;
 
 use crate::appearance::Appearance;
@@ -276,7 +277,7 @@ pub fn strip(
                     meter,
                 );
                 match &level {
-                    Some((current, on_level)) => interactive_fader(pair, block, *current, on_level.clone())
+                    Some((current, on_level)) => interactive_fader(format!("fader-{pair}"), block, *current, on_level.clone())
                         .into_any_element(),
                     None => block.into_any_element(),
                 }
@@ -411,7 +412,7 @@ pub fn strip(
 }
 
 /// Drag or click the track to set the level; the wheel nudges by 1 dB.
-fn interactive_fader(pair: u8, block: Div, current: Level, on_level: OnLevel) -> impl IntoElement {
+fn interactive_fader(id: String, block: Div, current: Level, on_level: OnLevel) -> impl IntoElement {
     let track: Rc<Cell<Option<Bounds<Pixels>>>> = Rc::new(Cell::new(None));
     let set = {
         let track = track.clone();
@@ -425,7 +426,7 @@ fn interactive_fader(pair: u8, block: Div, current: Level, on_level: OnLevel) ->
     let drag = set.clone();
     let stored = track.clone();
     div()
-        .id(format!("fader-{pair}"))
+        .id(id)
         .cursor_pointer()
         .child(block.on_children_prepainted(move |children, _, _| {
             // Children: scale labels, fader track, meters.
@@ -689,6 +690,241 @@ fn meter_rail(channel: usize, meter: Option<crate::meter::Display>, dark: bool, 
                     })),
             )
         })
+}
+
+/// A wide strip for the desktop output in use while LinX's Link channels
+/// are off: the active system output's volume fader and mute, with the way
+/// back to BEACN Studio.
+pub fn local_output(
+    light: bool,
+    accent: u32,
+    device: String,
+    level: (Level, OnLevel),
+    use_linx: Option<Box<dyn Fn(&mut Window, &mut App)>>,
+) -> Stateful<Div> {
+    let colors = Appearance {
+        light,
+        ..Appearance::default()
+    }
+    .colors();
+    let dark = !light;
+    let (base, top, middle, bottom, rail, rail_highlight, cap_top, cap_mid, cap_bottom, button, button_border) =
+        if dark {
+            (
+                0x292c30, 0x2d3035, 0x292c30, 0x27292d, 0x121518, 0x292d31, 0xdce1e5,
+                0x777d84, 0xc1c6ce, 0x33373d, 0x464c54,
+            )
+        } else {
+            (
+                colors.surface, colors.surface, colors.surface, colors.surface,
+                colors.track, 0xffffff, 0xf0f3f2, colors.cap, 0xe0e5e3, colors.surface, colors.line,
+            )
+        };
+    let (current, on_level) = level;
+    let muted = current.muted;
+    let mut root = div()
+        .id("local-banner")
+        .flex_1()
+        .min_w_0()
+        .h(px(STRIP_HEIGHT))
+        .relative()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .rounded(px(4.))
+        .border_t_2()
+        .border_color(rgb(accent))
+        .px(px(24.))
+        .bg(rgb(base));
+    if dark {
+        root = root
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(STRIP_HEIGHT * 0.45))
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(rgb(top), 0.),
+                        linear_color_stop(rgb(middle), 1.),
+                    )),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(STRIP_HEIGHT * 0.45))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .bg(linear_gradient(
+                        180.,
+                        linear_color_stop(rgb(middle), 0.),
+                        linear_color_stop(rgb(bottom), 1.),
+                    )),
+            );
+    }
+    let block = fader_block(
+        dark,
+        cap_offset(current.db),
+        colors.muted,
+        rail,
+        rail_highlight,
+        cap_top,
+        cap_mid,
+        cap_bottom,
+        colors.line,
+        None,
+    );
+    let fader = interactive_fader("fader-local".into(), block, current, on_level.clone());
+    let (mute_bg, mute_border, mute_fg) = if muted {
+        if dark {
+            (0x5a2427, 0xa1373d, 0xffd9db)
+        } else {
+            (0xf6d6d7, 0xc8484e, 0x8c1d22)
+        }
+    } else {
+        (button, button_border, if dark { 0xcdd2d8 } else { colors.muted })
+    };
+    let mute_callback = on_level.clone();
+    let mute = div()
+        .id("mute-local")
+        .h(px(32.))
+        .w(px(146.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(mute_border))
+        .bg(rgb(mute_bg))
+        .text_size(px(12.))
+        .text_color(rgb(mute_fg))
+        .cursor_pointer()
+        .child(
+            svg()
+                .path("console/speaker.svg")
+                .size(px(13.))
+                .text_color(rgb(mute_fg)),
+        )
+        .child(if muted { "Muted" } else { "Mute" })
+        .on_click(move |_, window, cx| mute_callback(None, Some(!muted), window, cx))
+        .test_support();
+
+    root.child(
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .h_full()
+            .pt(px(18.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(19.))
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(rgb(if dark { 0xe5e7e8 } else { colors.text }))
+                            .child(device),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(10.))
+                            .text_color(rgb(if dark { 0xb1b8be } else { colors.muted }))
+                            .child("OUT"),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(5.))
+                    .h(px(14.))
+                    .text_size(px(10.))
+                    .text_color(rgb(if dark { 0xabb1b8 } else { colors.muted }))
+                    .child("Playing on this PC · this fader controls the active system output"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(56.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .child(fader)
+                            .child(
+                                div()
+                                    .h(px(24.))
+                                    .mb(px(10.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .w(px(58.))
+                                            .text_right()
+                                            .whitespace_nowrap()
+                                            .text_size(px(18.))
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                            .text_color(rgb(if dark { 0xe5e7e8 } else { colors.text }))
+                                            .child(current.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(9.))
+                                            .text_color(rgb(if dark { 0xa3abb4 } else { colors.muted }))
+                                            .child("dB"),
+                                    ),
+                            )
+                            .child(mute),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap_3()
+                            .w(px(330.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(if dark { 0xe5e7e8 } else { colors.text }))
+                                    .child("System output control"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(if dark { 0xa0a8b1 } else { colors.muted }))
+                                    .child("Apps keep their Link channels while this device plays. Per-app volume and routing stay available in the Sound map."),
+                            )
+                            .when_some(use_linx, |column, use_linx| {
+                                column.child(
+                                    Button::new("use-linx")
+                                        .small()
+                                        .label("Use BEACN Studio")
+                                        .on_click(move |_, window, cx| use_linx(window, cx)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(if dark { 0x7f8790 } else { colors.muted }))
+                                    .child("Nothing here changes your BEACN settings."),
+                            ),
+                    ),
+            ),
+    )
 }
 
 fn dbfs_height(db: f32) -> f32 {

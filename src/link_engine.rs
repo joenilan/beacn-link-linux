@@ -1096,6 +1096,16 @@ impl LinkService {
         self.bus.set_level(channel, volume, mute)
     }
 
+    /// Set a desktop output's own volume (0..1, mute), as a mixer does.
+    pub fn set_output_level(
+        &mut self,
+        name: &str,
+        volume: Option<f32>,
+        mute: Option<bool>,
+    ) -> Result<(), String> {
+        self.bus.set_output_level(name, volume, mute)
+    }
+
     /// Choose where sound plays. A LinX channel (any of them) means the whole
     /// LinX setup: the default becomes LinX Link Out and every assigned
     /// application returns to its own channel. A device on this PC takes

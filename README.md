@@ -48,10 +48,11 @@ Windows.
   the tray): *BEACN Studio (LinX)* plays each assigned application on its
   Link channel and the rest on Link Out; a device on this PC (Speakers,
   HDMI ...) plays everything, assigned applications included, and LinX keeps
-  their channels for when you switch back. Meanwhile the channels are locked
-  (no faders, mute or assignments) so nothing changes on the BEACN side.
-  Every output the system has is listed, and outputs you never use can be
-  hidden (*Edit*).
+  their channels for when you switch back. While a device on this PC is in
+  use, LinX shows that output's own volume fader and mute in place of the
+  Link channels, so the console still controls system audio; nothing there
+  changes your BEACN settings. Every output the system has is listed, and
+  outputs you never use can be hidden (*Edit*).
 - The Sound map (orbit button in the header, *Sound map* in the tray, or
   the system-wide shortcut, Ctrl+Alt+M by default: LinX registers it with
   the desktop, and KDE lists it under System Settings → Shortcuts → LinX)

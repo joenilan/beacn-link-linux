@@ -25,6 +25,7 @@ unsafe extern "C" {
     fn lb_set_level(bus: *mut c_void, channel: c_int, volume: f32, mute: c_int) -> c_int;
     fn lb_set_default_output(bus: *mut c_void, name: *const c_char) -> c_int;
     fn lb_set_stream_level(bus: *mut c_void, node: u32, volume: f32, mute: c_int) -> c_int;
+    fn lb_set_output_level(bus: *mut c_void, name: *const c_char, volume: f32, mute: c_int) -> c_int;
 }
 
 /// A Link In channel's send level as PipeWire reports it.
@@ -155,7 +156,7 @@ fn specific_app_name(name: &str) -> Option<String> {
 }
 
 /// A desktop audio output (an `Audio/Sink` node, LinX's channels included).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Output {
     pub node: u32,
     pub serial: u64,
@@ -170,6 +171,9 @@ pub struct Output {
     /// sharing one are channels of the same hardware.
     pub device: u64,
     pub device_description: String,
+    /// The output's own volume (0..1 linear), when reported.
+    pub volume: Option<f32>,
+    pub mute: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -279,7 +283,7 @@ pub fn parse(raw: &str) -> Result<Snapshot, String> {
                 snapshot.default_output = Some(unhex(f[1])?).filter(|s| !s.is_empty());
                 snapshot.configured_output = Some(unhex(f[2])?).filter(|s| !s.is_empty());
             }
-            "output" if f.len() == 9 => snapshot.outputs.push(Output {
+            "output" if f.len() == 11 => snapshot.outputs.push(Output {
                 node: int(f[1])?,
                 serial: int(f[2])?,
                 name: unhex(f[3])?,
@@ -288,6 +292,12 @@ pub fn parse(raw: &str) -> Result<Snapshot, String> {
                 form_factor: unhex(f[6])?,
                 device: int(f[7])?,
                 device_description: unhex(f[8])?,
+                volume: f[9]
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v >= 0.)
+                    .map(|v| v.clamp(0.0, 1.0)),
+                mute: f[10] == "1",
             }),
             _ => return Err(format!("Unexpected bus record {:?}.", f[0])),
         }
@@ -422,6 +432,21 @@ impl LinkBus {
         }
         Ok(())
     }
+    /// Set a desktop output's own volume (linear 0..1) and/or mute.
+    /// `None` leaves that part unchanged.
+    pub fn set_output_level(&mut self, name: &str, volume: Option<f32>, mute: Option<bool>) -> Result<(), String> {
+        let volume = match volume {
+            Some(v) if v.is_finite() => v.clamp(0.0, 1.0),
+            Some(_) => return Err("Invalid level.".into()),
+            None => -1.0,
+        };
+        let mute = mute.map_or(-1, c_int::from);
+        let c_name = std::ffi::CString::new(name).map_err(|_| "Invalid output name.")?;
+        if unsafe { lb_set_output_level(self.raw, c_name.as_ptr(), volume, mute) } != 0 {
+            return Err("That sound output is not available.".into());
+        }
+        Ok(())
+    }
     pub fn set_default_output(&mut self, name: &str) -> Result<(), String> {
         let c_name = std::ffi::CString::new(name).map_err(|_| "Invalid output name.")?;
         if unsafe { lb_set_default_output(self.raw, c_name.as_ptr()) } != 0 {
@@ -491,7 +516,7 @@ mod tests {
     #[test]
     fn parses_outputs_and_defaults() {
         let raw = format!(
-            "bus\t1\t1\t4\t2\t3\t8\t77\t\ndefault\t{}\t\noutput\t86\t900\t{}\t{}\t{}\t{}\t52\t{}\noutput\t250\t901\t{}\t{}\t\t\t0\t\n",
+            "bus\t1\t1\t4\t2\t3\t8\t77\t\ndefault\t{}\t\noutput\t86\t900\t{}\t{}\t{}\t{}\t52\t{}\t0.750000\t0\noutput\t250\t901\t{}\t{}\t\t\t0\t\t-1.000000\t0\n",
             hex("alsa_output.pci.analog-stereo"),
             hex("alsa_output.pci.analog-stereo"),
             hex("Speakers"),
@@ -507,6 +532,8 @@ mod tests {
         let names: Vec<_> = s.outputs.iter().map(|o| o.description.as_str()).collect();
         assert_eq!(names, ["Speakers", "LinX Link Out"]);
         assert_eq!((s.outputs[0].node, s.outputs[0].serial), (86, 900));
+        assert_eq!((s.outputs[0].volume, s.outputs[0].mute), (Some(0.75), false));
+        assert_eq!((s.outputs[1].volume, s.outputs[1].mute), (None, false));
     }
     #[test]
     fn transport_states_and_error_text() {

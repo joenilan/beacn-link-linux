@@ -514,7 +514,8 @@ static void lb_global(void *data, uint32_t id, uint32_t permissions,
                                   SPA_MIN(version, (uint32_t)PW_VERSION_NODE), 0);
       if (o->proxy) {
         pw_proxy_add_object_listener(o->proxy, &o->listener, &lb_node_events, o);
-        if (spa_streq(mc, "Stream/Output/Audio")) {
+        if (spa_streq(mc, "Stream/Output/Audio") ||
+            (spa_streq(mc, "Audio/Sink") && !lb_prop(o, LB_OWNER))) {
           uint32_t ids[] = {SPA_PARAM_Props};
           pw_node_subscribe_params((struct pw_node *)o->proxy, ids, 1);
         }
@@ -1408,6 +1409,8 @@ int lb_snapshot(struct link_bus *b, char *out, size_t size) {
     lb_hex(&buf, &left, form);
     lb_put(&buf, &left, "\t%" PRIu64 "\t", device ? device_id : 0);
     lb_hex(&buf, &left, device ? lb_prop(device, PW_KEY_DEVICE_DESCRIPTION) : NULL);
+    lb_put(&buf, &left, "\t%.6f\t%d", o->level_known ? (double)o->volume : -1.0,
+           o->level_known && o->mute);
     lb_put(&buf, &left, "\n");
   }
   int result = left < 64 ? -2 : 0;
@@ -1529,6 +1532,29 @@ int lb_set_level(struct link_bus *b, int channel, float volume, int mute) {
   return result;
 }
 
+/* Lock held. Set a node's own volume (negative keeps it) and mute
+ * (negative keeps it), as a desktop mixer does. */
+static int lb_node_set_level(struct lb_object *o, float volume, int mute) {
+  if (!o || !o->proxy) return -1;
+  uint8_t buffer[512];
+  struct spa_pod_builder pb = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+  struct spa_pod_frame frame;
+  spa_pod_builder_push_object(&pb, &frame, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+  if (volume >= 0.f) {
+    uint32_t n = o->channels;
+    if (n < 1 || n > SPA_AUDIO_MAX_CHANNELS) n = (uint32_t)lb_num(lb_prop(o, PW_KEY_AUDIO_CHANNELS));
+    if (n < 1 || n > SPA_AUDIO_MAX_CHANNELS) n = 2;
+    float values[SPA_AUDIO_MAX_CHANNELS];
+    for (uint32_t i = 0; i < n; i++) values[i] = volume;
+    spa_pod_builder_add(&pb, SPA_PROP_channelVolumes,
+                        SPA_POD_Array(sizeof(float), SPA_TYPE_Float, n, values), 0);
+  }
+  if (mute >= 0) spa_pod_builder_add(&pb, SPA_PROP_mute, SPA_POD_Bool(mute != 0), 0);
+  struct spa_pod *props = spa_pod_builder_pop(&pb, &frame);
+  return props && pw_node_set_param((struct pw_node *)o->proxy, SPA_PARAM_Props, 0, props) >= 0
+             ? 0 : -1;
+}
+
 /* Set an application stream's own volume (linear 0..1.5, negative keeps
  * it) and mute (negative keeps it), as a desktop mixer does. */
 int lb_set_stream_level(struct link_bus *b, uint32_t node, float volume, int mute) {
@@ -1537,25 +1563,23 @@ int lb_set_stream_level(struct link_bus *b, uint32_t node, float volume, int mut
   int result = -1;
   struct lb_object *o = lb_find(b, node);
   if (!b->broken && o && o->kind == LB_NODE && o->proxy &&
-      spa_streq(lb_prop(o, PW_KEY_MEDIA_CLASS), "Stream/Output/Audio")) {
-    uint8_t buffer[512];
-    struct spa_pod_builder pb = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
-    struct spa_pod_frame frame;
-    spa_pod_builder_push_object(&pb, &frame, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
-    if (volume >= 0.f) {
-      uint32_t n = o->channels;
-      if (n < 1 || n > SPA_AUDIO_MAX_CHANNELS) n = (uint32_t)lb_num(lb_prop(o, PW_KEY_AUDIO_CHANNELS));
-      if (n < 1 || n > SPA_AUDIO_MAX_CHANNELS) n = 2;
-      float values[SPA_AUDIO_MAX_CHANNELS];
-      for (uint32_t i = 0; i < n; i++) values[i] = volume;
-      spa_pod_builder_add(&pb, SPA_PROP_channelVolumes,
-                          SPA_POD_Array(sizeof(float), SPA_TYPE_Float, n, values), 0);
-    }
-    if (mute >= 0) spa_pod_builder_add(&pb, SPA_PROP_mute, SPA_POD_Bool(mute != 0), 0);
-    struct spa_pod *props = spa_pod_builder_pop(&pb, &frame);
-    if (props && pw_node_set_param((struct pw_node *)o->proxy, SPA_PARAM_Props, 0, props) >= 0)
-      result = 0;
-  }
+      spa_streq(lb_prop(o, PW_KEY_MEDIA_CLASS), "Stream/Output/Audio"))
+    result = lb_node_set_level(o, volume, mute);
+  pw_thread_loop_unlock(b->loop);
+  return result;
+}
+
+/* Set a desktop output's own volume (linear 0..1, negative keeps it) and
+ * mute (negative keeps it), as a desktop mixer does. */
+int lb_set_output_level(struct link_bus *b, const char *name, float volume, int mute) {
+  if (!b || !name || !*name || volume > 1.f || (volume >= 0.f && !isfinite(volume))) return -1;
+  pw_thread_loop_lock(b->loop);
+  int result = -1;
+  struct lb_object *o = lb_node_named(b, name);
+  if (!b->broken && o && o->kind == LB_NODE && o->proxy &&
+      spa_streq(lb_prop(o, PW_KEY_MEDIA_CLASS), "Audio/Sink") &&
+      !lb_prop(o, LB_OWNER))
+    result = lb_node_set_level(o, volume, mute);
   pw_thread_loop_unlock(b->loop);
   return result;
 }
