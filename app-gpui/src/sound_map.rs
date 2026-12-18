@@ -2306,7 +2306,11 @@ pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
         .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.))));
     let overlay = WindowOptions {
         kind: WindowKind::LayerShell(layer_shell::LayerShellOptions {
-            namespace: "linx-sound-map".into(),
+            // KWin reads the layer-shell namespace as a window scope. "utility"
+            // keeps this overlay out of KWin's Scale/Fade open/close animations
+            // (they zoom normal windows in/out), so opening and closing are
+            // only LinX's own opacity fades on every desktop.
+            namespace: "utility".into(),
             layer: layer_shell::Layer::Overlay,
             anchor: layer_shell::Anchor::TOP
                 | layer_shell::Anchor::BOTTOM
