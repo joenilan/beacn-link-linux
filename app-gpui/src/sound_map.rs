@@ -191,7 +191,7 @@ fn alpha(color: u32, a: f32) -> Hsla {
 /// it fades with the map, without relying on compositor blur.
 fn backdrop(colors: [u32; 4], light: bool) -> Div {
     if light {
-        return div().absolute().inset_0().bg(rgb(0x171b22));
+        return div().absolute().inset_0().bg(alpha(0x161a21, 0.80));
     }
     let wash = |angle: f32, color: u32, strength: f32, end: f32| {
         div()
@@ -206,25 +206,27 @@ fn backdrop(colors: [u32; 4], light: bool) -> Div {
     div()
         .absolute()
         .inset_0()
+        // Translucent dark slate: the desktop shows through, dimmed on every
+        // desktop without needing compositor blur.
         .bg(linear_gradient(
             160.,
-            linear_color_stop(rgb(0x12161d), 0.),
-            linear_color_stop(rgb(0x1e2330), 1.),
+            linear_color_stop(alpha(0x10141b, 0.72), 0.),
+            linear_color_stop(alpha(0x1a1f2b, 0.66), 1.),
         ))
         // One soft wash from each corner in its channel's accent color.
-        .child(wash(135., colors[0], 0.16, 0.62))
-        .child(wash(225., colors[1], 0.13, 0.56))
+        .child(wash(135., colors[0], 0.14, 0.62))
+        .child(wash(225., colors[1], 0.12, 0.56))
         .child(wash(45., colors[2], 0.12, 0.56))
-        .child(wash(315., colors[3], 0.12, 0.58))
+        .child(wash(315., colors[3], 0.11, 0.58))
         // A faint top sheen and deeper bottom settle the edges.
         .child(div().absolute().inset_0().bg(linear_gradient(
             180.,
-            linear_color_stop(alpha(0xffffff, 0.045), 0.),
+            linear_color_stop(alpha(0xffffff, 0.04), 0.),
             linear_color_stop(alpha(0xffffff, 0.), 0.26),
         )))
         .child(div().absolute().inset_0().bg(linear_gradient(
             0.,
-            linear_color_stop(alpha(0x000000, 0.36), 0.),
+            linear_color_stop(alpha(0x000000, 0.26), 0.),
             linear_color_stop(alpha(0x000000, 0.), 0.32),
         )))
 }
