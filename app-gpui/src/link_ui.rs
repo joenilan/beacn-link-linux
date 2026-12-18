@@ -1158,6 +1158,13 @@ impl Render for LinkInterface {
                             .text_color(rgb(p.muted))
                             .child(crate::ui::tracked("STUDIO", 9., 0.9)),
                     )
+                    .child(
+                        div()
+                            .ml(px(8.))
+                            .text_size(px(10.))
+                            .text_color(rgb(p.muted))
+                            .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                    )
                     .when(crate::updates::dev_build(), |row| {
                         row.child(
                             div()
