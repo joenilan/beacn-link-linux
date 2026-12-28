@@ -47,29 +47,30 @@ HASH
 HASH
 )
 
+# Build the entire desktop against Debian. Host linking can silently
+# import newer, incompatible glibc symbols, including terminal helpers.
+compiler=$(realpath -e "${BLOOD_DIST:-$HOME/.blood/toolchains/v0.0.25}")
+test -x "$compiler/blood"
+mkdir -p "$work/sdk" "$HOME/.cache"
+touch "$HOME/.cache/blood-heavy.lock"
+git -C "$sdk" archive "$sdk_rev" pkg/{abi,color,gpu,motion,svg,verify,xml,ui} | tar xf - -C "$work/sdk"
+cp "$LINX_TEXT_INPUT_XML" "$work/text-input.xml"
+cp "$PLASMA_ACTIVATION_XML" "$work/activation.xml"
 # Feed only committed source to the release container. Never mount the checkout.
 git archive "$rev" | podman run --rm -i --security-opt label=disable \
+    -v "$compiler:/opt/blood:ro" -v "$wgpu:/opt/wgpu:ro" \
+    -v "$HOME/.cache/blood-heavy.lock:/root/.cache/blood-heavy.lock" \
     -v "$work:/out" -v linx-debian-cargo:/root/.cargo -v linx-debian-rustup:/root/.rustup \
     -v linx-debian-target:/target docker.io/library/debian:13 \
     bash -ec 'mkdir /src; tar -xf - -C /src; exec bash /src/packaging/build-debian.sh "$1" --blood-preview' _ "$version"
 
-cat > "$work/cc" <<'CC'
-#!/bin/sh
-exec clang -DUI_LINUX_HAS_WGPU=1 -I"$WGPU_ROOT/include" -L"$WGPU_ROOT/lib" "$@"
-CC
-# Test cohorts run with a sanitized environment. Only those temporary
-# executables should know the builder's absolute library directory.
-cat > "$work/test-cc" <<'CC'
-#!/bin/sh
-exec "$(dirname "$0")/cc" "-Wl,-rpath,$WGPU_ROOT/lib" "$@"
-CC
-chmod +x "$work/cc" "$work/test-cc"
-export PLASMA_DIR=$work/plasma BLOOD_SOURCE=$sdk WGPU_ROOT=$wgpu BLOOD_CC=$work/cc
-export LINX_WAYLAND_ACTIVATION=1 LINX_MAP_GPU_REUSE=0 LINX_CONSOLE_OUT=$work/viewer
-experiments/blood-console/run.sh --check
-BLOOD_CC=$work/test-cc experiments/blood-console/run.sh --test
-experiments/blood-console/run.sh --build
 packaging/stage-blood-desktop.sh "$work/primary" "$work/viewer/linx-console" "$wgpu/lib/libwgpu_native.so" "$dest"
+for elf in "$dest"/{linx,linx-console,libwgpu_native.so}; do
+    newest=$(LC_ALL=C readelf --version-info --wide "$elf" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | tail -1)
+    printf '%s requires %s\n' "$(basename "$elf")" "$newest"
+    [[ $(printf '%s\n' "$newest" GLIBC_2.39 | sort -V | tail -1) == GLIBC_2.39 ]] ||
+        { echo "Unsupported glibc requirement" >&2; exit 1; }
+done
 install -m700 packaging/preview.py "$dest/"
 install -m600 LICENSE packaging/PREVIEW.md integrations/desktop/io.github.linx.{desktop,svg} "$dest/"
 cat > "$dest/BUILD.txt" <<INFO

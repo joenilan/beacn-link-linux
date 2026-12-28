@@ -26,6 +26,25 @@ if [[ ${2:-} == --blood-preview ]]; then
   BIN=/target/release/beacn-linx-gpui
   test "$("$BIN" --version)" = "LinX $VERSION"
   install -m700 "$BIN" /out/primary
+  apt-get install -y -qq --no-install-recommends \
+    libharfbuzz-dev libxcb-randr0-dev libwayland-bin python3 util-linux >/dev/null
+  export PATH="/opt/blood:$PATH" LINX_TEXT_INPUT_XML=/out/text-input.xml PLASMA_ACTIVATION_XML=/out/activation.xml
+  cat > "/out/cc" <<'CC'
+#!/bin/sh
+exec clang -DUI_LINUX_HAS_WGPU=1 -I"$WGPU_ROOT/include" -L"$WGPU_ROOT/lib" "$@"
+CC
+  # Test cohorts run with a sanitized environment. Only those temporary
+  # executables should know the builder's absolute library directory.
+  cat > "/out/test-cc" <<'CC'
+#!/bin/sh
+exec "$(dirname "$0")/cc" "-Wl,-rpath,$WGPU_ROOT/lib" "$@"
+CC
+  chmod +x "/out/cc" "/out/test-cc"
+  export PLASMA_DIR=/out/plasma BLOOD_SOURCE=/out/sdk WGPU_ROOT=/opt/wgpu BLOOD_CC=/out/cc
+  export LINX_WAYLAND_ACTIVATION=1 LINX_MAP_GPU_REUSE=0 LINX_CONSOLE_OUT=/out/viewer
+  experiments/blood-console/run.sh --check
+  BLOOD_CC=/out/test-cc experiments/blood-console/run.sh --test
+  experiments/blood-console/run.sh --build
   exit 0
 fi
 CARGO_TARGET_DIR=/target cargo build --release --locked --features studio,native-control \

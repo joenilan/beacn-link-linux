@@ -18,10 +18,12 @@ Keep the preview off the stable package repositories and leave the regular
 GitHub Latest release in place.
 
 Run `packaging/preview.sh` from a clean commit on a Linux x86_64 host with
-Podman, Rust 1.100.1, Blood 0.0.25, Clang, the Wayland development tools,
+Podman, Rust 1.100.1, Blood 0.0.25, the Wayland development tools,
 patchelf, desktop-file-utils and the [private KWin test dependencies](../experiments/blood-console/README.md).
 Set these paths in the environment.
 
+- `BLOOD_DIST` selects the extracted 0.0.25 compiler distribution and defaults
+  to `~/.blood/toolchains/v0.0.25`.
 - `BLOOD_SOURCE` points to [Blood v0.0.25](https://github.com/anomalyco/blood/tree/v0.0.25).
 - `PLASMA_REPO` points to a [Plasma UI](https://github.com/zomlit/plasma-ui)
   Git checkout with the package at `f2beeb2e` and the activation adapter at
@@ -34,9 +36,9 @@ Set these paths in the environment.
   Set `PLASMA_ACTIVATION_XML` and `LINX_TEXT_INPUT_XML` if the standard
   wayland-protocols XML files are installed in a different directory.
 
-The builder compiles the Rust primary inside Debian 13, checks and builds
-the viewer, collects notices, then tests an extracted archive with a private
-home and KWin session. Verify the checksums, the corresponding source commit
+The builder compiles both programs inside Debian 13, checks the glibc
+requirements of all three binaries, collects notices, then tests an extracted
+archive with a private home and KWin session. Verify the checksums, the corresponding source commit
 and the uploaded files before making a GitHub prerelease public. Document
 unverified hardware and login cases in the release notes.
 
