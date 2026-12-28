@@ -57,12 +57,18 @@ cat > "$work/cc" <<'CC'
 #!/bin/sh
 exec clang -DUI_LINUX_HAS_WGPU=1 -I"$WGPU_ROOT/include" -L"$WGPU_ROOT/lib" "$@"
 CC
-chmod +x "$work/cc"
+# Test cohorts run with a sanitized environment. Only those temporary
+# executables should know the builder's absolute library directory.
+cat > "$work/test-cc" <<'CC'
+#!/bin/sh
+exec "$(dirname "$0")/cc" "-Wl,-rpath,$WGPU_ROOT/lib" "$@"
+CC
+chmod +x "$work/cc" "$work/test-cc"
 export PLASMA_DIR=$work/plasma BLOOD_SOURCE=$sdk WGPU_ROOT=$wgpu BLOOD_CC=$work/cc
 export LINX_WAYLAND_ACTIVATION=1 LINX_MAP_GPU_REUSE=0 LINX_CONSOLE_OUT=$work/viewer
-for mode in --check --test --build; do
-    LD_LIBRARY_PATH="$wgpu/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" experiments/blood-console/run.sh "$mode"
-done
+experiments/blood-console/run.sh --check
+BLOOD_CC=$work/test-cc experiments/blood-console/run.sh --test
+experiments/blood-console/run.sh --build
 packaging/stage-blood-desktop.sh "$work/primary" "$work/viewer/linx-console" "$wgpu/lib/libwgpu_native.so" "$dest"
 install -m700 packaging/preview.py "$dest/"
 install -m600 LICENSE packaging/PREVIEW.md integrations/desktop/io.github.linx.{desktop,svg} "$dest/"
