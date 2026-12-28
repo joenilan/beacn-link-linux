@@ -11,11 +11,11 @@ software, device firmware or proprietary fonts.
 
 ## Opt-in Blood preview
 
-The [manual preview](../packaging/PREVIEW.md) uses a Linux x86_64 tarball
+The [per-user preview](../packaging/PREVIEW.md) uses a Linux x86_64 tarball
 and the tag `blood-preview-<version>`. Keep that prefix. The deployed 0.1.13
 updater considers tags beginning with `v` even on GitHub prereleases.
-Keep the preview off the stable package repositories and leave the regular
-GitHub Latest release in place.
+Always publish packages under the separate name `linx-preview` and leave
+the regular `linx` package and GitHub Latest release in place.
 
 Run `packaging/preview.sh` from a clean commit on a Linux x86_64 host with
 Podman, Rust 1.100.1, Blood 0.0.25, the Wayland development tools,
@@ -41,6 +41,32 @@ requirements of all three binaries, collects notices, then tests an extracted
 archive with a private home and KWin session. Verify the checksums, the corresponding source commit
 and the uploaded files before making a GitHub prerelease public. Document
 unverified hardware and login cases in the release notes.
+
+## Package the preview
+
+After verification of the tagged archive, run `packaging/preview-packages.sh`.
+The wrapper and desktop entry start the verified primary and viewer from
+`/usr/lib/linx-preview`. The package deliberately uses its own launcher,
+icon and udev filename. It has no install hook that triggers a USB device.
+See [switching versions](../packaging/preview-linux.md).
+
+1. Run `packaging/check-preview-packages.sh` and verify the extracted payloads
+   and launchers on the x86_64 build host. Confirm that the package file lists
+   do not overlap the regular version. The script uses Fedora's lib64 layout.
+2. Sign the staged RPM with the LinX key. Run
+   `packaging/publish-repo.sh --preview --no-push` to prepare the dedicated
+   dnf and apt repositories for inspection. Without `--preview` a beta
+   version is rejected. Preview retention and stable retention are separate.
+3. Stage the same three packages with the combined repository publisher.
+   Verify the RPM and pacman signatures, both signed repository indexes,
+   all file hashes and the selected versions of both package names. Publish
+   payloads before indexes on the mirror. Verify the remote hashes and
+   compare public downloads from both hosts.
+4. If also uploading individual packages to GitHub, sign the checksum file
+   using the **downloaded names**. GitHub converted the tilde to a dot in
+   the Beta 1 RPM and Debian filenames. Retain the original filenames in
+   package repositories. The package manager handles preview upgrades.
+   The in-app update check follows regular releases only.
 
 ## Before tagging a regular release
 

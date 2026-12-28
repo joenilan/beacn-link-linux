@@ -17,7 +17,7 @@
 # joenilan.github.io checkout ($JOENILAN_SITE, default ../joenilan.github.io),
 # which also refreshes the apps.zombie.digital mirror.
 #
-# Usage: packaging/publish-repo.sh [--no-push]
+# Usage: packaging/publish-repo.sh [--preview] [--no-push]
 #   --no-push  update the local gh-pages checkout (local/pages) only.
 set -euo pipefail
 
@@ -29,19 +29,37 @@ KEY=${LINX_SIGNING_KEY:-E72D6EE9C417012ECE280124E14B87807621D25D}
 BASE_URL=https://joenilan.github.io/beacn-link-linux
 KEEP=3
 PUSH=1
+PREVIEW=0
+NAME=linx
+PKG_VERSION=$VERSION
+ARCH_VERSION=$VERSION
 for arg in "$@"; do
   case "$arg" in
     --no-push) PUSH=0 ;;
+    --preview) PREVIEW=1 ;;
     *) echo "Unknown argument: $arg" >&2; exit 2 ;;
   esac
 done
 
 die() { echo "publish-repo: $*" >&2; exit 1; }
-[[ $VERSION != *-beta.* ]] || die "Blood previews do not enter the package repositories"
+if (( PREVIEW )); then
+  [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]] || die "Expected a beta version"
+  NAME=linx-preview
+  OUT="$ROOT/local/release/$NAME-$VERSION"
+  PKG_VERSION=${VERSION/-/\~}
+  ARCH_VERSION=${VERSION/-/}
+else
+  [[ $VERSION != *-beta.* ]] || die "Use --preview to publish the separate linx-preview package"
+fi
 command -v createrepo_c >/dev/null || die "createrepo_c is not installed (sudo dnf install createrepo_c)"
 gpg --list-secret-keys "$KEY" >/dev/null 2>&1 || die "signing key $KEY is not available"
-RPM=$(ls "$OUT"/linx-"$VERSION"-*.x86_64.rpm 2>/dev/null | head -1)
-DEB=$(ls "$OUT"/linx_"$VERSION"-*_amd64.deb 2>/dev/null | head -1)
+RPM=$(ls "$OUT"/"$NAME-$PKG_VERSION"-*.x86_64.rpm 2>/dev/null | head -1)
+DEB=$(ls "$OUT"/"${NAME}_$PKG_VERSION"-*_amd64.deb 2>/dev/null | head -1)
+if (( PREVIEW )); then
+  [[ $(rpm -qp --qf '%{NAME}' "$RPM" 2>/dev/null) == "$NAME" ]] || die "Unexpected RPM name"
+  [[ $(dpkg-deb -f "$DEB" Package) == "$NAME" ]] || die "Unexpected Debian package name"
+  "$ROOT/packaging/check-preview-packages.sh"
+fi
 [ -n "$RPM" ] && [ -n "$DEB" ] || die "no $VERSION packages in $OUT; run packaging/release.sh"
 # The repository only takes the RPM that release.sh signed with this key.
 rpm -qp --qf '%{SIGPGP:pgpsig}%{RSAHEADER:pgpsig}%{OPENPGP:pgpsig}\n' "$RPM" 2>/dev/null \
@@ -58,6 +76,7 @@ if [ ! -d "$PAGES/.git" ]; then
   fi
 fi
 cd "$PAGES"
+[[ -z $(git status --porcelain) ]] || die "Pages checkout has local changes"
 # Commit as the main checkout's author.
 for setting in user.name user.email; do
   value=$(git -C "$ROOT" config "$setting" || true)
@@ -93,11 +112,13 @@ EOF
 prune() { # prune <dir> <glob>: keep the newest KEEP versions
   ls "$1"/$2 2>/dev/null | sort -V | head -n -"$KEEP" | xargs -r rm -f --
 }
-mkdir -p rpm deb/pool/main/l/linx
+pool="deb/pool/main/l/$NAME"
+mkdir -p rpm "$pool"
 cp "$RPM" rpm/
-cp "$DEB" deb/pool/main/l/linx/
-prune rpm 'linx-*.rpm'
-prune deb/pool/main/l/linx 'linx_*.deb'
+cp "$DEB" "$pool/"
+# A stable update must never count linx-preview as an older linx package.
+prune rpm "$NAME-[0-9]*.rpm"
+prune "$pool" "${NAME}_*.deb"
 
 # ---- RPM repository ----------------------------------------------------------
 createrepo_c -q --update rpm
@@ -186,6 +207,11 @@ gpg --batch --yes -u "$KEY" --clearsign -o deb/dists/stable/InRelease deb/dists/
 gpg --batch --yes -u "$KEY" --detach-sign --armor -o deb/dists/stable/Release.gpg deb/dists/stable/Release
 
 # ---- landing page --------------------------------------------------------------
+if (( PREVIEW )); then
+  STABLE=$(rpm -qp --qf '%{VERSION}\n' rpm/linx-[0-9]*.rpm 2>/dev/null | sort -V | tail -1)
+else
+  STABLE=$VERSION
+fi
 cat > index.html <<EOF
 <!doctype html>
 <meta charset="utf-8">
@@ -194,8 +220,27 @@ cat > index.html <<EOF
 <style>body{font:16px/1.5 system-ui,sans-serif;max-width:46rem;margin:2rem auto;padding:0 16px}pre{background:#f2f2f2;padding:.75rem;overflow-x:auto}@media(prefers-color-scheme:dark){body{background:#16181b;color:#e4e6e9}pre{background:#24272b}a{color:#8ab4f8}}</style>
 <h1>LinX package repositories</h1>
 <p>Signed dnf and apt repositories for <a href="https://github.com/joenilan/beacn-link-linux">LinX</a>,
-an unofficial BEACN Link app for Linux (not affiliated with BEACN). Current version: $VERSION.</p>
+an unofficial BEACN Link app for Linux (not affiliated with BEACN). The regular package is <code>linx</code> ($STABLE).</p>
 <p>Signing key fingerprint: <code>$(gpg --with-colons --fingerprint "$KEY" | awk -F: '/^fpr/{print $10; exit}')</code></p>
+EOF
+if compgen -G "rpm/linx-preview-[0-9]*.rpm" >/dev/null; then
+  BETA=$(rpm -qp --qf '%{VERSION}\n' rpm/linx-preview-[0-9]*.rpm 2>/dev/null | sort -V | tail -1)
+  BETA=${BETA/\~/-}
+  [[ $BETA =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]] || die "Unexpected preview version"
+  cat >> index.html <<EOF
+<h2>Try the Blood desktop beta</h2>
+<p>The preview controls real audio and shares your settings. Quit the active
+LinX from the tray before switching. Your regular package stays installed.</p>
+<p>After adding a repository below, install <code>linx-preview</code>
+instead of <code>linx</code>. Open LinX Preview from the menu.
+For Arch use the <a href="https://joenilan.github.io/#packages">combined repository</a>.</p>
+<p><a href="https://apps.zombie.digital/downloads/linx/linx-blood-preview-$BETA-x86_64-linux.tar.gz">Beta ${BETA##*.} archive</a>
+ · <a href="https://apps.zombie.digital/downloads/linx/SHA256SUMS">Checksums</a>
+ · <a href="https://github.com/joenilan/beacn-link-linux/blob/blood-preview-$BETA/packaging/PREVIEW.md">Install and roll back</a>
+ · <a href="https://github.com/joenilan/beacn-link-linux/releases">Downloads and release notes</a></p>
+EOF
+fi
+cat >> index.html <<EOF
 <h2>Fedora</h2>
 <pre>sudo dnf config-manager addrepo --from-repofile=$BASE_URL/linx.repo
 sudo dnf install linx</pre>
@@ -206,13 +251,11 @@ sudo apt update
 sudo apt install linx</pre>
 EOF
 
-git add -A
+git add -- .nojekyll index.html linx.asc linx.gpg linx.repo linx.sources rpm deb
 if git diff --cached --quiet; then
   echo "publish-repo: nothing changed"
 else
-  git commit -q -m "LinX $VERSION packages [skip ci]
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
+  git commit -q -m "$NAME $VERSION packages [skip ci]"
   echo "publish-repo: committed $(git rev-parse --short HEAD) in $PAGES"
 fi
 [ "$PUSH" = 1 ] || exit 0
@@ -225,5 +268,5 @@ echo "publish-repo: pushed; $BASE_URL/"
 SITE=${JOENILAN_SITE:-$(dirname "$ROOT")/joenilan.github.io}
 [ -x "$SITE/scripts/publish-packages.sh" ] \
   || die "no joenilan.github.io checkout at $SITE (set JOENILAN_SITE); the LinX repo is published, the combined one is not"
-ARCH_PKG=$(ls "$OUT"/linx-"$VERSION"-*-x86_64.pkg.tar.zst 2>/dev/null | head -1)
+ARCH_PKG=$(ls "$OUT"/"$NAME-$ARCH_VERSION"-*-x86_64.pkg.tar.zst 2>/dev/null | head -1)
 "$SITE/scripts/publish-packages.sh" "$RPM" "$DEB" ${ARCH_PKG:+"$ARCH_PKG"}

@@ -17,8 +17,9 @@ The audio engine stayed open and all 34 current links matched.
 
 **Next up** is the first normal login. Check one tray owner, the first
 Sound Map opening, shortcut focus return and saved routes. Background
-mode reopens the audio engine on the first window request. Both the local
-bundle and the [opt-in beta](../packaging/PREVIEW.md) need manual updates.
+mode reopens the audio engine on the first window request. The local bundle and
+[archive](../packaging/PREVIEW.md) need manual updates. The separate
+[linx-preview package](../packaging/preview-linux.md) uses dnf, apt or pacman.
 
 The [private reader](../experiments/blood-console/README.md#private-orca-test)
 now exposes native sliders and individual apps in both map layouts.
@@ -1199,6 +1200,8 @@ The earlier map-only benchmark predates the layout change.
 - [x] Pin the [Blood and Plasma inputs](releasing.md#opt-in-blood-preview).
   Exercise the per-user installer, upgrade, settings preservation and rollback
   in a private home. Keep regular package feeds separate.
+- [x] Publish the opt-in package as `linx-preview`. Confirm signed repository
+  metadata, public files and independent package selection on all three managers.
 - [ ] Before stable distribution, repeat the hardware checklist on the
   packaged build, including reconnection and an extended session.
 - [ ] Use the results to decide whether to port the remaining Rust audio

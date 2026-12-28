@@ -12,7 +12,8 @@ compatibility software, not a BEACN product or a replacement for BEACN App on
 Windows.
 
 **LinX 0.2.0 Beta 1** is an opt-in Blood and Plasma desktop for Linux x86_64.
-See the [installation and rollback guide](packaging/PREVIEW.md). The beta
+Install [linx-preview](packaging/preview-linux.md) from the signed repositories
+or use the [per-user archive](packaging/PREVIEW.md). The beta
 controls real audio and shares your LinX settings. The
 [regular release](https://github.com/joenilan/beacn-link-linux/releases/latest)
 still uses the [Rust console](assets/screenshots/linx-console.png).
