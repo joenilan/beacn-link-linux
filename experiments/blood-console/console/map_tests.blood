@@ -1,0 +1,258 @@
+namespace console
+
+priv fn point(kind: plasma.DragKind, at: ui.canvas.Pt, extend: bool = false) -> plasma.DragInput {
+    plasma.DragInput { kind,point: at,extend }
+}
+
+priv fn grab_pair(mut m: SoundMap, size: ui.Size) {
+    let a = m.puck(0,size)
+    let b = m.puck(1,size)
+    m.pointer(point(.Press,a),size)
+    m.pointer(point(.Release,a),size)
+    m.pointer(point(.Press,b,true),size)
+    assert m.selected == 3 && m.grabbed == 3 && m.drag.active
+}
+
+test "a disappearing group member or a same-name device replacement invalidates the whole drop" {
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    let speaker = zone_center(5,size)
+    for mode in 0..7u64 {
+        let m = SoundMap { open: true }
+        grab_pair(mut m,size)
+        m.pointer(point(.Motion,speaker),size)
+        assert m.drag.hover == .Some(101) && m.undo is .None
+        match mode {
+            0 => m.apply(.Speakers(false))
+            1 => m.apply(.Speakers(true))
+            2 => m.inventory(14,[101,102])
+            3 => m.inventory(13,[101,102])
+            4 => { m.apply(.Speakers(false)); m.apply(.Speakers(false)) }
+            5 => { m.apply(.Toggle); m.apply(.Toggle) }
+            _ => { m.inventory(14,[101,102]); m.inventory(15,[101,102]) }
+        }
+        if mode == 1 || mode == 4 {
+            assert m.devices[0] != 101 && m.target_at(speaker,size) == .Some(m.devices[0])
+        }
+        assert !m.drag.active && m.grabbed == 0 && m.drag.hover is .None
+        m.pointer(point(.Release,speaker),size)
+        assert m.undo is .None && m.routes.output[0] == 1 && m.routes.output[1] == 2
+    }
+}
+
+test "a reorder keeps the captured IDs but release resolves the new hit once" {
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    let m = SoundMap { open: true }
+    grab_pair(mut m,size)
+    let speaker = zone_center(5,size)
+    m.pointer(point(.Motion,speaker),size)
+    m.selected = 4
+    m.inventory(15,[102,101])
+    assert m.drag.active && m.revision == 1 && m.drag.hover == .Some(101)
+    assert m.drop_hints[6] == "Release to move Selected apps to Headset   ·   Esc cancels"
+    m.pointer(point(.Release,speaker),size)
+    m.pointer(point(.Release,zone_center(4,size)),size)
+    assert m.routes.output[0] == 102 && m.routes.output[1] == 102 && m.routes.output[2] == 3
+    assert m.grabbed == 0 && m.channel(1) == "No apps"
+    m.apply(.Undo(size))
+    assert m.channel(1) == "Firefox" && m.channel(2) == "Spotify"
+    // Defense even if input races with a stale group or destination.
+    m.place(3,888,size)
+    m.live = 14
+    m.place(3,102,size)
+    assert m.undo is .None && m.routes.output[1] == 2
+}
+
+test "a delayed release remaps the captured group by identity or rejects the entire move" {
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    for mode in 0..3u64 {
+        let m = SoundMap { open: true,row_ids: [31,41,51,61] }
+        grab_pair(mut m,size)
+        let target = m.destination(101,size)
+        m.pointer(point(.Motion,target),size)
+        // Simulate a changed snapshot arriving before an invalidation event.
+        m.row_ids = match mode {
+            0 => [51u64,31,61,41]
+            1 => [31u64,42,51,61]
+            _ => [31u64,41,41,61]
+        }
+        m.pointer(point(.Release,target),size)
+        if mode == 0 { assert m.routes.output == [1u64,101,3,101] }
+        else { assert m.routes.output == [1u64,2,3,4] && m.undo is .None }
+        assert m.grabbed == 0 && m.grab_rows == [0u64;4]
+    }
+}
+
+test "Everything, Studio and Undo preserve each remembered Link channel and reject stale Undo" {
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    let m = SoundMap { open: true }
+    m.place(1,3,size)
+    assert m.channel(3) == "2 apps"
+    let all = m.orb(size)
+    m.pointer(point(.Press,all),size)
+    m.pointer(point(.Release,zone_center(5,size)),size)
+    for i in 0..4u64 { assert m.routes.output[i] == 101 }
+    m.apply(.Send(STUDIO,true,size))
+    assert m.routes.output[0] == 3 && m.routes.output[1] == 2 && m.routes.output[3] == 4
+    m.apply(.Undo(size))
+    m.apply(.Speakers(true))
+    m.apply(.Undo(size))
+    for i in 0..4u64 { assert m.routes.output[i] == 0 }
+    m.apply(.Send(STUDIO,true,size))
+    assert m.channel(3) == "2 apps"
+}
+
+test "reverse box selects centers, modified press toggles and volume and mute never move apps" {
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    let m = SoundMap { open: true }
+    let a = m.puck(0,size)
+    let b = m.puck(1,size)
+    m.pointer(point(.Press,b.translate(40.0,35.0)),size)
+    m.pointer(point(.Release,a),size)
+    assert m.selected == 3 && m.open
+    m.pointer(point(.Press,b,true),size)
+    assert m.selected == 1 && m.grabbed == 2
+    m.pointer(point(.Release,zone_center(4,size)),size)
+    assert m.channel(4) == "2 apps" && m.channel(1) == "Firefox"
+    m.pointer(point(.Middle,a),size)
+    m.pointer(point(.Wheel(-40.0),a),size)
+    assert m.muted[0] && m.volume[0] == 85 && !m.muted[1] && !m.drag.active
+    for _ in 0..22u64 { m.pointer(point(.Wheel(40.0),a),size) }
+    assert m.volume[0] == 0
+    let empty = ui.canvas.Pt.new(5.0,5.0)
+    m.pointer(point(.Press,empty),size)
+    m.pointer(point(.Release,empty),size)
+    assert !m.open
+}
+
+test "all four apps remain independently draggable in every crowded zone in either layout" {
+    for size in [ui.Size { w: 660.0,h: 358.0 },ui.Size { w: 840.0,h: 436.0 },ui.Size { w: 3440.0,h: 980.0 }] {
+        for lanes in [false,true] {
+            let m = SoundMap { open: true,lanes }
+            for key in 0..7u64 {
+                let dest = m.zone(key)
+                m.routes.output = [dest;4]
+                for i in 0..4u64 {
+                    let p = m.puck(i,size)
+                    assert m.source_at(p,size) == .Some(APPS[i])
+                    assert p.x >= 22.0 && p.x <= size.w-22.0 && p.y >= 22.0 && p.y <= size.h-22.0
+                    for j in 0..i {
+                        let a = m.chip(i,size)
+                        let b = m.chip(j,size)
+                        assert a.x >= b.right() || b.x >= a.right() || a.y >= b.bottom() || b.y >= a.bottom()
+                    }
+                }
+            }
+            assert m.source_at(m.orb(size),size) == .Some(EVERYTHING)
+        }
+    }
+}
+
+priv fn send_map(mut w: ui.Scene<Msg>, mut s: State, mut shell: ui.FakeShell, ev: ui.Input) {
+    w.input_with(mut s,ev,draw,on)
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+}
+
+test "Linux wheel notches change app volume by five percent and precise scroll retains its scale" {
+    let w = ui.Scene.new<Msg>(840.0,548.0)
+    let shell = ui.FakeShell {}
+    let s = State {}
+    s.map.open = true
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    let r = w.rect_of(ui.key("map").child("plane")) ?? ui.Rect.zero()
+    let a = s.map.puck(0,ui.Size { w: r.w,h: r.h }).translate(r.x,r.y)
+    send_map(mut w,mut s,mut shell,.Wheel { x: a.x,y: a.y,dy: 24.0 })
+    assert s.map.volume[0] == 75
+    send_map(mut w,mut s,mut shell,.Wheel { x: a.x,y: a.y,dy: -48.0 })
+    assert s.map.volume[0] == 85
+    send_map(mut w,mut s,mut shell,.Wheel { x: a.x,y: a.y,dy: 24.0,precise: true })
+    assert s.map.volume[0] == 82 && s.map.volume[1] == 65
+}
+
+test "single capture plane cancels stale drops and shares the clock with the mixer" {
+    let w = ui.Scene.new<Msg>(840.0,548.0)
+    let shell = ui.FakeShell {}
+    let s = State {}
+    let clock = Clock {}
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    send_map(mut w,mut s,mut shell,.Activate { id: ui.key("console").child("header").child("map") })
+    assert s.map.open && clock.advance(mut s,1) && clock.due == PERIOD+1
+    assert s.map.flow.active == 15 && s.sends[0].display.present == 0
+    let r = w.rect_of(ui.key("map").child("plane")) ?? ui.Rect.zero()
+    assert r.w == 840.0 && r.h == 436.0 && r.y > 0.0
+    let size = ui.Size { w: r.w,h: r.h }
+    let a = s.map.puck(0,size).translate(r.x,r.y)
+    let d = zone_center(5,size).translate(r.x,r.y)
+    for mode in 0..5u64 {
+        send_map(mut w,mut s,mut shell,.Down { x: a.x,y: a.y })
+        send_map(mut w,mut s,mut shell,.Move { x: r.right()+10.0,y: r.y-5.0 })
+        assert s.map.drag.active && s.map.drag.hover is .None
+        send_map(mut w,mut s,mut shell,.Move { x: d.x,y: d.y })
+        assert s.map.drag.hover == .Some(s.map.devices[0])
+        match mode {
+            0 => send_map(mut w,mut s,mut shell,.Cancel)
+            1 => send_map(mut w,mut s,mut shell,.Key { key: .Escape })
+            2 => send_map(mut w,mut s,mut shell,.Key { key: .Char { ch: 'r' } })
+            3 => {
+                send_map(mut w,mut s,mut shell,.Key { key: .Char { ch: 'd' } })
+                assert s.map.devices[0] == ABSENT
+                send_map(mut w,mut s,mut shell,.Key { key: .Char { ch: 'd' } })
+            }
+            _ => {}
+        }
+        send_map(mut w,mut s,mut shell,.Up { x: d.x,y: d.y })
+        assert s.map.open && !s.map.drag.active && s.map.grabbed == 0
+        if mode < 4 { assert s.map.undo is .None && s.map.routes.output[0] == 1 }
+        let now = 1+mode*2_000_000_000
+        let _ = clock.advance(mut s,now)
+        let _ = clock.advance(mut s,now+1_000_000_000)
+        assert clock.effects_due == s.map.notice.until_ns
+        w.invalidate()
+        let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    }
+    assert s.map.routes.output[0] == s.map.devices[0]
+    let idle = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    assert idle is .Idle && !w.wants_frame() && w.next_deadline_ns() is .None
+    send_map(mut w,mut s,mut shell,.Key { key: .Escape })
+    assert !s.map.open && clock.advance(mut s,10_000_000_001)
+    assert s.sends[0].display.present == 1
+}
+
+test "lane drag and keyboard commands share the same release and undo policy" {
+    let w = ui.Scene.new<Msg>(660.0,470.0)
+    let shell = ui.FakeShell {}
+    let s = State { light: true,map: SoundMap { open: true,lanes: true } }
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    let r = w.rect_of(ui.key("map").child("plane")) ?? ui.Rect.zero()
+    let size = ui.Size { w: r.w,h: r.h }
+    let a = s.map.puck(0,size)
+    let z = zone_rect(0,size,true)
+    send_map(mut w,mut s,mut shell,.Down { x: r.x+a.x,y: r.y+a.y })
+    send_map(mut w,mut s,mut shell,.Up { x: r.x+z.x+10.0,y: r.y+z.y+10.0 })
+    assert s.map.routes.output[0] == 0
+    send_map(mut w,mut s,mut shell,.Key { key: .Char { ch: 's' } })
+    assert s.map.routes.output[0] == 1
+    send_map(mut w,mut s,mut shell,.Key { key: .Right })
+    send_map(mut w,mut s,mut shell,.Key { key: .Space })
+    send_map(mut w,mut s,mut shell,.Key { key: .Char { ch: '4' } })
+    assert s.map.channel(4) == "3 apps"
+    send_map(mut w,mut s,mut shell,.Key { key: .Char { ch: '%' },mods: ui.Mods { shift: true } })
+    assert s.map.routes.output[2] == 101
+    send_map(mut w,mut s,mut shell,.Key { key: .Char { ch: 'z' },mods: ui.Mods { cmd: true } })
+    assert s.map.channel(4) == "3 apps" && s.map.channel(3) == "Discord"
+}
+
+test "the offline mixer meters follow per-application routing, mute and volume" {
+    let s = State {}
+    let clock = Clock {}
+    s.map.routes.output[0] = 101
+    s.map.muted[1] = true
+    s.map.volume[2] = 0
+    assert clock.advance(mut s,1)
+    for i in 0..4u64 {
+        assert (s.sends[i].display.peak[0] == -60.0) == (i < 3)
+        assert s.returns[i].display.peak[0] > -60.0
+    }
+    s.map.routes.output[0] = 3
+    assert clock.advance(mut s,PERIOD+1)
+    assert s.sends[2].display.peak[0] > -60.0 && s.map.channel(3) == "2 apps"
+}

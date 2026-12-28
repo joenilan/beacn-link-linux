@@ -1,0 +1,255 @@
+namespace console
+
+priv fn palette(light: bool, i: u64, accent: u8) -> plasma.Palette {
+    let p = if light { plasma.Palette.light() } else {
+        plasma.Palette { background: 0x191c20, surface: 0x24282e, control: 0x30353c,
+            border: 0x3a4048, hover: 0x414750, text: 0xf1f4f6, muted: 0xaeb7c1,
+            track: 0x111418, active_thumb: 0x10231f }
+    }
+    p.accent = tint(i+1,light,accent)
+    p
+}
+
+priv fn fill(mut v: ui.View<Msg>, color: u32) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(plasma.ink(color)) })
+}
+
+priv fn stroke(mut c: ui.canvas.Ctx, x: f32, y: f32, u: f32, w: f32, width: f32, color: u32) {
+    c.line(ui.canvas.Pt.new(x,y),ui.canvas.Pt.new(u,w),
+        ui.canvas.StrokeStyle { width, ink: plasma.ink(color) })
+}
+
+// Polygon from the LinX desktop mark, scaled to 24 logical points.
+priv fn logo(mut v: ui.View<Msg>, p: plasma.Palette) {
+    v.canvas_static("mark",ui.Size { w: 24.0,h: 24.0 }) { mut c =>
+        let path: [f32;26] = [32.0,16.0,24.0,18.0,17.0,14.0,8.0,0.0,8.0,24.0,4.0,32.0,
+            5.0,38.0,0.0,42.0,7.0,44.0,4.0,49.0,15.0,50.0,20.0,57.0,32.0,64.0]
+        for sign in [-1.0f32,1.0] {
+            for j in 0..12u64 {
+                let k = j*2
+                c.tri_solid(ui.canvas.Pt.new(12.0,14.0),
+                    ui.canvas.Pt.new(12.0+sign*(path[k]-32.0)*0.375,path[k+1]*0.375),
+                    ui.canvas.Pt.new(12.0+sign*(path[k+2]-32.0)*0.375,path[k+3]*0.375),
+                    plasma.ink(p.accent),0)
+            }
+            stroke(mut c,12.0+sign*6.0,12.4,12.0+sign*2.0,13.7,1.7,p.background)
+        }
+        stroke(mut c,10.5,17.5,13.5,17.5,1.2,p.background)
+    }
+    v.decorative()
+}
+
+priv fn accent_button(s: State, mut v: ui.View<Msg>, p: plasma.Palette) {
+    let names = ["Mint","Blue","Violet","Amber","Rose"]
+    let name = names[s.map.accent.to_u64()]
+    plasma.button_with(mut v,"accent","Accent · ${name}",plasma.ButtonSpec { width: .Fixed(108.0) },p,.Accent)
+}
+
+priv fn header(s: State, mut v: ui.View<Msg>, p: plasma.Palette, background: ui.StyleId) {
+    let brand = plasma.type_style(mut v,21.0,ui.FACE_SEMIBOLD,p.text)
+    let title = plasma.type_style(mut v,14.0,ui.FACE_MEDIUM,p.muted)
+    let split = fill(mut v,p.border)
+    v.row("header",ui.Box { style: background,h: .Fixed(60.0),pad: ui.Insets.xy(18.0,0.0),align: .Center,gap: 10.0 }) { mut v =>
+        logo(mut v,p)
+        v.text("brand","LinX",brand)
+        v.rect("split",ui.Box { w: .Fixed(1.0),h: .Fixed(18.0),style: split })
+        v.text("title","Link Console",title)
+        v.space()
+        plasma.button(mut v,"map","Sound Map",.Normal,p,.Map(.Toggle))
+        plasma.button(mut v,"theme",if s.light { "Dark mode" } else { "Light mode" },.Normal,p,.Theme)
+        if s.map.monitor.enabled {
+            accent_button(s,mut v,p)
+        } else {
+            plasma.button_with(mut v,"reset","Reset gains",plasma.ButtonSpec { disabled: s.paused || s.map.local_playback() },p,.Reset)
+        }
+        if s.map.trial.guarded && s.map.monitor.desktop {
+            let phase = s.map.monitor.phase
+            plasma.button_with(mut v,"session",if phase == 3 { "Connect" } else if phase == 4 { "Retry" } else { "Pause" },
+                plasma.ButtonSpec { kind: .Primary,width: .Fixed(80.0),disabled: !s.map.can_change_session() },
+                p,.Session(phase,s.map.monitor.revision))
+        } else {
+            plasma.button_with(mut v,"pause",if s.paused { "Resume" } else { "Pause" },
+                plasma.ButtonSpec { kind: .Primary,width: .Fixed(80.0),disabled: s.map.monitor.enabled },p,.Pause)
+        }
+    }
+    plasma.rule(mut v,"divider",p)
+    let heading = plasma.type_style(mut v,11.0,ui.FACE_MEDIUM,p.accent)
+    let status = plasma.type_style(mut v,12.0,ui.FACE_REGULAR,p.muted)
+    let dot = v.style(ui.Style { radius: 3.0, bg: .Some(plasma.ink(if s.paused || (s.map.monitor.enabled && s.map.monitor.phase != 2) { p.muted } else { p.accent })) })
+    v.row("section",ui.Box { style: background,h: .Fixed(37.0),pad: ui.Insets.xy(18.0,0.0),align: .Center,gap: 7.0 }) { mut v =>
+        v.text("name",if s.map.local_playback() { "LOCAL OUTPUT" } else { "LINUX SENDS" },heading)
+        v.describe_heading()
+        plasma.button_with(mut v,"apps","Applications",plasma.ButtonSpec { height: 28.0 },p,.Apps(.Open))
+        plasma.button_with(mut v,"outputs","Sound output",plasma.ButtonSpec { height: 28.0 },p,.Output(.Open))
+        v.space()
+        v.rect("indicator",ui.Box { w: .Fixed(6.0),h: .Fixed(6.0),style: dot })
+        v.text("status",if s.map.trial.guarded { if s.map.monitor.phase != 2 { s.map.monitor.status() } else if s.map.monitor.guarded_mixer { "Guarded mixer" } else { "Guarded routing" } } else if s.map.trial.enabled { if s.map.can_mix() { "Synthetic mixer" } else { "Synthetic routing" } } else if s.map.monitor.enabled { "Read only  ·  ${s.map.monitor.status()}" } else if s.paused { "Offline demo paused" } else { "Offline demo  ·  Synthetic levels" },status)
+    }
+}
+
+priv fn scale(mut v: ui.View<Msg>, p: plasma.Palette, length: f32) {
+    let text = v.style(ui.Style { font: ui.Font.aligned(11.0,ui.FACE_REGULAR,.Right),color: .Some(plasma.ink(p.muted)) })
+    v.col("labels",ui.Box { w: .Fixed(26.0),h: .Fixed(length) }) { mut v =>
+        v.decorative()
+        let labels = ["0","−12","−24","−36","−48","−60"]
+        for j in 0..6u64 {
+            if j > 0 { v.space() }
+            v.text_box("db${j}",labels[j],.Fill,.Fixed(2.0*plasma.SLIDER_END_INSET),text)
+        }
+    }
+    v.canvas_static("ticks",ui.Size { w: 10.0,h: length }) { mut c =>
+        for j in 0..21u64 {
+            let y = plasma.SLIDER_END_INSET+plasma.slider_travel(length)*j.to_f32()/20.0
+            let major = j%4 == 0
+            stroke(mut c,if major { 0.0 } else { 6.0 },y,10.0,y,1.0,if major { p.muted } else { p.outline })
+        }
+    }
+    v.decorative()
+}
+
+// Missing readings have zeroed fields. A present 0 dBFS reading is full scale.
+fn fraction(present: u32, db: f32) -> f32 {
+    if present == 0 { return 0.0 }
+    (db+60.0).clamp(0.0,60.0)/60.0
+}
+
+fn marker(present: u32, db: f32) -> Option<f32> {
+    let n = fraction(present,db)
+    if n > 0.0 { .Some(n) } else { .None }
+}
+
+// Match the Rust console's warning and danger boundaries at -18 and -6 dBFS.
+priv fn level_spec(length: f32) -> plasma.LevelSpec {
+    plasma.LevelSpec { length, warning: fraction(1,-18.0), danger: fraction(1,-6.0) }
+}
+
+priv fn stereo(mut v: ui.View<Msg>, d: meters.Display, length: f32, p: plasma.Palette) {
+    let base = level_spec(plasma.slider_travel(length))
+    v.row("levels",ui.Box { w: .Fixed(22.0),gap: 4.0,justify: .Center }) { mut v =>
+        for side in 0..2u64 {
+            let spec = plasma.LevelSpec {
+                vertical: true, thickness: 7.0,
+                peak: marker(d.present,d.peak[side]),hold: marker(d.present,d.hold[side]),..base
+            }
+            plasma.level(mut v,if side == 0 { "left" } else { "right" },fraction(d.present,d.rms[side]),spec,p)
+        }
+    }
+}
+
+priv fn incoming(mut v: ui.View<Msg>, d: meters.Display, width: f32, p: plasma.Palette) {
+    let caption = plasma.type_style(mut v,10.0,ui.FACE_MEDIUM,p.muted)
+    let rms = fraction(d.present,d.rms[0].max(d.rms[1]))
+    let peak = marker(d.present,d.peak[0].max(d.peak[1]))
+    v.row("return",ui.Box { h: .Fixed(22.0),align: .Center,gap: 8.0 }) { mut v =>
+        v.text("label","IN",caption)
+        plasma.level(mut v,"bar",rms,plasma.LevelSpec { peak,..level_spec(width) },p)
+    }
+}
+
+priv fn strip(s: State, mut v: ui.View<Msg>, i: u64, width: f32, length: f32) {
+    let p = palette(s.light,i,s.map.accent)
+    let levels = plasma.Palette { success: p.accent, outline: if s.light { p.outline } else { p.track },
+        tokens: p.tokens.clone(), ..p }
+    let surface = fill(mut v,p.surface)
+    let accent = fill(mut v,p.accent)
+    let title = plasma.type_style(mut v,16.0,ui.FACE_SEMIBOLD,p.text)
+    let number = plasma.type_style(mut v,12.0,ui.FACE_MONO,p.accent)
+    let source = plasma.type_style(mut v,12.0,ui.FACE_REGULAR,p.muted)
+    let value = plasma.type_style(mut v,17.0,ui.FACE_MEDIUM,if s.paused { p.muted } else { p.text })
+    let names = ["Link Out","Link 2 Out","Link 3 Out","Link 4 Out"]
+    let revision = s.map.monitor.revision
+    let locked = !s.mix_enabled(i)
+    let display = if s.map.monitor.enabled && !s.map.monitor.known[i] { "—" } else { label(s.gain[i]) }
+    v.col_at("strip",i,ui.Box { w: .Fill,h: .Fill,style: surface }) { mut v =>
+        v.rect("accent",ui.Box { h: .Fixed(2.0),style: accent })
+        v.col("body",ui.Box { h: .Fill,pad: ui.Insets.xy(14.0,12.0) }) { mut v =>
+            v.row("heading",ui.Box { h: .Fixed(26.0),align: .Center }) { mut v =>
+                v.text("name",names[i],title)
+                v.describe_heading()
+                v.space()
+                v.text("index","0${i+1}",number)
+            }
+            v.text_box("source",s.map.channel(i+1),.Fill,.Fixed(18.0),source)
+            v.spacer("gap",.Fill,.Fixed(12.0))
+            v.row("mix",ui.Box { h: .Fixed(length),align: .Center,justify: .Center,gap: 7.0 }) { mut v =>
+                scale(mut v,p,length)
+                let spec = plasma.SliderSpec { vertical: true,min: -60.0,max: 0.0,step: 1.0,length,disabled: locked }
+                plasma.slider(mut v,"gain",names[i],s.thumb(i,s.gain[i]),display,spec,p,{ n => .Gain(i,n,revision) })
+                stereo(mut v,s.sends[i].display,length,levels)
+                v.spacer("balance",.Fixed(14.0),.Fixed(1.0))
+            }
+            v.row("value",ui.Box { h: .Fixed(40.0),align: .Center,justify: .Center }) { mut v =>
+                v.text("db",display,value)
+                v.decorative()
+            }
+            plasma.toggle(mut v,"mute","Mute",
+                plasma.ToggleSpec { pressed: s.muted[i],disabled: locked,width: .Fill },p,
+                .Mute(i,revision),"Mute ${names[i]}")
+            v.spacer("below",.Fill,.Fixed(10.0))
+            incoming(mut v,s.returns[i].display,width-52.0,levels)
+        }
+    }
+}
+
+// The strips are opaque. Paint the background only where it can show,
+// extending one point under each edge so fractional widths leave no seams.
+priv fn studio_bank(s: State, mut v: ui.View<Msg>, background: ui.StyleId) {
+    let margin = 18.0f32
+    let gap = 2.0f32
+    let width = (v.width()-2.0*margin-3.0*gap)/4.0
+    let length = (v.height()-320.0).max(100.0)
+    v.stack("bank",ui.Box.fill()) { mut v =>
+        v.row("gutters",ui.Box.fill()) { mut v =>
+            v.decorative()
+            let edge = ui.Box { style: background,w: .Fixed(margin+1.0),h: .Fill }
+            v.rect("left",edge)
+            for i in 0..3u64 {
+                v.space()
+                v.rect("gap${i}",ui.Box { style: background,w: .Fixed(gap+2.0),h: .Fill })
+            }
+            v.space()
+            v.rect("right",edge)
+        }
+        v.row("channels",ui.Box { h: .Fill,gap,pad: ui.Insets.xy(margin,0.0) }) { mut v =>
+            for i in 0..4u64 { strip(s,mut v,i,width,length) }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    if s.map.open || s.map.overlay { sound_map(s.map,mut v,palette(s.light,0,s.map.accent),s.light); return }
+    mixer(s,mut v)
+}
+
+fn mixer(s: State, mut v: ui.View<Msg>) {
+    map_shortcut(mut v)
+    if s.picker.open { applications(s,mut v,palette(s.light,0,s.map.accent)); return }
+    if s.output.open && !s.map.monitor.enabled && !s.map.local_playback() { sound_outputs(s,mut v,palette(s.light,0,s.map.accent)); return }
+    if !s.output.open && !s.mixer_options {
+        v.key(.Char { ch: 'f' },ui.Mods { cmd: true },.Apps(.Open))
+        v.key(.Char { ch: 'f' },ui.Mods { ctrl: true },.Apps(.Open))
+    }
+    let p = palette(s.light,0,s.map.accent)
+    let background = fill(mut v,p.background)
+    let foot = plasma.type_style(mut v,11.0,ui.FACE_REGULAR,p.muted)
+    if s.map.monitor.enabled || s.map.local_playback() { local_console(s,mut v,p); return }
+    v.col("console",ui.Box.fill()) { mut v =>
+        header(s,mut v,p,background)
+        studio_bank(s,mut v,background)
+        v.row("foot",ui.Box { style: background,h: .Fixed(40.0),pad: ui.Insets.xy(18.0,0.0),align: .Center }) { mut v =>
+            let hint = if s.map_failed { "Could not open Sound Map. Try again." }
+                else if s.map.trial.routing() && s.map.notice.text != "" { s.map.notice.text.clone() }
+                else if s.map.trial.guarded && s.map.monitor.phase != 2 { s.map.monitor.status() }
+                else if s.map.trial.guarded && !s.map.can_mix() { "Use Sound Map or Applications to route audio." }
+                else if s.map.read_only() { "Use LinX to adjust the mix." }
+                else if s.map.trial.enabled && !s.map.can_mix() { "Waiting for mixer controls." }
+                else if s.paused { "Resume to adjust the mix." }
+                else { "Drag or scroll a fader. Arrow keys adjust by 1 dB." }
+            v.text_box("hint",hint,.Fill,.Hug,foot)
+            v.describe_live_polite()
+            if !s.map.monitor.enabled { accent_button(s,mut v,p) }
+            else if s.map.unsaved { v.text("unsaved","Appearance is session-only",foot) }
+            else { v.text("runtime","Blood 0.0.25   /   Plasma UI",foot) }
+        }
+    }
+}

@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=LinX Read-only Monitor
+Icon=io.github.linx
+StartupWMClass=io.github.linx.monitor
+NoDisplay=true

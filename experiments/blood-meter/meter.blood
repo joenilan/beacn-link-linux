@@ -1,0 +1,101 @@
+/// Offline counterpart of app-gpui/src/meter.rs. Times are relative nanoseconds.
+namespace meters
+
+@repr(C) @derive(Copy)
+pub struct Reading {
+    present: u32
+    peak: [f32; 2]
+    rms: [f32; 2]
+}
+
+@repr(C) @derive(Copy)
+pub struct Display {
+    present: u32 = 0
+    peak: [f32; 2] = [0.0, 0.0]
+    rms: [f32; 2] = [0.0, 0.0]
+    hold: [f32; 2] = [0.0, 0.0]
+}
+
+@derive(Copy)
+pub struct Meter {
+    display: Display = Display {}
+    last: u64 = 0
+    held_at: [u64; 2] = [0, 0]
+}
+
+priv fn db(value: f32) -> f32 {
+    if value == 0.0 { return -60.0 }
+    (20.0 * value.min(1.0).log10()).clamp(-60.0, 0.0)
+}
+
+priv fn follow(current: f32, target: f32, elapsed: f32, decay: f32) -> f32 {
+    if target >= current { return target }
+    let next = if elapsed <= 0.0 {
+        current
+    } else {
+        target + (current - target) * (-elapsed / decay).exp()
+    }
+    if next - target <= 0.05 { target } else { next }
+}
+
+priv fn seconds(now: u64, since: u64) -> f32 {
+    if now <= since { return 0.0 }
+    let ns = now - since
+    (ns / 1_000_000_000).to_f32() + (ns % 1_000_000_000).to_f32() / 1_000_000_000.0
+}
+
+pub fn update(mut meter: Meter, sample: Reading, now: u64) -> Display {
+    if sample.present == 0 {
+        meter = Meter {}
+        return meter.display
+    }
+    for i in 0u64..2 {
+        let peak = sample.peak[i]
+        let rms = sample.rms[i]
+        if !peak.is_finite() || peak < 0.0 || !rms.is_finite() || rms < 0.0 {
+            meter = Meter {}
+            return meter.display
+        }
+    }
+
+    let initial = meter.display.present == 0
+    let elapsed = seconds(now, meter.last)
+    for i in 0u64..2 {
+        let peak = db(sample.peak[i])
+        let rms = db(sample.rms[i])
+        if initial {
+            meter.display.peak[i] = peak
+            meter.display.rms[i] = rms
+        } else {
+            meter.display.peak[i] = follow(meter.display.peak[i], peak, elapsed, 0.45)
+            meter.display.rms[i] = follow(meter.display.rms[i], rms, elapsed, 0.30)
+        }
+        if initial || peak >= meter.display.hold[i] {
+            meter.display.hold[i] = peak
+            meter.held_at[i] = now
+        } else {
+            let end = meter.held_at[i] + 1_000_000_000
+            let falling = seconds(now, if end > meter.last { end } else { meter.last })
+            if falling > 0.0 {
+                meter.display.hold[i] = (meter.display.hold[i] - falling * 24.0).max(peak).max(-60.0)
+            }
+        }
+    }
+    meter.display.present = 1
+    meter.last = now
+    meter.display
+}
+
+/// One crossing for an entire trace. Four sends and four returns per tick.
+@export("linx_replay")
+pub fn replay(times: [u64], samples: [Reading], mut out: [Display]) -> u64 {
+    if samples.len() != times.len() * 8 || out.len() != samples.len() { return 0 }
+    let meters: [Meter; 8] = [Meter {}; 8]
+    for t in 0..times.len() {
+        for i in 0u64..8 {
+            let index = t * 8 + i
+            out[index] = update(mut meters[i], samples[index], times[t])
+        }
+    }
+    out.len()
+}

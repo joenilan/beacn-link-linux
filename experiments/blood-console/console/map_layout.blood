@@ -1,0 +1,223 @@
+namespace console
+
+// One set of logical coordinates drives rendering, source hits and release
+// hits. Regions 5 and 6 are keyboard shortcuts, resolved to current devices.
+// Match the desktop's 1280 by 800 orbit design, including a 100pt header.
+// Keep the same plane for the painted bubbles, cables, press and release.
+fn wide_orbit(size: ui.Size) -> bool { size.w >= 1200.0 && size.h >= 600.0 }
+fn orbit_scale(size: ui.Size) -> f32 { (size.w/1280.0).min(size.h/700.0).min(1.4) }
+fn orbit_point(size: ui.Size, x: f32, y: f32) -> ui.canvas.Pt {
+    let k = orbit_scale(size)
+    ui.canvas.Pt.new(size.w/2.0+(x-640.0)*k,size.h/2.0+(y-450.0)*k)
+}
+fn bubble_radius(size: ui.Size) -> f32 { if wide_orbit(size) { 24.0*orbit_scale(size) } else { 19.0f32 } }
+fn orb_radius(size: ui.Size) -> f32 { if wide_orbit(size) { 32.0*orbit_scale(size) } else { 22.0f32 } }
+fn port_radius(key: u64, size: ui.Size) -> f32 {
+    if wide_orbit(size) { orbit_scale(size)*(if key <= 4 { 42.0 } else { 52.0 }) } else { 33.0f32 }
+}
+
+fn radius(size: ui.Size) -> f32 {
+    (size.w*0.088).min(size.h*0.17).min(94.0)
+}
+
+fn zone_center(key: u64, size: ui.Size) -> ui.canvas.Pt {
+    if wide_orbit(size) {
+        if key >= 5 { return orbit_point(size,1075.0,if key == 5 { 418.0 } else { 645.0 }) }
+        return orbit_point(size,if key%2 == 1 { 290.0 } else { 610.0 },if key <= 2 { 280.0 } else { 610.0 })
+    }
+    let x = if key >= 5 { 0.862f32 } else if key%2 == 1 { 0.295f32 } else { 0.56f32 }
+    let y = if key == 1 || key == 2 || key == 5 { 0.25f32 } else { 0.75f32 }
+    ui.canvas.Pt.new(size.w*x,size.h*y)
+}
+
+fn everything(size: ui.Size) -> ui.canvas.Pt {
+    if wide_orbit(size) { return orbit_point(size,800.0,725.0) }
+    ui.canvas.Pt.new(size.w*0.713,size.h*0.5)
+}
+
+// Don't stretch seven compact rows into opaque panels across an entire desktop.
+fn lane_area(size: ui.Size) -> ui.Rect {
+    let w = size.w.min(960.0)
+    let h = size.h.min(464.0)
+    ui.Rect.new((size.w-w)*0.5,(size.h-h)*0.5,w,h)
+}
+
+fn zone_rect(key: u64, size: ui.Size, lanes: bool) -> ui.Rect {
+    if lanes {
+        let area = lane_area(size)
+        let width = (area.w-56.0)/2.0
+        if key == STUDIO { return ui.Rect.new(area.x+20.0,area.y+10.0,width,40.0) }
+        let pc = key == 0 || key >= 5
+        let step = (area.h-64.0)/(if pc { 3.0 } else { 4.0 })
+        let index = if key == 0 { 2u64 } else if pc { key-5 } else { key-1 }
+        return ui.Rect.new(if pc { size.w/2.0+8.0 } else { area.x+20.0 },area.y+54.0+index.to_f32()*step,width,step-6.0)
+    }
+    if wide_orbit(size) {
+        let k = orbit_scale(size)
+        if key == 0 {
+            let a = orbit_point(size,30.0,130.0)
+            return ui.Rect.new(a.x,a.y,138.0*k,638.0*k)
+        }
+        let a = orbit_point(size,350.0,386.0)
+        return ui.Rect.new(a.x,a.y,200.0*k,108.0*k)
+    }
+    if key == 0 { return ui.Rect.new(12.0,20.0,size.w*0.137-12.0,size.h-40.0) }
+    ui.Rect.new(size.w*0.4275-63.0,size.h*0.5-20.0,126.0,40.0)
+}
+
+fn SoundMap.orb_slot(m: SoundMap, size: ui.Size) -> ui.canvas.Pt {
+    if !m.lanes { return everything(size) }
+    let area = lane_area(size)
+    ui.canvas.Pt.new(area.right()-70.0,area.y+30.0)
+}
+
+fn SoundMap.count(m: SoundMap, id: u64) -> u64 {
+    let n = 0u64
+    for j in 0..4u64 {
+        if m.routes.output[j] == id && (m.live & APPS[j]) != 0 { n += 1 }
+    }
+    n
+}
+
+// Each chip is also the hit area. A second row appears only for groups.
+fn SoundMap.slot(m: SoundMap, i: u64, size: ui.Size) -> ui.Rect {
+    let id = m.routes.output[i]
+    let key = m.zone_key(id)
+    let n = m.count(id)
+    let slot = 0u64
+    for j in 0..i {
+        if m.routes.output[j] == id && (m.live & APPS[j]) != 0 { slot += 1 }
+    }
+    if m.lanes {
+        let r = zone_rect(key,size,true)
+        let grid = n > 2
+        let cols = if grid { 2.0f32 } else { 1.0f32 }
+        let row = if grid { slot/2 } else { slot }
+        let w = ((r.w-124.0)/cols-5.0).min(182.0)
+        let h = if n > 1 { ((r.h-12.0)*0.5).min(40.0) } else { (r.h-20.0).min(46.0) }
+        let x = r.right()-12.0-w-(if grid && slot%2 == 0 { w+5.0 } else { 0.0 })
+        let y = r.y+r.h/2.0+(if n == 1 { -h*0.5 } else if row == 0 { -h-2.0 } else { 2.0 })
+        return ui.Rect.new(x,y,w,h)
+    }
+    if wide_orbit(size) {
+        let k = orbit_scale(size)
+        let r = bubble_radius(size)
+        let q = if key == 0 { orbit_point(size,99.0,207.0+131.0*slot.to_f32()) }
+        else {
+            let c = zone_center(key,size)
+            let side = if key == 2 || key == 4 { 1.0f32 } else { -1.0f32 }
+            let top = if slot%2 == 0 { -1.0f32 } else { 1.0f32 }
+            let dx = if slot < 2 { side } else { -side }
+            c.translate(dx*k*(if n == 1 { 111.0 } else { 102.0 }),if n == 1 { 0.0 } else { top*k*47.0 })
+        }
+        return ui.Rect.new(q.x-r,q.y-r,2.0*r,2.0*r)
+    }
+    let q = if key == 0 {
+        let r = zone_rect(key,size,false)
+        ui.canvas.Pt.new(r.x+r.w/2.0,r.y+34.0+(r.h-40.0)*0.25*(slot.to_f32()+0.45))
+    } else {
+        let c = zone_center(key,size)
+        let side = if key == 2 || key == 4 { 1.0f32 } else { -1.0f32 }
+        let top = if key == 1 || key == 2 || key == 5 { -1.0f32 } else { 1.0f32 }
+        let dx = if slot < 2 { side } else { -side }
+        let dy = if slot%2 == 0 { top } else { -top }
+        let r = radius(size)
+        if n == 1 { c.translate(r*dx*0.936,r*dy*0.352) }
+        else { c.translate((r*0.86).max(60.0)*dx,r*0.51*dy) }
+    }
+    ui.Rect.new(q.x-22.0,q.y-22.0,44.0,44.0)
+}
+
+fn center_of(r: ui.Rect) -> ui.canvas.Pt {
+    ui.canvas.Pt.new(r.x+r.w*0.5,r.y+r.h*0.5)
+}
+
+fn SoundMap.destination(m: SoundMap, id: u64, size: ui.Size) -> ui.canvas.Pt {
+    let key = m.zone_key(id)
+    if m.lanes || key == 0 || key == STUDIO { return center_of(zone_rect(key,size,m.lanes)) }
+    zone_center(key,size)
+}
+
+// Draw and hit the same moving geometry. Only destinations stay fixed.
+fn SoundMap.orb(m: SoundMap, size: ui.Size) -> ui.canvas.Pt {
+    let offset = m.motion.offset[4]
+    m.orb_slot(size).translate(offset.x,offset.y)
+}
+
+fn SoundMap.chip(m: SoundMap, i: u64, size: ui.Size) -> ui.Rect {
+    let r = m.slot(i,size)
+    let offset = m.motion.offset[i]
+    ui.Rect.new(r.x+offset.x,r.y+offset.y,r.w,r.h)
+}
+
+fn SoundMap.puck(m: SoundMap, i: u64, size: ui.Size) -> ui.canvas.Pt {
+    center_of(m.chip(i,size))
+}
+
+// Keep fragments of text and device symbols from peeking out under a
+// floating badge while keeping the destination ring and hit area intact.
+fn SoundMap.covered(m: SoundMap, q: ui.canvas.Pt, size: ui.Size) -> bool {
+    for i in 0..5u64 {
+        if i < 4 && (m.live & APPS[i]) == 0 { continue }
+        let d = m.motion.offset[i]
+        if d.x == 0.0 && d.y == 0.0 { continue }
+        if i == 4 {
+            let p = m.orb(size)
+            if (p.x-q.x).abs() < 60.0 && (p.y-q.y).abs() < 30.0 { return true }
+        } else if m.puck(i,size).dist(q) < 40.0 { return true }
+    }
+    false
+}
+
+// Everything is a drag source, never a destination. Make room for a
+// moving badge and its caption, including while it settles after release.
+// A moving Everything pill itself keeps priority over the apps it carries.
+fn SoundMap.all_covered(m: SoundMap, size: ui.Size) -> bool {
+    if m.drag.source == .Some(EVERYTHING) { return false }
+    let orb = m.orb(size)
+    for i in 0..4u64 {
+        let offset = m.motion.offset[i]
+        if (m.live & APPS[i]) == 0 || (offset.x == 0.0 && offset.y == 0.0) { continue }
+        let chip = m.chip(i,size)
+        let q = center_of(chip)
+        // Orbit captions are 68pt wide and can extend 55pt above or below.
+        let w = if m.lanes { chip.w*0.5 } else { 34.0f32 }
+        let h = if m.lanes { chip.h*0.5 } else { 55.0f32 }
+        if !m.lanes && wide_orbit(size) {
+            let extent = orb_radius(size)+bubble_radius(size)+24.0*orbit_scale(size)
+            if (q.x-orb.x).abs() < extent && (q.y-orb.y).abs() < extent { return true }
+            continue
+        }
+        if (q.x-orb.x).abs() < 47.0+w && (q.y-orb.y).abs() < 17.0+h { return true }
+    }
+    false
+}
+
+fn SoundMap.source_at(m: SoundMap, p: ui.canvas.Pt, size: ui.Size) -> Option<u64> {
+    let orb = m.orb(size)
+    let hit = if m.lanes { (p.x-orb.x).abs() <= 47.0 && (p.y-orb.y).abs() <= 17.0 }
+        else { p.dist(orb) <= orb_radius(size) }
+    if hit && !m.all_covered(size) { return .Some(EVERYTHING) }
+    let order = m.badge_order()
+    for j in 0..4u64 {
+        let i = order[3-j]
+        if (m.live & APPS[i]) == 0 { continue }
+        if m.lanes {
+            if m.chip(i,size).contains(p.x,p.y) { return .Some(APPS[i]) }
+        } else if p.dist(m.puck(i,size)) <= bubble_radius(size).max(22.0) {
+            return .Some(APPS[i])
+        }
+    }
+    .None
+}
+
+fn SoundMap.target_at(m: SoundMap, p: ui.canvas.Pt, size: ui.Size) -> Option<u64> {
+    for key in 0..8u64 {
+        let id = m.zone(key)
+        if !m.valid(id) { continue }
+        if m.lanes || key == 0 || key == STUDIO {
+            if zone_rect(key,size,m.lanes).contains(p.x,p.y) { return .Some(id) }
+        } else if p.dist(zone_center(key,size)) <= (if wide_orbit(size) { port_radius(key,size) } else { radius(size)*0.74 }) { return .Some(id) }
+    }
+    .None
+}

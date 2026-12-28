@@ -1,0 +1,45 @@
+// Test-only Linux bridge. The scene and its fd watcher belong to one window.
+namespace console
+
+struct WindowAccess {
+    bridge: plasma.atspi.Bridge
+    voice: MapVoice = MapVoice {}
+}
+
+fn WindowAccess.open(window: ui.Window, title: str) -> WindowAccess needs { ui.WindowHost, plasma.atspi.Host } {
+    WindowAccess { bridge: plasma.atspi.Bridge.open(window,"LinX",title) }
+}
+
+fn WindowAccess.close(mut access: WindowAccess) needs { ui.WindowHost, plasma.atspi.Host } {
+    access.bridge.close()
+}
+
+fn WindowAccess.pump(access: WindowAccess) needs { plasma.atspi.Host } {
+    access.bridge.pump()
+}
+
+fn WindowAccess.publish(mut access: WindowAccess, window: ui.Window, scene: ui.Scene<Msg>, changed: bool)
+    needs { ui.WindowHost, plasma.atspi.Host } {
+    access.bridge.publish(window,scene,changed)
+}
+
+fn WindowAccess.speak_map(mut access: WindowAccess, window: ui.Window, scene: ui.Scene<Msg>, m: SoundMap)
+    needs { ui.WindowHost, plasma.atspi.Host } {
+    let focused = scene.eph.focus == ui.key("map").child("plane")
+    let text = access.voice.update(m,focused)
+    if text != "" { let _ = access.bridge.announce(window,text,true) }
+}
+
+fn WindowAccess.poll(mut access: WindowAccess, mut window: ui.Window, wait: u64,
+    mut events: [ui.engine.HostEvent], mut scene: ui.Scene<Msg>, mut state: State,
+    paint: |State, mut ui.View<Msg>| -> () from { paint },
+    handle: |mut State, move Msg, move ui.Cmds<Msg>| -> ui.Cmds<Msg> from { scene, handle })
+    -> bool needs { ui.WindowHost, plasma.atspi.Host } {
+    if scene.quit { return false }
+    let n = window.poll_window(access.bridge.wait_ms(wait),mut events,mut scene,ui.OutlineText {})
+    for i in 0..n {
+        access.bridge.observe(events[i])
+        if !window.route_event_with(events[i],mut scene,mut state,paint,handle) { return false }
+    }
+    true
+}

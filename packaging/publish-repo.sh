@@ -37,6 +37,7 @@ for arg in "$@"; do
 done
 
 die() { echo "publish-repo: $*" >&2; exit 1; }
+[[ $VERSION != *-beta.* ]] || die "Blood previews do not enter the package repositories"
 command -v createrepo_c >/dev/null || die "createrepo_c is not installed (sudo dnf install createrepo_c)"
 gpg --list-secret-keys "$KEY" >/dev/null 2>&1 || die "signing key $KEY is not available"
 RPM=$(ls "$OUT"/linx-"$VERSION"-*.x86_64.rpm 2>/dev/null | head -1)

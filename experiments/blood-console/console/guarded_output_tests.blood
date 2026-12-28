@@ -1,0 +1,240 @@
+namespace console
+
+priv fn guarded_output_trial(mut s: State) {
+    s.wait_for_view()
+    s.map.trial.guarded = true
+    s.apply(.Output(.Open))
+}
+
+priv fn guarded_output_view(empty: bool = false) -> [u8;1240] {
+    let b = example_view()
+    b[5] = 92
+    b[35] = 1
+    b[27] = 1
+    if empty {
+        b[7] = 0; b[8] = 0
+        for page in 0..2u64 {
+            let start = VIEW_HEADER+page*VIEW_PAGE+96
+            for i in 0..104u64 { b[start+i] = 0 }
+        }
+    }
+    b
+}
+
+priv fn guarded_output_receipt(id: u64, revision: u64, status: u8, undo: u64) -> [u8;32] {
+    let b = receipt(id,revision,status,undo)
+    std.bytes.store_u32_le_slice(mut b,0,0x3141584c)
+    b
+}
+
+test "guarded output controls require the explicit capability and output details" {
+    let s = State {}
+    guarded_output_trial(mut s)
+    let old = guarded_output_view()
+    old[35] = 0
+    old[34] = 1
+    assert s.observe(old,1) && s.map.monitor.guarded_mixer && !s.output_enabled() && s.map.output_read_only()
+    s.apply(.Output(.Manage))
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+8,s.output.version)))
+    s.map.request_output(OUTPUT_DOMAIN+8,0,1,.Switch)
+    assert !s.map.trial.pending
+
+    let no_details = guarded_output_view()
+    no_details[5] = 0
+    no_details[208] = 2
+    assert s.observe(no_details,2) && !s.output_enabled() && !s.map.monitor.guarded_outputs
+
+    let ordinary = State {}
+    ordinary.wait_for_view()
+    ordinary.apply(.Output(.Open))
+    let b = guarded_output_view()
+    assert ordinary.observe(b,1) && !ordinary.output_enabled()
+    ordinary.apply(.Output(.Manage))
+    ordinary.apply(.Output(.Choose(OUTPUT_DOMAIN+8,ordinary.output.version)))
+    assert !ordinary.map.trial.pending
+}
+
+test "guarded output requests use current revision, dedicated tags and no selection flags" {
+    let s = State {}
+    guarded_output_trial(mut s)
+    let b = guarded_output_view(true)
+    b[5] = 77
+    b[258] = 1
+    assert s.observe(b,1) && s.output_enabled() && s.map.live == 0
+    s.map.request_output(OUTPUT_DOMAIN+8,1,0,.Switch)
+    assert !s.map.trial.pending
+
+    s.apply(.Output(.Manage))
+    let version = s.output.version
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+8,version)))
+    let hide = s.map.trial.request
+    assert hide[0] == 76 && hide[1] == 88 && hide[2] == 67 && hide[3] == 49
+    assert hide[4] == 9 && hide[5] == 0 && hide[6] == 1 && hide[7] == 0
+    assert std.bytes.load_u64_le(hide,16) == 1 && std.bytes.load_u32_le(hide,24) == 8
+    assert hide[28] == 0 && hide[43] == 0
+
+    s.map.trial.pending = false
+    s.apply(.Output(.Manage))
+    s.apply(.Output(.Choose(STUDIO,s.output.version)))
+    assert s.map.trial.request[4] == 14 && s.map.trial.request[5] == 0 &&
+        std.bytes.load_u32_le(s.map.trial.request,24) == 0 && s.map.trial.request[7] == 0
+    s.map.trial.pending = false
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+8,s.output.version)))
+    assert s.map.trial.request[4] == 13 && s.map.trial.request[5] == 0 &&
+        std.bytes.load_u32_le(s.map.trial.request,24) == 8
+}
+
+test "guarded visibility confirmation preserves only the owner's existing route undo" {
+    let s = State {}
+    guarded_output_trial(mut s)
+    let b = guarded_output_view()
+    assert s.observe(b,1) && s.output_enabled()
+    s.map.trial.undo = 41
+    s.apply(.Output(.Manage))
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+7,s.output.version)))
+    assert s.map.trial.pending && s.map.trial.request[4] == 9
+    s.map.receive_receipt(guarded_output_receipt(1,2,0,41))
+    b[258] = 2
+    b[208] = 2
+    assert s.observe(b,2) && s.map.finish_request(2)
+    assert s.map.trial.undo == 41 && s.map.notice.text == "Output hidden"
+
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+7,s.output.version)))
+    assert s.map.trial.request[4] == 10 && std.bytes.load_u64_le(s.map.trial.request,16) == 2
+    s.map.receive_receipt(guarded_output_receipt(2,3,0,41))
+    b[258] = 0
+    b[208] = 3
+    assert s.observe(b,3) && s.map.finish_request(3)
+    assert s.map.trial.undo == 41 && s.map.notice.text == "Output shown"
+}
+
+test "guarded visibility save failure changes nothing and cannot grant route undo" {
+    let s = State {}
+    guarded_output_trial(mut s)
+    let b = guarded_output_view()
+    assert s.observe(b,1)
+    s.map.trial.undo = 41
+    s.apply(.Output(.Manage))
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+7,s.output.version)))
+    s.map.receive_receipt(guarded_output_receipt(1,1,8,41))
+    assert s.map.finish_request(2)
+    assert s.map.trial.undo == 41 && !s.map.trial.pending
+    assert s.output.rows[1].hidden == false
+    assert s.map.notice.text == "Could not save output visibility. Nothing changed."
+
+    s.map.trial.undo = 0
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+7,s.output.version)))
+    s.map.receive_receipt(guarded_output_receipt(2,1,8,77))
+    assert s.map.finish_request(3) && s.map.trial.undo == 0
+}
+
+test "guarded Studio visibility uses zero tokens and times out without consuming route undo" {
+    let s = State {}
+    guarded_output_trial(mut s)
+    let b = guarded_output_view(true)
+    b[5] = 77; b[258] = 1
+    assert s.observe(b,1) && s.output_enabled()
+    s.map.trial.undo = 41
+    s.apply(.Output(.Manage))
+    s.apply(.Output(.Choose(STUDIO,s.output.version)))
+    let hide = s.map.trial.request
+    assert hide[4] == 11 && hide[6] == 0 && std.bytes.load_u32_le(hide,24) == 0
+    b[5] = 109; b[208] = 2
+    assert s.observe(b,2) && !s.map.finish_request(2)
+    s.map.receive_receipt(guarded_output_receipt(1,2,0,41))
+    assert s.map.finish_request(3) && s.output.rows[0].hidden
+    s.apply(.Output(.Choose(STUDIO,s.output.version)))
+    let show = s.map.trial.request
+    assert show[4] == 12 && show[6] == 0 && std.bytes.load_u32_le(show,24) == 0
+    s.map.trial.sent = 4
+    assert s.map.finish_request(1_500_000_004) && s.map.trial.undo == 41
+    assert s.map.notice.text == "No confirmation. Check the output list."
+    s.map.receive_receipt(guarded_output_receipt(2,3,0,99))
+    assert !s.map.trial.pending && s.map.trial.undo == 41 && s.output.rows[0].hidden
+}
+
+test "guarded unchanged visibility needs the matching published revision" {
+    let s = State {}
+    guarded_output_trial(mut s)
+    let b = guarded_output_view()
+    b[258] = 2
+    assert s.observe(b,1)
+    s.map.trial.undo = 41
+    s.apply(.Output(.Manage))
+    s.map.request_output(OUTPUT_DOMAIN+7,0,1,.Hide)
+    assert s.map.trial.pending
+    s.map.receive_receipt(guarded_output_receipt(1,1,1,41))
+    assert s.map.finish_request(2) && s.map.trial.undo == 41
+    assert s.map.notice.text == "Already there"
+
+    s.map.request_output(OUTPUT_DOMAIN+7,0,1,.Hide)
+    s.map.receive_receipt(guarded_output_receipt(2,1,1,41))
+    b[208] = 2
+    assert s.observe(b,3) && s.map.finish_request(3)
+    assert s.map.trial.undo == 41 && s.map.notice.text == "Outputs changed again. Check the output list."
+}
+
+test "guarded output switching with no apps still requires the exact route undo receipt" {
+    let s = State {}
+    guarded_output_trial(mut s)
+    let b = guarded_output_view(true)
+    assert s.observe(b,1) && s.map.live == 0
+    s.map.trial.undo = 41
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+7,s.output.version)))
+    assert s.map.trial.pending && s.map.trial.request[4] == 13
+    s.map.receive_receipt(guarded_output_receipt(1,2,0,2))
+    b[5] = 77
+    b[258] = 1
+    b[208] = 2
+    b[27] = 1
+    assert s.observe(b,2) && s.map.finish_request(2)
+    assert s.map.trial.undo == 0 && s.map.notice.text == "Routes changed again. Check the current routes."
+
+    s.apply(.Output(.Choose(STUDIO,s.output.version)))
+    assert s.map.trial.pending && s.map.trial.request[4] == 14
+}
+
+test "guarded switch grants its exact undo and Ctrl-Z uses the guarded route request" {
+    let s = State {}
+    guarded_output_trial(mut s)
+    let b = guarded_output_view()
+    assert s.observe(b,1)
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+7,s.output.version)))
+    assert s.map.trial.request[4] == 13
+    s.map.receive_receipt(guarded_output_receipt(1,2,0,1))
+    b[5] = 77
+    b[258] = 1
+    b[208] = 2
+    assert s.observe(b,2) && s.map.finish_request(2)
+    assert s.map.trial.undo == 1 && s.output_undo()
+    s.apply(.Output(.Undo(s.output.version)))
+    assert s.map.trial.pending && s.map.trial.request[4] == 8
+    assert std.bytes.load_u64_le(s.map.trial.request,16) == 1
+    assert std.bytes.load_u64_le(s.map.trial.request,28) == 2
+}
+
+
+test "Devices reveals hidden outputs but rejects viewer writes and stale page, identity or visibility edits" {
+    let s = State {}
+    s.wait_for_view()
+    let b = guarded_output_view()
+    b[258] = 2
+    assert s.observe(b,1)
+    s.apply(.Map(.Toggle))
+    assert s.map.zone(5) == ABSENT
+    let id = OUTPUT_DOMAIN+7
+    s.apply(.Map(.Devices))
+    assert s.map.zone(5) == id
+    s.apply(.Map(.Visibility(id,false,1,0)))
+    assert !s.map.trial.pending && s.map.hidden[0]
+    s.apply(.Map(.Escape))
+    assert s.map.open && !s.map.show_devices && s.map.zone(5) == ABSENT
+    s.map.trial.guarded = true
+    s.apply(.Map(.Devices))
+    for msg in [MapMsg.Visibility(id,false,1,1),.Visibility(id,false,2,0),.Visibility(id+1,false,1,0),.Visibility(id,true,1,0)] {
+        s.apply(.Map(msg))
+        assert !s.map.trial.pending
+    }
+    s.apply(.Map(.Visibility(id,false,1,0)))
+    assert s.map.trial.pending && s.map.trial.request[4] == 10 && s.map.hidden[0]
+}

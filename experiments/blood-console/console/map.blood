@@ -1,0 +1,399 @@
+namespace console
+
+// Fixture identity is independent of visual order. The four application keys
+// are one-bit IDs so a group snapshot fits in one value. The device key is an
+// instance ID, never the device name, its list position or a PipeWire ID.
+const APPS: [u64;4] = [1,2,4,8]
+const EVERYTHING: u64 = 16
+const STUDIO: u64 = 7
+const ABSENT: u64 = 99
+
+@derive(Copy)
+struct Placement {
+    output: [u64;4] = [1,2,3,4]
+    home: [u8;4] = [1,2,3,4]
+    desktop: u64 = STUDIO
+}
+
+struct SoundMap {
+    monitor: Monitor = Monitor {}
+    trial: MapTrial = MapTrial {}
+    row_ids: [u64;4] = [1,2,4,8]
+    names: [str;4] = ["Firefox","Spotify","Discord","Steam"]
+    icon_names: [str;4] = ["firefox","spotify","discord","steam"]
+    outputs: [str;2] = ["Speakers","Headset"]
+    flow: Flow = Flow {}
+    motion: MapMotion = MapMotion {}
+    notice: MapNotice = MapNotice {}
+    reduced: bool = false
+    overlay: bool = false
+    shown: f32 = 1.0
+    icons: [ui.ImageId;4] = [ui.ImageId { raw: 0 };4]
+    open: bool = false
+    lanes: bool = false
+    accent: u8 = 0
+    unsaved: bool = false
+    devices: [u64;2] = [101,102]
+    levels: [DeviceLevel;2] = [DeviceLevel {};2]
+    hidden: [bool;2] = [false;2]
+    studio_hidden: bool = false
+    show_devices: bool = false
+    live: u64 = 15
+    revision: u64 = 1
+    drag: plasma.DragSession = plasma.DragSession {}
+    selected: u64 = 0
+    grabbed: u64 = 0
+    grab_rows: [u64;4] = [0;4]
+    drop_hints: [str;8] = ["","","","","","","",""]
+    focus: u64 = 0
+    volume: [i32;4] = [80,65,75,90]
+    muted: [bool;4] = [false;4]
+    routes: Placement = Placement {}
+    undo: Option<Placement> = .None
+}
+
+@derive(Copy)
+enum MapMsg {
+    Toggle, Escape, Layout, Devices, Visibility(u64,bool,u64,u64), Undo(ui.Size), Speakers(bool), Page(bool)
+    Pointer(plasma.DragInput,ui.Size)
+    Step(bool), Select, SelectAll, Send(u64,bool,ui.Size)
+}
+
+fn SoundMap.finish_overlay(mut m: SoundMap) {
+    m.overlay = false
+    m.shown = 1.0
+    m.flow = Flow {}
+    // A slow opening is evidence about this window only. Measure the next
+    // one afresh, even when the mixer and feed stay alive in between.
+    m.reduced = false
+    m.open = false
+    m.cancel()
+    m.clear_effects()
+    m.selected = 0
+    m.focus = 0
+}
+
+priv fn SoundMap.clear_drop_hints(mut m: SoundMap) {
+    for i in 0..8u64 { m.drop_hints[i] = "" }
+}
+
+fn SoundMap.cancel(mut m: SoundMap) {
+    m.drag.cancel()
+    m.trial.grabbed_at = 0
+    m.grabbed = 0
+    m.grab_rows = [0;4]
+    m.clear_drop_hints()
+    m.motion.due = 0
+}
+
+fn SoundMap.clear_effects(mut m: SoundMap) {
+    m.motion = MapMotion {}
+    m.notice = MapNotice {}
+}
+
+// Changing device order alone is safe. Membership changes and even a same-name
+// replacement invalidate old drops and Undo. No fallback to the new occupant.
+fn SoundMap.inventory(mut m: SoundMap, live: u64, devices: [u64;2]) {
+    let same = m.devices[0] == devices[0] && m.devices[1] == devices[1]
+    let reversed = m.devices[1] == devices[0] && m.devices[0] == devices[1]
+    if !same {
+        let hidden = [false;2]
+        let levels = [DeviceLevel {};2]
+        for i in 0..2u64 {
+            for j in 0..2u64 {
+                if devices[i] != ABSENT && devices[i] == m.devices[j] { hidden[i] = m.hidden[j]; levels[i] = m.levels[j] }
+            }
+        }
+        m.hidden = hidden
+        m.levels = levels
+    }
+    m.devices = devices
+    if live == m.live && (same || reversed) {
+        if !same {
+            m.clear_drop_hints()
+            m.prepare_drop_hint()
+        }
+        return
+    }
+    m.cancel()
+    m.clear_effects()
+    m.revision += 1
+    m.undo = .None
+    m.live = live
+    m.selected = m.selected & live
+    m.focus = m.focus & live
+    if !m.valid(m.routes.desktop) { m.routes.desktop = ABSENT }
+    for i in 0..4u64 {
+        if !m.valid(m.routes.output[i]) { m.routes.output[i] = 0 }
+    }
+}
+
+fn SoundMap.valid(m: SoundMap, target: u64) -> bool {
+    target <= 4 || target == STUDIO ||
+        (target > ABSENT && (target == m.devices[0] || target == m.devices[1]))
+}
+
+fn SoundMap.zone(m: SoundMap, key: u64) -> u64 {
+    if key != 5 && key != 6 { return key }
+    let id = m.devices[key-5]
+    if !m.show_devices && m.hidden[key-5] && m.routes.desktop != id && m.count(id) == 0 { return ABSENT }
+    id
+}
+
+fn SoundMap.place(mut m: SoundMap, group: u64, target: u64, size: ui.Size, all: bool = false) {
+    // An output-only page can still receive Everything from other pages.
+    if group == 0 && !(all && (m.trial.routing() || !m.open)) {
+        m.notice = MapNotice { text: "Pick an app with the arrow keys first" }
+        return
+    }
+    if (group & m.live) != group || !m.valid(target) {
+        m.notice = MapNotice { text: "App or output unavailable" }
+        return
+    }
+    if m.monitor.enabled {
+        m.request_move(group,target,if all { TrialSelection.Everything } else { TrialSelection.Rows })
+        return
+    }
+    let next = m.routes
+    if all && target != 0 {
+        next.desktop = if target <= 4 { STUDIO } else { target }
+    }
+    let changed = next.desktop != m.routes.desktop
+    for i in 0..4u64 {
+        if (group & APPS[i]) == 0 { continue }
+        let out = target
+        if target == STUDIO {
+            out = next.home[i].to_u64()
+            // A direct Studio drop has a fallback. Returning the entire
+            // desktop to Studio leaves previously unlinked apps free.
+            if !all && out == 0 { out = 1 }
+        }
+        if target == 0 {
+            if next.home[i] != 0 { next.home[i] = 0; changed = true }
+            if next.desktop > ABSENT { out = next.desktop }
+        }
+        if next.output[i] != out {
+            next.output[i] = out
+            if out >= 1 && out <= 4 { next.home[i] = out.to_u8() }
+            changed = true
+        }
+    }
+    if changed {
+        m.undo = .Some(m.routes)
+        if m.open { m.arrange(next,size) } else { m.routes = next }
+        let notice = m.move_notice(group,target,all)
+        m.notice = move notice
+    } else {
+        m.notice = MapNotice { text: "Already there" }
+    }
+}
+
+// The bit mask addresses the page at press time. Resolve those captured row
+// IDs again at release so a new occupant can never inherit a group move.
+fn SoundMap.release_group(m: SoundMap) -> u64 {
+    let group = 0u64
+    for i in 0..4u64 {
+        if (m.grabbed & APPS[i]) == 0 { continue }
+        let row = m.grab_rows[i]
+        if row == 0 { return 0 }
+        let member = 0u64
+        for j in 0..4u64 {
+            if (m.live & APPS[j]) == 0 || m.row_ids[j] != row { continue }
+            if member != 0 { return 0 }
+            member = APPS[j]
+        }
+        if member == 0 || (group & member) != 0 { return 0 }
+        group = group | member
+    }
+    group
+}
+
+fn SoundMap.pointer(mut m: SoundMap, event: plasma.DragInput, size: ui.Size) {
+    // Do not turn an in-progress drag into a level request. Its eventual
+    // release still needs to reach the captured app or cancel normally.
+    if m.drag.active && (event.kind is .Middle || event.kind is .Wheel(_)) { return }
+    if event.kind is .Press && m.drag.active { m.clear_drop_hints() }
+    let source = m.source_at(event.point,size)
+    let target = m.target_at(event.point,size)
+    let action = m.drag.route(event,m.revision,source,target)
+    match action {
+        .Grab(id,extend) => {
+            m.trial.grabbed_at = m.monitor.revision
+            if id == EVERYTHING {
+                m.selected = 0
+                m.grabbed = m.live
+            } else {
+                m.focus = id
+                if extend { m.selected = m.selected ^ id }
+                else if (m.selected & id) == 0 { m.selected = id }
+                m.grabbed = if (m.selected & id) == 0 { id } else { m.selected }
+            }
+            m.grab_rows = m.row_ids
+            m.lift(size)
+        }
+        .Background => { m.selected = 0; m.focus = 0; m.grabbed = 0; m.grab_rows = [0;4] }
+        .BackgroundClick => { m.open = false; m.clear_effects() }
+        .Box(r) => {
+            m.selected = 0
+            for i in 0..4u64 {
+                let p = m.puck(i,size)
+                if (m.live & APPS[i]) != 0 && p.x >= r.x && p.x <= r.right() && p.y >= r.y && p.y <= r.bottom() {
+                    m.selected = m.selected | APPS[i]
+                }
+            }
+        }
+        .Drop(id,dest) => {
+            let group = m.release_group()
+            if m.read_only() {
+                m.notice = MapNotice { text: "Preview only. Audio routing is unchanged." }
+            } else if (group == 0 && !(id == EVERYTHING && m.trial.routing())) || (id == EVERYTHING && group != m.live) {
+                m.notice = MapNotice { text: "Apps changed. Move canceled." }
+            } else if id == EVERYTHING || (m.grabbed & id) != 0 {
+                m.place(group,dest,size,id == EVERYTHING)
+            }
+        }
+        .Middle(id) => m.app_level(id,APP_MUTE,0.0)
+        .Wheel(id,dy) => m.app_level(id,APP_VOLUME,dy)
+        .Cancel | .None => {}
+    }
+    if !m.drag.active {
+        if m.grabbed != 0 || m.trial.grabbed_at != 0 { m.cancel() }
+    } else if event.kind is .Motion && m.drag.moved && m.drag.source is .Some(_) {
+        m.pull(size)
+    }
+}
+
+fn SoundMap.restore(mut m: SoundMap, size: ui.Size) {
+    m.cancel()
+    if m.trial.routing() { m.request_move(0,0,.Undo); return }
+    if m.undo is .Some(old) {
+        if m.open { m.arrange(old,size) } else { m.routes = old }
+        m.undo = .None
+        m.notice = MapNotice { text: "Undone" }
+    } else { m.notice = MapNotice { text: "Nothing to undo" } }
+}
+
+// A restored layout is valid before the overlay has ever opened. Keep
+// closed-window input filtering in apply, separate from this setter.
+fn SoundMap.set_lanes(mut m: SoundMap, lanes: bool) {
+    if lanes == m.lanes { return }
+    m.cancel()
+    m.motion = MapMotion {}
+    if m.monitor.enabled { m.flow = Flow {} }
+    m.lanes = lanes
+}
+
+// Device editing reveals hidden destinations. Only an unused, unambiguous
+// instance on this page can be hidden. The Rust owner confirms each edit.
+fn SoundMap.editable_device(m: SoundMap, id: u64) -> bool {
+    if !m.open || !m.show_devices || !m.valid(id) || id <= ABSENT || id == m.routes.desktop ||
+        m.count(id) > 0 || m.output_read_only() || m.trial.pending || m.drag.active { return false }
+    let r = m.monitor
+    !r.enabled || (r.phase == 2 && !r.limited && r.revision != 0 && r.page == r.wanted)
+}
+
+fn SoundMap.apply(mut m: SoundMap, msg: MapMsg) {
+    if !m.open && !(msg is .Toggle) { return }
+    if m.monitor.enabled && msg is .Speakers(_) { return }
+    if m.read_only() || m.trial.pending {
+        match msg {
+            .Toggle | .Escape | .Layout | .Devices | .Page(_) => {}
+            .Pointer(event,size) => {
+                // A viewer can lift and preview the same bubbles without submitting a move.
+                if m.read_only() {
+                    if event.kind is .Middle || event.kind is .Wheel(_) { return }
+                    m.pointer(event,size)
+                    return
+                }
+                if m.trial.adjusting() && (event.kind is .Middle || event.kind is .Wheel(_)) {
+                    m.pointer(event,size)
+                    return
+                }
+                // A pending edit must still allow dismissal.
+                let action = m.drag.route(event,m.revision,.None,.None)
+                if action is .BackgroundClick && m.source_at(event.point,size) is .None { m.open = false }
+                return
+            }
+            _ => return
+        }
+    }
+    match msg {
+        .Page(back) => {
+            if m.monitor.enabled && m.monitor.pages > 1 {
+                m.cancel()
+                m.selected = 0
+                m.focus = 0
+                m.clear_effects()
+                let pages = m.monitor.pages
+                m.monitor.wanted = (m.monitor.wanted+(if back { pages-1 } else { 1u64 }))%pages
+            }
+        }
+        .Devices => {
+            m.cancel()
+            m.show_devices = !m.show_devices
+        }
+        .Visibility(id,hide,revision,page) => {
+            if revision != m.monitor.revision || page != m.monitor.page || !m.editable_device(id) { return }
+            let index = m.zone_key(id)-5
+            if m.hidden[index] == hide { return }
+            if m.monitor.enabled {
+                m.request_output(id,page,revision,if hide { .Hide } else { .Show })
+            } else { m.hidden[index] = hide }
+        }
+        .Toggle | .Escape => {
+            if msg is .Escape && !m.drag.active && m.show_devices { m.show_devices = false; return }
+            if msg is .Toggle || !m.drag.active {
+                m.show_devices = false
+                m.open = !m.open
+                m.selected = 0
+                m.focus = 0
+                m.clear_effects()
+            }
+            m.cancel()
+        }
+        .Layout => { let lanes = !m.lanes; m.set_lanes(lanes) }
+        .Speakers(replace) => {
+            // A replacement retains the visible label and location.
+            let next = if replace || m.devices[0] == ABSENT { 200+m.revision } else { ABSENT }
+            m.inventory(m.live,[next,m.devices[1]])
+        }
+        .Undo(size) => m.restore(size)
+        .Pointer(event,size) => m.pointer(event,size)
+        .Step(reverse) => {
+            let at = if reverse { 0u64 } else { 3u64 }
+            for i in 0..4u64 { if m.focus == APPS[i] { at = i } }
+            for _ in 0..4u64 {
+                at = (at+(if reverse { 3 } else { 1 }))%4
+                if (m.live & APPS[at]) != 0 { m.focus = APPS[at]; break }
+            }
+        }
+        .Select => m.selected = m.selected ^ m.focus
+        .SelectAll => m.selected = m.live
+        .Send(key,all,size) => {
+            m.cancel()
+            let group = if all { m.live } else if m.selected == 0 { m.focus } else { m.selected }
+            m.place(group,m.zone(key),size,all)
+        }
+    }
+}
+
+fn SoundMap.channel(m: SoundMap, channel: u64) -> str {
+    let first = ""
+    let count = 0u64
+    for i in 0..4u64 {
+        if (m.live & APPS[i]) != 0 && m.routes.output[i] == channel {
+            if count == 0 { first = m.names[i] }
+            count += 1
+        }
+    }
+    if m.monitor.enabled && channel >= 1 && channel <= 4 {
+        count = m.monitor.counts[channel-1]
+        if count == 1 && first == "" { return "1 app" }
+    }
+    if count == 0 { "No apps" } else if count == 1 { short_name(first,18) } else { "${count} apps" }
+}
+
+fn SoundMap.app_detail(m: SoundMap, i: u64) -> str {
+    if m.monitor.enabled && (m.monitor.running & APPS[i]) == 0 { return "Inactive" }
+    if m.muted[i] { "Muted" } else if m.volume[i] < 0 { "—" } else { "${m.volume[i]}%" }
+}

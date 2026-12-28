@@ -15,8 +15,15 @@ native-playback-test = ["studio-session-test", "beacn-link-protocol/native-playb
 desktop-session-test = ["private-session-test", "beacn-link-protocol/native-desktop-target"]
 status-tray = ["dep:ksni"]
 link = ["native-catalog", "beacn-link-protocol/link-bus"]
+blood-monitor = ["link"]
+guarded-map = ["blood-monitor", "beacn-link-protocol/guarded-map"]
+blood-control = ["guarded-map"]
+# The private PipeWire integration case also needs the test-only native writer.
+private-graph-test = ["blood-control", "beacn-link-protocol/native-test-faults"]
 [dependencies]
 beacn-link-protocol = { path = ".." }
+[dev-dependencies]
+beacn-link-protocol = { path = "..", features = ["synthetic-meter"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "=0.3.9", optional = true, features = ["blocking"] }
 [workspace]

@@ -58,19 +58,34 @@ async fn listen(pressed: Arc<AtomicBool>, wake: UnboundedSender<()>) -> ashpd::R
     }
     let portal = GlobalShortcuts::with_connection(connection).await?;
     let session = portal.create_session(Default::default()).await?;
+    // ashpd serializes Session as its object path but keeps path() private.
+    // Shortcut IDs alone are only unique within a session.
+    let Ok(serde_json::Value::String(path)) = serde_json::to_value(&session) else {
+        eprintln!("LinX shortcut unavailable: missing session path");
+        return Ok(());
+    };
+    let mut closed = session.receive_closed().await?;
     let mut activated = portal.receive_activated().await?;
     let shortcut = NewShortcut::new(SHORTCUT, "Open or close the LinX Sound map").preferred_trigger(PREFERRED);
     let bound = portal
         .bind_shortcuts(&session, &[shortcut], None, Default::default())
         .await?
         .response()?;
-    for s in bound.shortcuts() {
-        eprintln!("LinX shortcut: {} = {}", s.id(), s.trigger_description());
-    }
-    while let Some(event) = activated.next().await {
-        if event.shortcut_id() == SHORTCUT {
+    let Some(binding) = bound.shortcuts().iter().find(|s| s.id() == SHORTCUT) else {
+        eprintln!("LinX shortcut unavailable: no Sound Map binding");
+        return Ok(());
+    };
+    eprintln!("LinX shortcut: {} = {}", binding.id(), binding.trigger_description());
+    loop {
+        use futures_util::future::{select, Either};
+        let Either::Right((Some(event), _)) = select(closed.next(), activated.next()).await else {
+            break;
+        };
+        if event.session_handle().as_str() == path && event.shortcut_id() == SHORTCUT {
             pressed.store(true, Ordering::Release);
-            let _ = wake.unbounded_send(());
+            if wake.unbounded_send(()).is_err() {
+                break;
+            }
         }
     }
     Ok(())

@@ -1,0 +1,112 @@
+namespace console
+
+test "read-only settings show the owner snapshot without enabling commands" {
+    let s = State {}
+    s.wait_for_view()
+    assert s.observe(example_view(),1)
+    s.apply(.MixerOptions)
+    let snapshot = Settings { seq: 1,flags: 15,phase: 2 }
+    assert s.settings.accept(snapshot.packet(),false)
+    for i in 1..7u64 {
+        let action = i.to_u8()
+        if action <= AUTO_CHECK { assert s.settings.checked(action) }
+        s.apply(.Setting(action,1))
+        assert !s.settings.enabled(action) && s.settings.action == 0
+    }
+    let writable = Settings { seq: 2,flags: 31 }
+    assert !s.settings.accept(writable.packet(),false)
+    assert s.settings.seq == 1
+}
+
+test "settings only echo enabled current actions from a guarded desktop" {
+    let s = State {}
+    s.wait_for_view()
+    s.map.trial.guarded = true
+    s.map.monitor.desktop = true
+    let snapshot = Settings { seq: 9,flags: 16,phase: 1 }
+    assert s.settings.accept(snapshot.packet(),true)
+    s.apply(.Setting(QUIT_APP,9))
+    assert s.settings.action == 0
+    s.apply(.MixerOptions)
+    s.apply(.Setting(LOGIN_HIDDEN,9))
+    s.apply(.Setting(CHECK_NOW,9))
+    s.apply(.Setting(LOGIN_START,8))
+    assert s.settings.action == 0
+    s.apply(.Setting(LOGIN_START,9))
+    s.apply(.Setting(QUIT_APP,9))
+    let b = s.settings.packet()
+    assert b[4] == LOGIN_START && b[5] == 16 && b[6] == 1 && b[8] == 9
+    assert !s.settings.checked(LOGIN_START) && !s.settings.accept(b,true)
+    let saved = Settings { seq: 10,flags: 18,phase: 2 }
+    assert s.settings.accept(saved.packet(),true)
+    assert s.settings.checked(LOGIN_START) && s.settings.enabled(LOGIN_HIDDEN) && s.settings.enabled(CHECK_NOW)
+    assert !s.settings.accept(snapshot.packet(),true)
+    s.apply(.Setting(LOGIN_HIDDEN,10))
+    assert s.settings.action == LOGIN_HIDDEN
+}
+
+test "settings reject truncated, reserved and inconsistent snapshots" {
+    let p = Settings {}
+    let b = Settings { seq: 1 }.packet()
+    assert !p.accept(b[0..15],true)
+    for pos in [0u64,4,5,6,7] {
+        let bad = b
+        bad[pos] = 255
+        assert !p.accept(bad,true)
+    }
+    b[5] = 4
+    assert !p.accept(b,true)
+    assert p.seq == 0
+}
+
+test "desktop switches and footer fit the minimum window and preserve focus on dismissal" {
+    let s = State {}
+    s.wait_for_view()
+    assert s.observe(example_view(),1)
+    s.settings = Settings { flags: 15,seq: 2,phase: 2 }
+    let w = ui.Scene.new<Msg>(660.0,470.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},mixer)
+    let trigger = desktop_root().child("header").child("options").child("action")
+    input(mut w,mut s,mut shell,.Activate { id: trigger })
+    s.advance_panel(mut w,1)
+    s.advance_panel(mut w,80_000_001)
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},mixer)
+    assert s.panel.shown == 0.875
+    let card = ui.key("desktop").child("sheet").child("offset").child("panel")
+    let rows = card.child("columns").child("left").child("status")
+    for i in 1..4u64 {
+        let row = w.rect_of(rows.child("setting").index(i).child("switch")) ?? ui.Rect.zero()
+        assert row.w > 180.0 && row.h == 48.0 && row.bottom() < 265.0
+    }
+    let quit = w.rect_of(card.child("foot").child("quit")) ?? ui.Rect.zero()
+    assert quit.w == 84.0 && quit.bottom() <= 456.0
+    input(mut w,mut s,mut shell,.Key { key: .Escape })
+    s.advance_panel(mut w,90_000_001)
+    assert s.panel.closing && s.panel.shown == 0.875
+    input(mut w,mut s,mut shell,.Key { key: .Escape })
+    ui.dispatch_with(mut w,mut s,.SetLight(true),mixer,on)
+    assert !s.light && s.mixer_options && s.panel.closing
+    s.advance_panel(mut w,170_000_001)
+    assert s.panel.shown == 0.21875
+    s.advance_panel(mut w,250_000_001)
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},mixer)
+    assert w.focused() == trigger && !s.mixer_options && s.panel.kind == 0
+}
+
+test "panel fades reverse, change surfaces and stop requesting frames when settled" {
+    let p = PanelFade {}
+    assert !p.advance(0,1) && p.wait(1,IDLE_POLL_MS) == IDLE_POLL_MS
+    assert p.advance(OUTPUT_PANEL,1) && p.shown == 0.0
+    assert p.advance(OUTPUT_PANEL,160_000_001) && p.shown == 1.0
+    assert p.wait(160_000_001,250) == 250
+    p.closing = true
+    let _ = p.advance(OUTPUT_PANEL,170_000_001)
+    assert p.advance(OUTPUT_PANEL,250_000_001) && p.shown == 0.25
+    p.closing = false
+    let _ = p.advance(OUTPUT_PANEL,260_000_001)
+    assert p.shown == 0.25 && p.wait(260_000_001,250) <= 16
+    assert p.advance(OUTPUT_PANEL,340_000_001) && p.shown > 0.9
+    assert p.advance(APPS_PANEL,350_000_001) && p.shown == 0.0
+    assert p.advance(0,351_000_001) && p.kind == 0
+}

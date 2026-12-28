@@ -1,0 +1,256 @@
+namespace console
+
+priv fn mix_view() -> [u8;1240] {
+    let b = example_view()
+    b[5] = 220 // mixer, output info, Studio present, current and ready
+    b
+}
+
+priv fn mix_trial(mut s: State) {
+    s.wait_for_view()
+    s.map.trial.enabled = true
+}
+
+test "a final return to the original gain survives the first acknowledgement" {
+    let s = State {}
+    mix_trial(mut s)
+    let b = mix_view()
+    assert s.observe(b,1) && s.mix_enabled(0) && !s.mix_enabled(1)
+    s.map.trial.undo = 9
+    s.apply(.Gain(0,-59.0,1))
+    s.apply(.Gain(0,-60.0,1))
+    let request = s.map.trial.request
+    assert request[4] == SEND_GAIN && request[5] == 0 && request[6] == 0
+    assert std.bytes.load_u32_le(request,24) == 1 && std.bytes.load_u64_le(request,16) == 1
+    assert s.map.trial.sequence == 1 && s.gain[0] == -6.0 && s.thumb(0,s.gain[0]) == -60.0
+    s.map.trial.sent = 2
+    for i in 0..40u64 { s.apply(.Gain(0,i.to_f32()-44.0,1)) }
+    s.apply(.Gain(0,-6.0,1))
+    assert s.map.trial.request == request && s.map.trial.mix.count == 1
+    s.map.receive_receipt(receipt(1,2,0,9))
+    assert !s.map.finish_request(3) && s.gain[0] == -6.0
+    b[208] = 2; b[23] = 0
+    assert s.observe(b,4) && s.map.finish_request(4) && s.gain[0] == -60.0
+    assert s.map.trial.sequence == 2 && s.map.trial.pending && s.map.trial.request[5] == 54
+    assert std.bytes.load_u64_le(s.map.trial.request,16) == 2
+    b[208] = 3; b[23] = 63
+    assert s.observe(b,5) && !s.map.finish_request(5)
+    s.map.receive_receipt(receipt(2,3,0,9))
+    assert s.map.finish_request(6) && !s.map.trial.pending && s.map.trial.undo == 9
+    assert s.gain[0] == -6.0 && s.returns[0].display.present == 1 && !s.map.notice.undo
+}
+
+test "rapid mute proposals are absolute and independent across strips" {
+    let s = State {}
+    mix_trial(mut s)
+    let b = mix_view()
+    b[24] = 1; b[31] = 63
+    assert s.observe(b,1)
+    s.apply(.Mute(0,1))
+    assert s.map.trial.request[4] == SEND_MUTE && s.map.trial.request[5] == 1 && !s.muted[0]
+    s.map.trial.sent = 2
+    s.apply(.Mute(1,1))
+    s.apply(.Mute(0,1))
+    assert s.map.trial.mix.count == 2
+    b[208] = 2; b[17] = 1
+    assert s.observe(b,3) && s.muted[0] && !s.muted[1]
+    s.map.receive_receipt(receipt(1,2,0,0))
+    assert s.map.finish_request(3) && s.map.trial.request[24] == 2 && s.map.trial.request[5] == 1
+    b[208] = 3; b[25] = 1
+    assert s.observe(b,4)
+    s.map.receive_receipt(receipt(2,3,0,0))
+    assert s.map.finish_request(4) && s.map.trial.request[24] == 1 && s.map.trial.request[5] == 0
+    b[208] = 4; b[17] = 0
+    assert s.observe(b,5)
+    s.map.receive_receipt(receipt(3,4,0,0))
+    assert s.map.finish_request(5) && !s.muted[0] && s.muted[1] && !s.map.trial.pending
+}
+
+test "wheel accumulates in five percent steps and middle click stays on the row" {
+    let s = State {}
+    mix_trial(mut s)
+    let b = mix_view()
+    assert s.observe(b,1)
+    s.apply(.Map(.Toggle))
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    let a = s.map.puck(0,size)
+    let wheel = plasma.DragInput { kind: .Wheel(-40.0),point: a }
+    s.apply(.MapLevel(wheel,size,1,0))
+    assert s.map.trial.request[4] == APP_VOLUME && s.map.trial.request[5] == 85 && s.map.trial.request[24] == 17
+    s.map.trial.sent = 2
+    for _ in 0..5u64 { s.apply(.MapLevel(wheel,size,1,0)) }
+    s.apply(.MapLevel(plasma.DragInput { kind: .Middle,point: a },size,1,0))
+    assert s.map.trial.mix.count == 2 && s.map.volume[0] == 80 && !s.map.muted[0]
+    b[208] = 2; b[314] = 85
+    assert s.observe(b,3)
+    s.map.receive_receipt(receipt(1,2,0,0))
+    assert s.map.finish_request(3) && s.map.trial.request[5] == 100
+    b[208] = 3; b[314] = 100
+    assert s.observe(b,4)
+    s.map.receive_receipt(receipt(2,3,0,0))
+    assert s.map.finish_request(4) && s.map.trial.request[4] == APP_MUTE && s.map.trial.request[5] == 1
+    b[208] = 4; b[313] = 7
+    assert s.observe(b,5)
+    s.map.receive_receipt(receipt(3,4,0,0))
+    assert s.map.finish_request(5) && !s.map.trial.pending && s.map.muted[0] && s.map.volume[0] == 100
+    assert s.map.routes.output[0] == 1 && s.map.flow.playing == 0
+}
+
+test "a replacement or a page change cannot inherit an app edit" {
+    let s = State {}
+    mix_trial(mut s)
+    let b = mix_view()
+    assert s.observe(b,1)
+    s.apply(.Map(.Toggle))
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    let a = s.map.puck(0,size)
+    let wheel = plasma.DragInput { kind: .Wheel(40.0),point: a }
+    s.apply(.MapLevel(wheel,size,1,0))
+    s.map.trial.sent = 2
+    s.apply(.MapLevel(wheel,size,1,0))
+    b[208] = 2; b[316] = 77; b[314] = 75
+    assert s.observe(b,3)
+    s.map.receive_receipt(receipt(1,2,0,0))
+    assert s.map.finish_request(3) && !s.map.trial.pending && s.map.trial.mix.count == 0
+    s.apply(.MapLevel(wheel,size,1,0))
+    s.apply(.Map(.Page(false)))
+    assert s.observe(b,4)
+    let p = s.map.puck(0,size)
+    s.apply(.MapLevel(plasma.DragInput { kind: .Middle,point: p },size,2,0))
+    s.apply(.MapLevel(plasma.DragInput { kind: .Wheel(-40.0),point: p },size,2,1))
+    assert !s.map.trial.pending && s.map.volume[0] == -1
+    s.apply(.MapLevel(plasma.DragInput { kind: .Middle,point: p },size,2,1))
+    assert s.map.trial.request[4] == APP_MUTE && s.map.trial.request[6] == 1 && s.map.trial.request[24] == 18
+}
+
+test "local controls bind the actual default even on another page" {
+    let s = State {}
+    mix_trial(mut s)
+    let b = mix_view()
+    b[5] = 205; b[770] = 1; b[19] = 128; b[26] = 1
+    assert s.observe(b,1) && s.map.monitor.page == 0 && s.map.monitor.device_name == "B"
+    let id = OUTPUT_DOMAIN+8
+    assert s.mix_enabled(id) && !s.mix_enabled(0) && s.map.local_level().gain == -6.0
+    s.apply(.Gain(OUTPUT_DOMAIN+7,0.0,1))
+    s.apply(.Gain(0,0.0,1))
+    assert !s.map.trial.pending
+    s.apply(.Gain(id,-60.0,1))
+    assert s.map.trial.request[4] == DEVICE_GAIN && s.map.trial.request[5] == 0
+    assert s.map.trial.request[6] == 1 && s.map.trial.request[24] == 8
+    b[208] = 2; b[19] = 0
+    assert s.observe(b,2)
+    s.map.receive_receipt(receipt(1,2,0,0))
+    assert s.map.finish_request(2) && s.map.device_silent(id) && s.gain[0] == -6.0
+    assert s.sends[0].display.present == 0 && s.returns[0].display.present == 1
+    s.apply(.Mute(id,2))
+    assert s.map.trial.request[4] == DEVICE_MUTE && s.map.trial.request[5] == 1
+    b[208] = 3; b[772] = 9; b[26] = 3
+    assert s.observe(b,3)
+    s.map.receive_receipt(receipt(2,3,2,0))
+    assert s.map.finish_request(3) && !s.mix_enabled(id) && s.map.local_level().muted
+    s.apply(.Gain(id,-10.0,3))
+    assert !s.map.trial.pending
+}
+
+test "read-only legacy incomplete paused and unknown views cannot issue levels" {
+    for mode in 0..6u64 {
+        let s = State {}
+        mix_trial(mut s)
+        let b = mix_view()
+        if mode == 0 { s.map.trial.enabled = false }
+        if mode == 1 { b[5] = 92 }
+        if mode == 2 { b[5] = 222 }
+        if mode == 3 { b[4] = 3 }
+        if mode == 4 { b[16] = 0 }
+        if mode == 5 { b[5] = 156 }
+        assert s.observe(b,1) && !s.mix_enabled(0)
+        s.apply(.Gain(0,0.0,1)); s.apply(.Mute(0,1))
+        assert !s.map.trial.pending
+    }
+    let b = mix_view()
+    b[26] = 1
+    assert !view_valid(b)
+    b[5] = 205; b[26] = 2
+    assert !view_valid(b)
+}
+
+test "timeout and loss of feed drop queued proposals without replay" {
+    let s = State {}
+    mix_trial(mut s)
+    let b = mix_view()
+    assert s.observe(b,1)
+    s.map.trial.undo = 8
+    s.apply(.Gain(0,-3.0,1))
+    s.map.trial.sent = 1
+    s.apply(.Gain(0,-4.0,1))
+    assert s.map.finish_request(1_500_000_001) && s.map.trial.undo == 8
+    assert !s.map.trial.pending && s.map.trial.mix.count == 0 && s.thumb(0,s.gain[0]) == -6.0
+    s.apply(.Gain(0,-10.0,1))
+    s.wait_for_view()
+    assert !s.map.trial.pending && !s.mix_enabled(0)
+    assert s.observe(b,2_000_000_000)
+    s.map.receive_receipt(receipt(2,2,0,8))
+    assert !s.map.finish_request(2_000_000_001) && !s.map.trial.pending
+}
+
+test "both themes switch to an independent vertical local fader and mute" {
+    for light in [false,true] {
+        let s = State { light }
+        let w = ui.Scene.new<Msg>(660.0,470.0)
+        let shell = ui.FakeShell {}
+        s.apply(.Output(.Open))
+        s.apply(.Output(.Choose(101,s.output.version)))
+        s.apply(.Output(.Close))
+        let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+        let controls = desktop_root().child("local").index(101).child("device").child("controls")
+        let slider = plasma.slider_id(controls.child("mix").child("volume").child("gain"))
+        let r = w.rect_of(slider) ?? ui.Rect.zero()
+        assert r.h >= 88.0 && r.w >= 24.0 && r.w < r.h && r.right() <= 660.0 && r.bottom() <= 470.0
+        input(mut w,mut s,mut shell,.Wheel { x: r.x+r.w/2.0,y: r.y+r.h/2.0,dy: -40.0 })
+        input(mut w,mut s,mut shell,.Activate { id: plasma.toggle_id(controls.child("switch").child("mute")) })
+        assert s.map.levels[0].gain == -5.0 && s.map.levels[0].muted && !s.map.levels[1].muted
+        assert s.gain[0] == -6.0 && !s.muted[0] && s.playing() == 0
+        let clock = Clock {}
+        assert clock.advance(mut s,1) && s.returns[3].display.present == 1
+    }
+}
+
+test "newer owner values win over a delayed receipt and silence stops send pulses" {
+    let b = mix_view()
+    let s = State {}
+    mix_trial(mut s)
+    assert s.observe(b,1)
+    s.apply(.Gain(0,-20.0,1))
+    s.map.trial.sent = 2
+    s.apply(.Gain(0,-10.0,1))
+    b[208] = 3; b[17] = 1; b[23] = 0
+    assert s.observe(b,3)
+    s.map.receive_receipt(receipt(1,2,0,0))
+    assert s.map.finish_request(4) && !s.map.trial.pending && s.map.trial.mix.count == 0
+    assert s.muted[0] && s.gain[0] == -60.0 && s.map.trial.sequence == 1
+    s.apply(.Map(.Toggle))
+    b[208] = 4; b[17] = 0
+    assert s.observe(b,PERIOD)
+    assert !s.muted[0] && (s.map.flow.active&1) == 0 && s.map.flow.playing == 0
+    assert s.returns[0].display.present == 1
+    b[208] = 5; b[23] = 63
+    assert s.observe(b,PERIOD*2) && (s.map.flow.active&1) == 1 && s.map.flow.playing == 1
+}
+
+test "level gestures cannot steal a captured app drag" {
+    let s = State {}
+    mix_trial(mut s)
+    assert s.observe(mix_view(),1)
+    s.apply(.Map(.Toggle))
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    let a = s.map.puck(0,size)
+    s.apply(.Map(.Pointer(plasma.DragInput { kind: .Press,point: a },size)))
+    for kind in [plasma.DragKind.Middle,.Wheel(-40.0)] {
+        s.apply(.MapLevel(plasma.DragInput { kind,point: a },size,1,0))
+    }
+    assert !s.map.trial.pending && s.map.drag.active && s.map.grabbed == 1
+    let dest = zone_center(3,size)
+    s.apply(.Map(.Pointer(plasma.DragInput { kind: .Motion,point: dest },size)))
+    s.apply(.Map(.Pointer(plasma.DragInput { kind: .Release,point: dest },size)))
+    assert s.map.trial.pending && s.map.trial.request[4] == 3 && s.map.trial.request[28] == 17
+}

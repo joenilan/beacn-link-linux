@@ -1,0 +1,12 @@
+// Only copied into the temporary console with Plasma's staged pkg/ui.
+namespace console
+
+fn can_activate(window: ui.Window) -> bool needs { ui.WaylandHost } {
+    window.can_activate_wayland()
+}
+
+fn submit_activation(window: ui.Window, mut token: [u8]) -> bool needs { ui.WaylandHost } {
+    // Queued says nothing about compositor focus. All outcomes consume
+    // and clear the slice, including a failed Wayland flush.
+    window.request_wayland_activation(mut token) is .Queued
+}

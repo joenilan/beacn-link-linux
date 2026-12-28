@@ -1,0 +1,109 @@
+namespace console
+
+// LXF1 uses its own inherited datagram pair. Only a pull made after the
+// destination's first frame can admit bytes to that window's adapter.
+const FOCUS_SHOW: u8 = 1
+const FOCUS_MAP: u8 = 2
+const FOCUS_HELLO: u8 = 1
+const FOCUS_OFFER: u8 = 2
+const FOCUS_PULL: u8 = 3
+const FOCUS_DATA: u8 = 4
+const FOCUS_REVEAL: u8 = 5
+const FOCUS_QUEUED: u8 = 6
+const FOCUS_REFUSED: u8 = 7
+const FOCUS_ORDERED_SHOW: u8 = 8
+
+@derive(Copy)
+struct Activation {
+    fd: i32 = -1
+    ready: bool = false
+    latest: u64 = 0
+    reveal: bool = false
+    wanted: bool = false
+    refused: bool = false
+    target: u8 = 0
+    armed: u64 = 0
+    until: u64 = 0
+}
+
+fn Activation.cancel(mut a: Activation) {
+    a.armed = 0
+    a.target = 0
+    a.until = 0
+}
+
+fn Activation.offer(mut a: Activation, id: u64, token: bool) -> bool {
+    if id <= a.latest { return false }
+    a.cancel()
+    a.latest = id
+    a.reveal = true
+    a.wanted = token
+    true
+}
+
+fn Activation.arm(mut a: Activation, target: u8, id: u64, now: u64) {
+    a.target = target
+    a.armed = id
+    a.until = now+2_000_000_000
+}
+
+fn Activation.accept(mut a: Activation, target: u8, id: u64, opening: u64, now: u64) -> bool {
+    if a.armed == 0 || a.armed != id || a.target != target { return false }
+    let live = id == opening && now < a.until
+    a.cancel()
+    live
+}
+
+fn Activation.signal(mut a: Activation, kind: u8, target: u8, id: u64) -> bool needs { MonitorHost } {
+    let packet = [0u8;16]
+    std.bytes.store_u32_le_slice(mut packet,0,0x3146584c)
+    packet[4] = kind
+    packet[5] = target
+    std.bytes.store_u64_le_slice(mut packet,8,id)
+    if MonitorHost.activation_signal(a.fd,packet) != 1 { return false }
+    if kind == FOCUS_PULL { a.arm(target,id,std.perf.now_ns()) }
+    true
+}
+
+// New primaries record the latest Map turn alongside the offer. A parity
+// change can overtake it on the feed. Old primaries send only the header.
+fn Activation.receive_offer(mut a: Activation, packet: [u8], turn: u64) -> bool {
+    if packet.len != 16 && packet.len != 24 { return false }
+    if packet.len == 24 && std.bytes.load_u64_le(packet,16) < turn { return false }
+    a.offer(std.bytes.load_u64_le(packet,8),packet[4] == FOCUS_OFFER)
+}
+
+// Return true for a new Show, even when a map currently covers the
+// console. The caller dismisses the overlay before restoring the console.
+fn Activation.receive(mut a: Activation, window: ui.Window, target: u8, opening: u64, turn: u64) -> bool
+    needs { MonitorHost, ui.WaylandHost } {
+    if a.fd < 0 { return false }
+    if a.armed != 0 && std.perf.now_ns() >= a.until { a.cancel() }
+    let packet = [0u8;4111]
+    let count = MonitorHost.activation_receive(a.fd,mut packet)
+    if count == 0 { return false }
+    defer { for i in 0..packet.len { packet[i] = 0 } }
+    if count < 16 || count > 4111 || std.bytes.load_u32_le(packet,0) != 0x3146584c ||
+        packet[6] != 0 || packet[7] != 0 { return false }
+    let id = std.bytes.load_u64_le(packet,8)
+    let kind = packet[4]
+    if packet[5] == FOCUS_SHOW && (kind == FOCUS_OFFER || kind == FOCUS_REVEAL) {
+        return a.receive_offer(packet[0..count.to_u64()],turn)
+    }
+    if kind != FOCUS_DATA || packet[5] != target || !a.accept(target,id,opening,std.perf.now_ns()) { return false }
+    a.refused = count == 16 || !can_activate(window) ||
+        !submit_activation(window,mut packet[16..count.to_u64()])
+    let outcome = if a.refused { FOCUS_REFUSED } else { FOCUS_QUEUED }
+    // Best effort only. A lost result cannot justify a second submission.
+    let _ = a.signal(outcome,target,id)
+    false
+}
+
+// Keep activation feedback separate from a queued audio edit or undo.
+fn Activation.feedback(mut a: Activation, mut map: SoundMap) -> bool {
+    if !a.refused { return false }
+    a.refused = false
+    if map.trial.pending || map.notice.undo { return false }
+    map.notice = MapNotice { text: "Could not request keyboard focus." }
+    true
+}

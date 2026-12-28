@@ -1,0 +1,394 @@
+namespace console
+
+// LXV2 is a complete, little-endian display snapshot from the existing Rust
+// worker (app-core/src/link/monitor.rs). The reader cannot submit commands.
+const VIEW_HEADER: u64 = 216
+const VIEW_PAGE: u64 = 512
+const VIEW_MAX: u64 = 32984
+const FEED_STALE_NS: u64 = 500_000_000
+// Output keys have their own domain, above row IDs and caption keys.
+// A zero wire token means the owner could not identify a unique instance.
+const OUTPUT_DOMAIN: u64 = 0x10_0000_0000
+const DISPLAY_ONLY: u64 = 32
+
+struct Monitor {
+    enabled: bool = false
+    phase: u8 = 0
+    local: bool = false
+    limited: bool = false
+    revision: u64 = 0
+    page: u64 = 0
+    wanted: u64 = 0
+    pages: u64 = 1
+    running: u64 = 0
+    active: u64 = 0
+    counts: [u64;4] = [0;4]
+    known: [bool;4] = [false;4]
+    steps: [u8;4] = [0;4]
+    mutes: [bool;4] = [false;4]
+    mixer: bool = false
+    guarded_mixer: bool = false
+    desktop: bool = false
+    guarded_outputs: bool = false
+    undo_available: bool = false
+    studio_ready: bool = false
+    studio_visible: bool = false
+    link_status: u8 = 0
+    linked: u64 = 0
+    device: u64 = 0
+    device_page: u8 = 0
+    device_name: str = ""
+    device_known: bool = false
+    level: DeviceLevel = DeviceLevel { gain: -60.0 }
+}
+
+fn Monitor.status(r: Monitor) -> str {
+    if r.phase == 1 { return "Starting" }
+    if r.phase == 3 { return "Link paused" }
+    if r.phase == 4 { return "Waiting for PipeWire" }
+    if r.phase != 2 { return "Waiting for LinX" }
+    if r.local { "Local output" } else { "Link channels" }
+}
+
+fn State.wait_for_view(mut s: State) {
+    s.picker.invalidate()
+    s.output.invalidate()
+    let m = SoundMap {
+        open: s.map.open,overlay: s.map.overlay,shown: s.map.shown,lanes: s.map.lanes,
+        accent: s.map.accent,unsaved: s.map.unsaved,
+        monitor: Monitor { enabled: true },live: 0,devices: [ABSENT;2],reduced: s.map.reduced,
+        trial: MapTrial { enabled: s.map.trial.enabled,guarded: s.map.trial.guarded,sequence: s.map.trial.sequence },
+        revision: s.map.revision+1,
+        names: ["","","",""],icon_names: ["","","",""],outputs: ["",""],icons: s.map.icons
+    }
+    s.map = m
+    s.gain = [-60.0;4]
+    s.muted = [false;4]
+    s.sends = [meters.Meter {};4]
+    s.returns = [meters.Meter {};4]
+}
+
+fn view_text(bytes: [u8], at: u64, limit: u64 = 48) -> str {
+    let n = 0u64
+    while n < limit && bytes[at+n] != 0 {
+        if bytes[at+n] < 32 || bytes[at+n] == 127 { return "" }
+        n += 1
+    }
+    std.text.from_utf8_lossy(bytes[at..at+n])
+}
+
+fn safe_icon(name: str) -> bool {
+    if name.len() == 0 || name.len() >= 48 || name.byte(0) == 46 { return false }
+    for i in 0..name.len() {
+        let ch = name.byte(i)
+        if !((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) ||
+            (ch >= 48 && ch <= 57) || ch == 45 || ch == 46 || ch == 95) { return false }
+    }
+    true
+}
+
+fn short_name(name: str, limit: u64) -> str {
+    if name.len() <= limit { return name.clone() }
+    let raw = std.bytes.of_str(name)
+    let n = std.bytes.utf8_safe_prefix_len(raw.view_of(),limit-1)
+    let head = std.text.from_utf8_lossy(raw.view_of()[0..n])
+    "${head}…"
+}
+
+priv fn number(bytes: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(bytes,at))
+}
+
+priv fn raw_meter(bytes: [u8], i: u64) -> meters.Reading {
+    let at = 48+i*20
+    let none = meters.Reading { present: 0,peak: [0.0;2],rms: [0.0;2] }
+    if bytes[at] != 1 { return none }
+    let r = none
+    for side in 0..2u64 {
+        let a = number(bytes,at+4+side*4)
+        let b = number(bytes,at+12+side*4)
+        if !a.is_finite() || !b.is_finite() || a < 0.0 || b < 0.0 { return none }
+        r.peak[side] = a
+        r.rms[side] = b
+    }
+    r.present = 1
+    r
+}
+
+fn view_valid(bytes: [u8]) -> bool {
+    if bytes.len < VIEW_HEADER || std.bytes.load_u32_le(bytes,0) != 0x3256584c { return false }
+    let pages = bytes[6].to_u64()
+    if pages == 0 || pages > 64 || bytes.len != VIEW_HEADER+pages*VIEW_PAGE ||
+        bytes[4] < 1 || bytes[4] > 4 || bytes[7] > 15 || std.bytes.load_u64_le(bytes,208) == 0 { return false }
+    if (bytes[5]&128) != 0 {
+        if (bytes[5]&4) == 0 || (bytes[26] != 0 && bytes[26] != 1 && bytes[26] != 3) ||
+            (bytes[26] != 0 && ((bytes[5]&1) == 0 || bytes[4] != 2)) { return false }
+        for i in 0..4u64 {
+            if bytes[16+i*8] > 1 || bytes[17+i*8] > 1 { return false }
+        }
+    }
+    for page in 0..pages {
+        let start = VIEW_HEADER+page*VIEW_PAGE
+        let first = std.bytes.load_u32_le(bytes,start+44)
+        let second = std.bytes.load_u32_le(bytes,start+92)
+        if (first != 0 && (first == second || bytes[start] == 0)) ||
+            (second != 0 && bytes[start+48] == 0) { return false }
+        if bytes[start+43] != 0 || bytes[start+91] != 0 { return false }
+        if (bytes[5]&4) != 0 {
+            if (bytes[5]&8) == 0 && (bytes[5]&112) != 0 { return false }
+            if (bytes[5]&48) == 48 { return false }
+            for j in 0..2u64 {
+                let record = start+48*j
+                let flags = bytes[record+42]
+                if bytes[record+41] != 0 || flags > 2 ||
+                    (flags != 0 && std.bytes.load_u32_le(bytes,record+44) == 0) { return false }
+            }
+        }
+        for i in 0..4u64 {
+            let at = start+96+104*i
+            let route = bytes[at].to_u64()
+            if route > 6 || bytes[at+1] > 7 || (bytes[at+2] > 100 && bytes[at+2] != 255) { return false }
+            if route >= 5 && bytes[start+(route-5)*48] == 0 { return false }
+            if (bytes[at+1]&1) == 0 { continue }
+            let row = std.bytes.load_u32_le(bytes,at+4)
+            if row == 0 { return false }
+            for j in 0..i {
+                let prev = start+96+104*j
+                if (bytes[prev+1]&1) != 0 && std.bytes.load_u32_le(bytes,prev+4) == row { return false }
+            }
+        }
+    }
+    true
+}
+
+// The feed revision includes spelling, level and icon changes. Keep the
+// input revision separate and carry each app's pulse across a reorder.
+fn SoundMap.reconcile(mut m: SoundMap, previous: SoundMap) {
+    m.trial = previous.trial.clone()
+    m.notice = previous.notice.clone()
+    if m.trial.guarded && (!m.monitor.undo_available || m.monitor.phase != previous.monitor.phase) {
+        m.trial.undo = 0
+        if m.notice.undo { m.notice = MapNotice {} }
+    }
+    let same = m.monitor.page == previous.monitor.page && m.monitor.phase == previous.monitor.phase &&
+        ((m.devices == previous.devices) ||
+         (m.devices[0] == previous.devices[1] && m.devices[1] == previous.devices[0])) &&
+        ((m.zone(5) == previous.zone(5) && m.zone(6) == previous.zone(6)) ||
+         (m.zone(5) == previous.zone(6) && m.zone(6) == previous.zone(5)))
+    m.flow.app = [0.0;4]
+    m.flow.playing = 0
+    let matched = 0u64
+    for i in 0..4u64 {
+        if (m.live & APPS[i]) == 0 { continue }
+        let found = false
+        for j in 0..4u64 {
+            if (previous.live & APPS[j]) == 0 || previous.row_ids[j] != m.row_ids[i] { continue }
+            found = true
+            matched = matched | APPS[j]
+            if (previous.selected & APPS[j]) != 0 { m.selected = m.selected | APPS[i] }
+            if previous.focus == APPS[j] { m.focus = APPS[i] }
+            m.motion.start[i] = previous.motion.start[j]
+            m.motion.offset[i] = previous.motion.offset[j]
+            m.flow.app[i] = previous.flow.app[j]
+            if (previous.flow.playing & APPS[j]) != 0 { m.flow.playing = m.flow.playing | APPS[i] }
+            break
+        }
+        if !found { same = false }
+    }
+    m.revision = previous.revision
+    if same && matched == previous.live {
+        m.drag = previous.drag
+        m.grabbed = previous.grabbed
+        m.grab_rows = previous.grab_rows
+        m.motion.start[4] = previous.motion.start[4]
+        m.motion.offset[4] = previous.motion.offset[4]
+        m.motion.plane = previous.motion.plane
+        m.motion.last = previous.motion.last
+        m.motion.due = previous.motion.due
+        // Offsets are relative to slots. The same row can change slots
+        // under a stationary pointer when two apps share one destination.
+        if m.drag.moved && m.drag.source is .Some(_) {
+            let size = m.motion.plane
+            m.drag.hover = m.target_at(m.drag.at,size)
+            m.pull(size)
+        }
+    } else {
+        m.trial.grabbed_at = 0
+        m.motion = MapMotion {}
+        m.selected = 0
+        m.focus = 0
+        m.revision += 1
+    }
+}
+
+// The default can be on a different page from the Sound Map. Resolve
+// only one unambiguous current token across all repeated device records.
+priv fn Monitor.read_device(mut r: Monitor, bytes: [u8]) {
+    if !r.local || (bytes[5]&4) == 0 || (bytes[5]&16) != 0 { return }
+    let found = 0u64
+    let first = 0u64
+    for page in 0..r.pages {
+        for j in 0..2u64 {
+            let at = VIEW_HEADER+page*VIEW_PAGE+j*48
+            if bytes[at+42] != 1 { continue }
+            let token = std.bytes.load_u32_le(bytes,at+44).to_u64()
+            if found != 0 && found != token { return }
+            if found == 0 {
+                found = token
+                first = at
+                r.device_page = page.to_u8()
+            }
+        }
+    }
+    if found == 0 { return }
+    let name = view_text(bytes,first,42)
+    if name == "" { return }
+    for page in 0..r.pages {
+        for j in 0..2u64 {
+            let at = VIEW_HEADER+page*VIEW_PAGE+j*48
+            if std.bytes.load_u32_le(bytes,at+44).to_u64() == found &&
+                (bytes[at+42] != 1 || view_text(bytes,at,42) != name) { return }
+        }
+    }
+    r.device = found
+    r.device_name = move name
+    if !r.mixer || (bytes[26]&1) == 0 { return }
+    r.device_known = true
+    r.level = DeviceLevel { gain: gain_db(std.bytes.load_u16_le(bytes,18).to_f32()/65535.0),muted: (bytes[26]&2) != 0 }
+}
+
+// Metadata is decoded only on an inventory, control or page change.
+priv fn State.inventory_view(mut s: State, bytes: [u8], revision: u64, page: u64) {
+    let start = VIEW_HEADER+page*VIEW_PAGE
+    let m = SoundMap {
+        open: s.map.open,overlay: s.map.overlay,shown: s.map.shown,lanes: s.map.lanes,
+        accent: s.map.accent,unsaved: s.map.unsaved,
+        show_devices: s.map.show_devices,icons: s.map.icons,flow: s.map.flow.clone(),live: 0,devices: [ABSENT;2],volume: [-1;4],reduced: s.map.reduced,
+        monitor: Monitor { enabled: true,revision,page,wanted: page,pages: bytes[6].to_u64(),
+            mixer: (bytes[5]&128) != 0,guarded_mixer: bytes[34] == 1 || bytes[34] == 3,
+            desktop: bytes[34] == 3 && bytes[42] == 2,
+            guarded_outputs: bytes[35] == 1 && (bytes[5]&4) != 0,studio_ready: (bytes[5]&64) != 0,
+            studio_visible: (bytes[5]&60) == 12,
+            undo_available: bytes[27] == 1 && bytes[4] == 2,
+            phase: bytes[4],local: (bytes[5]&1) != 0,limited: (bytes[5]&2) != 0,active: bytes[7].to_u64() }
+    }
+    m.monitor.read_device(bytes)
+    m.routes.desktop = if (bytes[5]&20) == 20 { STUDIO } else if m.monitor.device != 0 {
+        OUTPUT_DOMAIN+m.monitor.device
+    } else { ABSENT }
+    for j in 0..2u64 {
+        let at = start+j*48
+        let name = view_text(bytes,at,44)
+        let token = std.bytes.load_u32_le(bytes,at+44).to_u64()
+        if name != "" {
+            m.devices[j] = if token == 0 { DISPLAY_ONLY+j } else { OUTPUT_DOMAIN+token }
+        }
+        if (bytes[5]&4) != 0 {
+            m.hidden[j] = bytes[at+42] == 2
+        }
+        m.outputs[j] = name
+    }
+    for i in 0..4u64 {
+        m.monitor.counts[i] = std.bytes.load_u16_le(bytes,8+i*2).to_u64()
+        let amp = number(bytes,20+i*8)
+        let known = bytes[16+i*8] == 1 && amp.is_finite() && amp >= 0.0 && amp <= 1.0
+        m.monitor.known[i] = known
+        s.gain[i] = if known { gain_db(amp) } else { -60.0 }
+        s.muted[i] = known && bytes[17+i*8] != 0
+        m.monitor.steps[i] = gain_step(s.gain[i])
+        m.monitor.mutes[i] = s.muted[i]
+        let at = start+96+i*104
+        let flags = bytes[at+1]
+        m.icon_names[i] = ""
+        m.names[i] = ""
+        if (flags&1) == 0 { continue }
+        m.row_ids[i] = std.bytes.load_u32_le(bytes,at+4).to_u64()
+        m.live = m.live | APPS[i]
+        if (flags&2) != 0 { m.monitor.running = m.monitor.running | APPS[i] }
+        m.muted[i] = (flags&4) != 0
+        if bytes[at+2] != 255 { m.volume[i] = bytes[at+2].to_i32() }
+        let name = view_text(bytes,at+8)
+        m.names[i] = if name == "" { "App" } else { name }
+        let icon = view_text(bytes,at+56)
+        if safe_icon(icon) { m.icon_names[i] = icon }
+        // A hidden output carrying an app must remain on the map.
+        let key = bytes[at].to_u64()
+        let out = if key >= 5 { m.devices[key-5] } else { key }
+        m.routes.output[i] = if out == ABSENT { 0 } else { out }
+        m.routes.home[i] = bytes[at+3]
+    }
+    m.reconcile(s.map)
+    s.map = m
+}
+
+// None closes the reader. A valid unchanged frame is still a heartbeat.
+fn State.receive_view(mut s: State, bytes: [u8], now: u64) -> Option<bool> {
+    if !s.map.monitor.enabled || !view_valid(bytes) { return .None }
+    .Some(s.apply_view(bytes,now))
+}
+
+priv fn State.apply_view(mut s: State, bytes: [u8], now: u64) -> bool {
+    let revision = std.bytes.load_u64_le(bytes,208)
+    let page = if s.map.monitor.wanted >= bytes[6].to_u64() { 0u64 } else { s.map.monitor.wanted }
+    let changed = revision != s.map.monitor.revision || page != s.map.monitor.page
+    if changed { s.inventory_view(bytes,revision,page) }
+    // Presentation-only fields may refresh without a new route revision.
+    let link = if bytes[49] <= 3 { bytes[49] } else { 0u8 }
+    let linked = if link == 0 { 0u64 } else { std.bytes.load_u16_le(bytes,50).to_u64() }
+    let status_changed = link != s.map.monitor.link_status || linked != s.map.monitor.linked
+    s.map.monitor.link_status = link
+    s.map.monitor.linked = linked
+    let refreshed = s.picker.open && s.picker.seen != revision
+    if refreshed { s.picker.read(bytes,revision) }
+    let outputs_changed = s.output.open && s.output.seen != revision
+    if outputs_changed { s.output.read(bytes,revision) }
+    let raw = [meters.Reading { present: 0,peak: [0.0;2],rms: [0.0;2] };4]
+    let visible = false
+    for i in 0..4u64 {
+        let incoming = raw[i]
+        if s.map.monitor.phase == 2 {
+            if !s.map.monitor.local { raw[i] = raw_meter(bytes,i) }
+            incoming = raw_meter(bytes,i+4)
+        }
+        if raw[i].present != 0 || incoming.present != 0 ||
+            s.sends[i].display.present != 0 || s.returns[i].display.present != 0 { visible = true }
+        let _ = meters.update(mut s.sends[i],raw[i],now)
+        let _ = meters.update(mut s.returns[i],incoming,now)
+    }
+    if s.picker.open { return changed || refreshed }
+    if s.output.open { return changed || outputs_changed || status_changed }
+    if !s.map.open {
+        // Keep the readings fresh so revealing returns is immediate, but
+        // skip presenting the whole mixer when those are its only meters.
+        let meters_visible = !s.mixer_options && (!s.map.monitor.local || s.show_returns)
+        return changed || status_changed || (visible && meters_visible)
+    }
+    if s.map.lanes || s.map.reduced { return changed }
+    for i in 0..4u64 {
+        // A local default can coexist with per-app Link sends. Read just
+        // those live channels for Orbit, without waking the local mixer or
+        // attributing their signal to the desktop output.
+        if s.map.monitor.local && s.map.monitor.phase == 2 && (s.map.monitor.active & APPS[i]) != 0 {
+            raw[i] = raw_meter(bytes,i)
+        }
+        if s.muted[i] || (s.map.monitor.known[i] && s.gain[i] <= -60.0) { raw[i].present = 0 }
+    }
+    let playing = s.map.monitor.running
+    for i in 0..4u64 {
+        let route = s.map.routes.output[i]
+        if s.map.monitor.phase != 2 || route == 0 || s.map.muted[i] || s.map.volume[i] == 0 ||
+            s.map.device_silent(route) ||
+            (route >= 1 && route <= 4 && raw[route-1].present == 0) {
+            playing = playing & (15-APPS[i])
+        }
+    }
+    let before = s.map.flow.active != 0 || s.map.flow.playing != 0
+    s.map.follow_live(raw,playing,now)
+    changed || before || s.map.flow.active != 0 || s.map.flow.playing != 0
+}
+
+fn initial_of(name: str) -> str {
+    if name.len() == 0 || name.byte(0) >= 128 { return "•" }
+    let bytes = [name.byte(0)]
+    std.text.from_utf8_lossy(bytes)
+}

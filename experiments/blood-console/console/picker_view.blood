@@ -1,0 +1,225 @@
+namespace console
+
+fn app_search_id() -> ui.Id {
+    ui.key("applications").child("body").child("list").child("search").child("filter")
+}
+
+fn app_row_id(id: u64) -> ui.Id {
+    ui.key("applications").child("body").child("list").child("results").child("app").index(id).child("pick")
+}
+
+fn State.app_focus(s: State, action: AppAction, mut cmds: ui.Cmds<Msg>) {
+    if s.map.open || s.map.overlay { return }
+    match action {
+        .Open | .Channel(_) => if !s.picker.open { cmds.focus(app_search_id()) }
+        .Close => if s.picker.open {
+            if s.map.monitor.enabled && !s.map.local_playback() && s.picker.channel > 0 {
+                cmds.focus(desktop_root().child("bank").child("strip").index(s.picker.channel-1).child("body").child("application").child("apps"))
+            } else if s.map.monitor.enabled || s.map.local_playback() { cmds.focus(desktop_root().child("foot").child("apps")) }
+            else { cmds.focus(ui.key("console").child("section").child("apps")) }
+        }
+        .Search | .Clear => if s.picker.open { cmds.focus(app_search_id()) }
+        .Focus(id,version) | .Choose(id,version) => {
+            if s.picker.accepts(id,version) { cmds.focus(app_row_id(id)) }
+        }
+        .Assign(_,_,_) | .Undo(_) => {}
+    }
+}
+
+priv fn AppRow.destination(r: AppRow) -> str {
+    if r.route == 0 { "Not linked" }
+    else if r.route <= 4 { "Link In ${r.route}" }
+    else if r.output != "" { r.output.clone() }
+    else { "Local output" }
+}
+
+priv fn AppRow.status(r: AppRow) -> str {
+    if r.muted { "Muted" } else if r.running { "Playing" } else { "Idle" }
+}
+
+priv fn result_id(a: AppPicker, pos: u64) -> u64 { a.rows[a.results[pos]].id }
+
+priv fn seek(a: AppPicker, pos: u64) -> Msg {
+    .Apps(.Focus(result_id(a,pos),a.version))
+}
+
+priv fn search_apps(a: AppPicker, mut v: ui.View<Msg>, p: plasma.Palette) {
+    let style = plasma.field_style(mut v,p)
+    v.row("search",ui.Box { h: .Fixed(36.0),gap: 8.0,align: .Center }) { mut v =>
+        v.text_field("filter","Search apps",a.editor,ui.FieldSpec { style,h: .Fixed(36.0) },
+            { move change => .Filter(move change) })
+        let n = a.results.len()
+        if n > 0 {
+            v.on_key(.Down,ui.Mods {},seek(a,a.first))
+            v.on_key(.Up,ui.Mods {},seek(a,n-1))
+            v.on_key(.Enter,ui.Mods {},.Apps(.Choose(result_id(a,a.first),a.version)))
+        }
+        if a.editor.value.len != 0 {
+            plasma.button(mut v,"clear","Clear",.Normal,p,.Apps(.Clear))
+        }
+    }
+}
+
+priv fn app_row(a: AppPicker, r: AppRow, pos: u64, mut v: ui.View<Msg>, p: plasma.Palette, light: bool, accent: u8, enabled: bool) {
+    let count = a.results.len()
+    let selected = r.id == a.selected
+    let color = if r.route >= 1 && r.route <= 4 { tint(r.route,light,accent) } else { p.muted }
+    let route = r.destination()
+    let status = r.status()
+    let title = plasma.type_style(mut v,14.0,ui.FACE_MEDIUM,p.text)
+    let caption = plasma.type_style(mut v,11.0,ui.FACE_REGULAR,p.muted)
+    let target = plasma.type_style(mut v,12.0,ui.FACE_MEDIUM,color)
+    let mark = v.style(ui.Style { radius: 2.0,bg: .Some(plasma.ink(if selected { p.accent } else { p.border })) })
+    let row = v.style(ui.Style {
+        bg: .Some(plasma.ink(if selected { p.control } else { p.surface })),radius: 8.0,
+        hover_bg: .Some(plasma.ink(p.hover)),color: .Some(ui.Color.clear()),
+        font: ui.Font.sized(0.0,0u8),border_w: 1.0,pressed_border: .Some(plasma.ink(p.focus)),
+        border: .Some(plasma.ink(if selected { p.accent } else { p.surface }))
+    })
+    v.stack_at("app",r.id,ui.Box { h: .Fill }) { mut v =>
+        v.button_box("pick",r.name,.Fill,.Fill,row,.Apps(.Choose(r.id,a.version)))
+        v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE },"${status}, ${route}, ${pos+1} of ${count}")
+        v.on_key(.Home,ui.Mods {},seek(a,0))
+        v.on_key(.End,ui.Mods {},seek(a,count-1))
+        v.on_key(.Up,ui.Mods {},if pos == 0 { Msg.Apps(.Search) } else { seek(a,pos-1) })
+        v.on_key(.Down,ui.Mods {},seek(a,std.num.min<u64>(pos+1,count-1)))
+        v.on_key(.PageUp,ui.Mods {},seek(a,pos.saturating_sub(APP_WINDOW)))
+        v.on_key(.PageDown,ui.Mods {},seek(a,std.num.min<u64>(pos+APP_WINDOW,count-1)))
+        if pos == a.first { v.on_key(.Tab,ui.Mods { shift: true },.Apps(.Search)) }
+        // Keep number keys local to the selected row. They remain text in
+        // the editor, and browsing another result never moves the old one.
+        if selected && enabled {
+            let keys: [u32;5] = ['0','1','2','3','4']
+            for i in 0..5u64 {
+                v.on_key(.Char { ch: keys[i] },ui.Mods {},.Apps(.Assign(r.id,i,a.version)))
+            }
+        }
+        v.row("content",ui.Box { h: .Fill,pad: ui.Insets.xy(12.0,0.0),align: .Center,gap: 10.0 }) { mut v =>
+            v.decorative()
+            v.rect("mark",ui.Box { w: .Fixed(3.0),h: .Fixed(23.0),style: mark })
+            v.col("identity",ui.Box { w: .Fill }) { mut v =>
+                v.text_box("name",r.name,.Fill,.Fixed(18.0),title)
+                v.text_box("status",status,.Fill,.Fixed(14.0),caption)
+            }
+            v.text("route",short_name(route,16),target)
+        }
+    }
+}
+
+priv fn app_results(s: State, a: AppPicker, mut v: ui.View<Msg>, p: plasma.Palette) {
+    let count = a.results.len()
+    let start = a.first
+    let end = std.num.min<u64>(start+APP_WINDOW,count)
+    let hint = plasma.type_style(mut v,13.0,ui.FACE_REGULAR,p.muted)
+    v.col("results",ui.Box { h: .Fill,gap: 4.0 }) { mut v =>
+        if count == 0 {
+            let empty = if a.ambiguous { "App identities changed. Waiting for an update." }
+                else if s.map.monitor.enabled && (a.seen == 0 || s.map.monitor.phase != 2) { s.map.monitor.status() }
+                else if a.rows.len() == 0 { "No audio apps available" } else { "No matching apps" }
+            v.text_box("empty",empty,.Fill,.Hug,hint)
+        } else {
+            for pos in start..end { app_row(a,a.rows[a.results[pos]],pos,mut v,p,s.light,s.map.accent,s.can_assign()) }
+            // Reserve six even slots so filtering never enlarges a single hit.
+            for i in (end-start)..APP_WINDOW {
+                v.row_at("space",i,ui.Box { h: .Fill }) { mut v => v.decorative() }
+            }
+        }
+    }
+    if count > APP_WINDOW {
+        v.on_input(|move e| match e.kind {
+            .Wheel { dy, .. } => {
+                if dy > 0.0 && end < count { .Send(seek(a,end)) }
+                else if dy < 0.0 && start > 0 { .Send(seek(a,start-1)) }
+                else { .Pass }
+            }
+            _ => .Pass
+        })
+    }
+}
+
+priv fn assignment(s: State, a: AppPicker, mut v: ui.View<Msg>, p: plasma.Palette) {
+    let panel = v.style(ui.Style { bg: .Some(plasma.ink(p.surface)),radius: 12.0 })
+    let title = plasma.type_style(mut v,17.0,ui.FACE_SEMIBOLD,p.text)
+    let hint = plasma.type_style(mut v,12.0,ui.FACE_REGULAR,p.muted)
+    let caption = plasma.type_style(mut v,11.0,ui.FACE_MEDIUM,p.accent)
+    let width = (v.width()*0.34).clamp(216.0,300.0)
+    v.col("assignment",ui.Box { w: .Fixed(width),h: .Fill,style: panel,pad: ui.Insets.all(16.0),gap: 8.0 }) { mut v =>
+        v.text("heading","APP ROUTING",caption)
+        v.describe_heading()
+        let route = ABSENT
+        let visible = a.position(a.selected)
+        if visible is .Some(pos) {
+            let index = a.results[pos]
+            route = a.rows[index].route
+            v.text_box("app",a.rows[index].name,.Fill,.Fixed(42.0),title)
+            let current = a.rows[index].destination()
+            v.text_box("current","Current  ·  ${current}",.Fill,.Fixed(30.0),hint)
+        } else {
+            v.text_box("app","Select an app",.Fill,.Fixed(42.0),title)
+            v.text_box("current",if a.selected == 0 { "Choose an app to see its route." } else { "Selection hidden by search." },.Fill,.Fixed(30.0),hint)
+        }
+        let locked = !s.can_assign() || visible is .None
+        for n in 1..5u64 {
+            let active = route == n
+            let tone = plasma.Palette { accent: tint(n,s.light,s.map.accent),tokens: p.tokens.clone(),..p }
+            let spec = plasma.ButtonSpec { width: .Fill,height: 34.0,
+                kind: if active { .Primary } else { .Normal },disabled: locked && !active }
+            plasma.button_with(mut v,"link${n}","Link In ${n}",spec,tone,.Apps(.Assign(a.selected,n,a.version)))
+            if active { v.describe(ui.SELECTED | ui.SELECTABLE | ui.DISABLED,"Current route") }
+        }
+        plasma.button_with(mut v,"unlink","Unlink",plasma.ButtonSpec { width: .Fill,height: 32.0,disabled: locked || route == 0 },
+            p,.Apps(.Assign(a.selected,0,a.version)))
+    }
+}
+
+fn applications(s: State, mut v: ui.View<Msg>, p: plasma.Palette) {
+    let frame = desktop_frame(mut v,p,s.map.monitor.enabled)
+    let content = v.style(ui.Style { opacity: s.panel.shown })
+    let title = plasma.type_style(mut v,20.0,ui.FACE_SEMIBOLD,p.text)
+    let hint = plasma.type_style(mut v,12.0,ui.FACE_REGULAR,p.muted)
+    let accent = plasma.type_style(mut v,12.0,ui.FACE_MEDIUM,p.accent)
+    v.key(.Escape,ui.Mods {},.Apps(.Close))
+    v.key(.Char { ch: 'f' },ui.Mods { cmd: true },.Apps(.Search))
+    v.key(.Char { ch: 'f' },ui.Mods { ctrl: true },.Apps(.Search))
+    if s.can_restore() {
+        v.key(.Char { ch: 'z' },ui.Mods { cmd: true },.Apps(.Undo(s.picker.version)))
+        v.key(.Char { ch: 'z' },ui.Mods { ctrl: true },.Apps(.Undo(s.picker.version)))
+    }
+    v.col("applications",frame) { mut v =>
+        v.row("header",ui.Box { style: content,h: .Fixed(58.0),pad: ui.Insets.xy(18.0,0.0),align: .Center,gap: 12.0 }) { mut v =>
+            v.text("title",if s.picker.channel == 0 { "Applications" } else { "Applications · Link In ${s.picker.channel}" },title)
+            v.describe_heading()
+            let status = if s.map.read_only() { "Read only" } else if s.map.trial.guarded { "Guarded routing" } else if s.map.trial.enabled { "Synthetic routing" } else { "Offline demo" }
+            if !s.map.monitor.enabled || v.width() >= 740.0 { v.text("status",status,hint) }
+            v.rect("drag",ui.Box { w: .Fill,h: .Fixed(1.0) })
+            if !s.map.read_only() {
+                plasma.button_with(mut v,"undo","Undo move",plasma.ButtonSpec { disabled: !s.can_restore() },p,.Apps(.Undo(s.picker.version)))
+            }
+            plasma.button(mut v,"back","Back to mixer",.Normal,p,.Apps(.Close))
+            if s.map.monitor.enabled { window_controls(mut v,p) }
+        }
+        plasma.rule(mut v,"divider",p)
+        v.row("body",ui.Box { style: content,h: .Fill,gap: 16.0,pad: ui.Insets { left: 18.0,right: 18.0,top: 14.0 } }) { mut v =>
+            v.col("list",ui.Box { w: .Fill,h: .Fill,gap: 10.0 }) { mut v =>
+                search_apps(s.picker,mut v,p)
+                app_results(s,s.picker,mut v,p)
+            }
+            assignment(s,s.picker,mut v,p)
+        }
+        v.row("footer",ui.Box { style: content,h: .Fixed(42.0),pad: ui.Insets.xy(18.0,0.0),gap: 12.0,align: .Center }) { mut v =>
+            let n = s.picker.results.len()
+            let first = s.picker.first
+            let last = std.num.min<u64>(first+APP_WINDOW,n)
+            v.text("count",if n > APP_WINDOW { "${first+1}–${last} of ${n}" } else if n == 1 { "1 app" } else { "${n} apps" },hint)
+            v.space()
+            let message = if s.map.monitor.limited { "Incomplete inventory. Assignments unavailable." }
+                else if s.paused { "Resume the mixer to assign apps." }
+                else if s.map.notice.undo { "Assignment updated    ·    Ctrl+Z to undo" }
+                else if s.map.notice.text != "" { s.map.notice.text.clone() }
+                else if s.can_assign() && s.picker.position(s.picker.selected) is .Some(_) { "Selected row    ·    1–4  Assign     0  Unlink     Esc  Back" }
+                else { "Arrows  Browse     Enter  Select     Esc  Back" }
+            v.text("feedback",message,accent)
+            v.describe_live_polite()
+        }
+    }
+}

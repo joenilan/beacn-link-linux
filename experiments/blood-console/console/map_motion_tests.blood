@@ -1,0 +1,271 @@
+namespace console
+
+test "a covered output keeps its target and distinct drag label until the badge clears it" {
+    let size = ui.Size { w: 1280.0,h: 688.0 }
+    let m = SoundMap { open: true,outputs: ["Private speakers","Private headset"] }
+    let first = m.destination(101,size)
+    let second = m.destination(102,size)
+    assert !m.covered(second,size)
+    m.pointer(point(.Press,m.puck(0,size)),size)
+    m.pointer(point(.Motion,second),size)
+    assert m.covered(second,size) && !m.covered(first,size)
+    assert m.target_at(second,size) == .Some(102)
+    assert m.move_label(m.release_group(),102,false) == "Firefox to Private headset"
+    assert m.drop_hints[6] == "Release to move Firefox to Private headset   ·   Esc cancels"
+    assert m.move_label(0,101,true) == "Everything to Private speakers"
+    m.apply(.Escape)
+    assert m.drop_hints[6] == ""
+    assert m.covered(second,size)
+    let _ = m.settle(1)
+    let _ = m.settle(1_000_000_001)
+    assert !m.covered(second,size) && m.routes.output[0] == 1
+}
+
+test "the pointer owns the drop and the magnetic pull never compounds" {
+    let size = ui.Size { w: 1280.0,h: 688.0 }
+    for lanes in [false,true] {
+        let m = SoundMap { open: true,lanes }
+        let a = m.puck(0,size)
+        let center = m.destination(101,size)
+        let pointer = center.translate(-20.0,0.0)
+        m.pointer(point(.Press,a.translate(12.0,0.0)),size)
+        m.pointer(point(.Motion,pointer),size)
+        let shown = m.puck(0,size)
+        assert shown.dist(center.translate(-32.0*0.82,0.0)) < 0.001
+        assert m.source_at(shown,size) == .Some(1) && m.source_at(a,size) is .None
+        let .Some(lead) = m.lead(0,size) else { assert false; return }
+        assert lead.0 == shown && lead.1 == center
+        m.pointer(point(.Motion,pointer),size)
+        assert m.puck(0,size) == shown && m.routes.output[0] == 1
+        m.pointer(point(.Release,m.destination(102,size)),size)
+        assert m.routes.output[0] == 102 && m.puck(0,size).dist(shown) < 0.001
+        if lanes { assert m.lead(0,size) is .None }
+        else {
+            let .Some(end) = m.lead(0,size) else { assert false; return }
+            assert end.0.dist(shown) < 0.001 && end.1 == m.destination(102,size)
+        }
+    }
+}
+
+test "group hover follows the grab snapshot and Everything gathers at the moving pill" {
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    for lanes in [false,true] {
+        let m = SoundMap { open: true,lanes }
+        let a = m.puck(0,size)
+        let b = m.puck(1,size)
+        let c = m.puck(2,size)
+        grab_pair(mut m,size)
+        m.selected = 4
+        let target = m.destination(101,size)
+        m.pointer(point(.Motion,target),size)
+        assert m.puck(0,size).dist(target.translate((a.x-b.x)*0.82,(a.y-b.y)*0.82)) < 0.001
+        assert m.puck(1,size).dist(target) < 0.001 && m.puck(2,size) == c
+        m.apply(.Escape)
+        assert m.open && !m.drag.active && m.undo is .None
+        let _ = m.settle(1)
+        assert m.settle(1_000_000_001) && m.puck(0,size) == a && m.puck(1,size) == b
+        let pill = m.orb(size)
+        m.pointer(point(.Press,pill),size)
+        m.pointer(point(.Motion,target.translate(10.0,0.0)),size)
+        assert m.orb(size).dist(target.translate(8.2,0.0)) < 0.001
+        for i in 0..4u64 {
+            let .Some(lead) = m.lead(i,size) else { assert false; return }
+            assert lead.0 == m.rest(i,size) && lead.1 == m.orb(size)
+        }
+        m.pointer(point(.Release,target),size)
+        assert m.notice.undo && m.routes.output == [101u64;4]
+        let _ = m.settle(2_000_000_001)
+        assert m.settle(3_000_000_001) && m.orb(size) == pill
+        for i in 0..4u64 { assert m.puck(i,size) == m.rest(i,size) }
+    }
+}
+
+test "release easing is time based and grabbing or undoing mid-flight has no jump" {
+    let size = ui.Size { w: 1280.0,h: 688.0 }
+    let m = SoundMap { open: true }
+    let first = m.puck(0,size)
+    let neighbor = m.puck(1,size)
+    m.place(1,2,size)
+    assert m.puck(0,size).dist(first) < 0.001 && m.puck(1,size).dist(neighbor) < 0.001
+    let slot = m.rest(0,size)
+    let _ = m.settle(1)
+    assert m.settle(50_000_001) && m.settle(100_000_001)
+    let after = m.puck(0,size)
+    assert (after.dist(slot)-first.dist(slot)*(-1.34f32).exp()).abs() < 0.001
+    m.pointer(point(.Press,after),size)
+    let _ = m.settle(200_000_001)
+    assert m.puck(0,size) == after
+    m.pointer(point(.Motion,after.translate(0.0,12.0)),size)
+    let lifted = m.puck(0,size)
+    m.apply(.Undo(size))
+    assert !m.drag.active && m.puck(0,size).dist(lifted) < 0.001
+    let _ = m.settle(210_000_001)
+    assert m.settle(1_210_000_001) && m.puck(0,size) == first && m.puck(1,size) == neighbor
+    assert m.motion.due == 0 && !m.settle(1_300_000_001)
+}
+
+test "paused Minimal settles without meter ticks then wakes once to clear the notice" {
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    let s = State { paused: true,map: SoundMap { open: true,lanes: true } }
+    let clock = Clock {}
+    s.apply(.Map(.Send(5,true,size)))
+    let _ = clock.advance(mut s,1)
+    assert clock.due == 0 && clock.wait_ms(1) == 16
+    assert clock.advance(mut s,16_000_001)
+    assert clock.advance(mut s,1_000_000_001)
+    assert s.map.motion.due == 0 && clock.effects_due == 5_000_000_001
+    assert !clock.advance(mut s,5_000_000_000) && clock.wait_ms(5_000_000_000) == 1
+    assert clock.advance(mut s,5_000_000_001) && clock.effects_due == 0 && s.map.notice.text == ""
+    assert !clock.advance(mut s,6_000_000_001)
+    s.apply(.Map(.Undo(size)))
+    let _ = clock.advance(mut s,6_000_000_002)
+    assert s.map.notice.until_ns == 8_600_000_002
+    s.apply(.Map(.Toggle))
+    let _ = clock.advance(mut s,6_000_000_003)
+    assert clock.effects_due == 0 && s.map.motion.due == 0 && s.map.notice.text == ""
+}
+
+test "Tab stays inside the app sequence until its edge and B and N mirror S and zero" {
+    let w = ui.Scene.new<Msg>(840.0,548.0)
+    let shell = ui.FakeShell {}
+    let s = State { map: SoundMap { open: true } }
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    send_map(mut w,mut s,mut shell,.Key { key: .Right })
+    assert s.map.focus == 1 && w.focused() == ui.key("map").child("plane")
+    send_map(mut w,mut s,mut shell,.Key { key: .Tab })
+    assert s.map.focus == 2
+    send_map(mut w,mut s,mut shell,.Key { key: .Tab,mods: ui.Mods { shift: true } })
+    assert s.map.focus == 1 && !s.map.can_tab(true)
+    send_map(mut w,mut s,mut shell,.Key { key: .Char { ch: 'n' } })
+    assert s.map.routes.output == [0u64,2,3,4]
+    send_map(mut w,mut s,mut shell,.Key { key: .Char { ch: 'b' } })
+    assert s.map.routes.output == [1u64,2,3,4]
+    send_map(mut w,mut s,mut shell,.Key { key: .Char { ch: 'N' },mods: ui.Mods { shift: true } })
+    assert s.map.routes.output == [0u64;4]
+    send_map(mut w,mut s,mut shell,.Key { key: .Tab,mods: ui.Mods { shift: true } })
+    assert w.focused() != ui.key("map").child("plane")
+}
+
+test "reverse box uses the moving centers and never moves a route" {
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    for lanes in [false,true] {
+        let m = SoundMap { open: true,lanes }
+        let a = m.puck(0,size)
+        let b = m.puck(1,size)
+        let corner = ui.canvas.Pt.new(a.x.max(b.x)+100.0,a.y.max(b.y)+28.0)
+        let start = ui.canvas.Pt.new(a.x.min(b.x)-1.0,a.y.min(b.y)-1.0)
+        m.pointer(point(.Press,corner),size)
+        m.pointer(point(.Motion,start),size)
+        assert m.drag.moved && m.drag.source is .None && m.grabbed == 0
+        m.pointer(point(.Release,start),size)
+        assert m.selected == 3 && m.undo is .None
+        m.pointer(point(.Press,a),size)
+        m.pointer(point(.Motion,m.destination(101,size)),size)
+        m.apply(.Speakers(true))
+        m.pointer(point(.Release,m.destination(m.devices[0],size)),size)
+        assert !m.drag.active && m.undo is .None && m.routes.output == [1u64,2,3,4]
+    }
+}
+
+test "a box group, extended pair, single app and Everything each drop or cancel as one in both layouts" {
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    for lanes in [false,true] {
+        for kind in 0..4u64 {
+            for action in 0..4u64 {
+                let m = SoundMap { open: true,lanes }
+                let a = m.puck(0,size)
+                let b = m.puck(1,size)
+                let target = m.destination(101,size)
+                if kind == 0 {
+                    m.pointer(point(.Press,a),size)
+                } else if kind == 1 {
+                    grab_pair(mut m,size)
+                } else if kind == 2 {
+                    let corner = ui.canvas.Pt.new(a.x.max(b.x)+100.0,a.y.max(b.y)+28.0)
+                    let start = ui.canvas.Pt.new(a.x.min(b.x)-1.0,a.y.min(b.y)-1.0)
+                    m.pointer(point(.Press,corner),size)
+                    m.pointer(point(.Motion,start),size)
+                    m.pointer(point(.Release,start),size)
+                    assert m.selected == 3 && m.undo is .None
+                    m.pointer(point(.Press,a),size)
+                } else {
+                    m.pointer(point(.Press,m.orb(size)),size)
+                }
+                let group = [1u64,3,3,15][kind]
+                m.pointer(point(.Motion,target),size)
+                assert m.grabbed == group && m.drag.hover == .Some(101) && m.undo is .None
+                for i in 0..4u64 {
+                    if (group & APPS[i]) != 0 { assert m.lead(i,size) is .Some(_) }
+                }
+                if action == 1 { m.apply(.Escape) }
+                if action == 2 { m.pointer(point(.Cancel,target),size) }
+                if action == 3 { m.apply(.Speakers(false)) }
+                m.pointer(point(.Release,target),size)
+                assert !m.drag.active && m.grabbed == 0 && m.open
+                if action == 0 {
+                    assert m.notice.undo
+                    for i in 0..4u64 {
+                        let expected = if (group & APPS[i]) != 0 { 101u64 } else { i+1 }
+                        assert m.routes.output[i] == expected
+                    }
+                    m.apply(.Undo(size))
+                }
+                assert m.undo is .None && m.routes.output == [1u64,2,3,4]
+                let _ = m.settle(1)
+                let _ = m.settle(1_000_000_001)
+                assert m.motion.due == 0
+                for i in 0..4u64 { assert m.puck(i,size) == m.rest(i,size) }
+            }
+        }
+    }
+}
+
+test "host blur and a second mouse button cancel capture before a late release" {
+    provide { ui.WindowHost } {
+        for lanes in [false,true] {
+            for interrupt in [ui.engine.EV_BLUR,ui.engine.EV_DOWN] {
+                let w = ui.Scene.new<Msg>(840.0,548.0)
+                let shell = ui.Window.headless(.Dark)
+                let s = State { map: SoundMap { open: true,lanes } }
+                let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+                let r = w.rect_of(ui.key("map").child("plane")) ?? ui.Rect.zero()
+                let size = ui.Size { w: r.w,h: r.h }
+                let start = s.map.puck(0,size).translate(r.x,r.y)
+                let target = s.map.destination(101,size).translate(r.x,r.y)
+                let kinds = [ui.engine.EV_DOWN,ui.engine.EV_MOVE,interrupt,ui.engine.EV_UP]
+                for i in 0..4u64 {
+                    let p = if i == 0 { start } else { target }
+                    let mods = if i == 2 && interrupt == ui.engine.EV_DOWN { 1u32 << ui.engine.BUTTON_SHIFT } else { 0u32 }
+                    let ev = ui.engine.HostEvent { kind: kinds[i],mods,a: (p.x*16.0).to_i32(),
+                        b: (p.y*16.0).to_i32(),t_ns: (i+1)*1_000_000 }
+                    assert shell.route_event_with(ev,mut w,mut s,draw,on)
+                    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+                    if i == 1 { assert s.map.drag.active && s.map.drag.hover == .Some(101) }
+                    if i == 2 { assert !s.map.drag.active && s.map.grabbed == 0 }
+                }
+                assert s.map.undo is .None && s.map.routes.output[0] == 1
+            }
+        }
+    }
+}
+
+test "Everything yields to a crossing badge and returns after it settles" {
+    let size = ui.Size { w: 1280.0,h: 690.0 }
+    for lanes in [false,true] {
+        let m = SoundMap { open: true,lanes }
+        let pill = m.orb(size)
+        assert !m.all_covered(size) && m.source_at(pill,size) == .Some(EVERYTHING)
+        m.pointer(point(.Press,m.puck(0,size)),size)
+        if !lanes {
+            m.pointer(point(.Motion,pill.translate(-33.0,-52.0)),size)
+            assert m.all_covered(size) && m.source_at(pill,size) is .None
+        }
+        m.pointer(point(.Motion,pill),size)
+        assert m.all_covered(size) && m.source_at(pill,size) == .Some(APPS[0])
+        m.apply(.Escape)
+        assert m.all_covered(size)
+        let _ = m.settle(1)
+        let _ = m.settle(1_000_000_001)
+        assert !m.all_covered(size) && m.source_at(pill,size) == .Some(EVERYTHING)
+    }
+}

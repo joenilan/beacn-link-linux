@@ -1,0 +1,86 @@
+namespace console
+
+// The graphical primary owns settings. Only an opted-in desktop has this
+// socket and its initial snapshot, queued before the child was spawned.
+@derive(Copy)
+struct StyleSync {
+    fd: i32 = -1
+    shadow: u8 = 0
+    sent: u64 = 0
+}
+
+fn window_theme(light: bool) -> ui.tokens.Theme {
+    if light { .Light } else { .Dark }
+}
+
+fn State.style_bits(s: State) -> u8 {
+    let bits = s.map.accent*4
+    if s.light { bits += 1 }
+    if s.map.lanes { bits += 2 }
+    bits
+}
+
+fn StyleSync.edit(r: StyleSync, flags: u8) -> [u8;16] {
+    let packet = [0u8;16]
+    std.bytes.store_u32_le_slice(mut packet,0,0x3150584c)
+    if (flags&1) != (r.shadow&1) { packet[4] += 1 }
+    if (flags&2) != (r.shadow&2) { packet[4] += 2 }
+    if flags/4 != r.shadow/4 { packet[4] += 4 }
+    packet[5] = flags
+    std.bytes.store_u64_le_slice(mut packet,8,r.sent+1)
+    packet
+}
+
+fn StyleSync.restore(mut r: StyleSync, mut s: State, b: [u8]) -> bool {
+    if b.len != 16 || std.bytes.load_u32_le(b,0) != 0x3150584c ||
+       (b[4] != 128 && b[4] != 129) || b[5] >= 20 || b[6] != 0 || b[7] != 0 ||
+       std.bytes.load_u64_le(b,8) != r.sent || s.style_bits() != r.shadow { return false }
+    s.light = (b[5]&1) != 0
+    s.map.set_lanes((b[5]&2) != 0)
+    s.map.accent = b[5]/4
+    s.map.unsaved = b[4] == 129
+    r.shadow = s.style_bits()
+    true
+}
+
+fn StyleSync.seed(mut r: StyleSync, mut s: State) -> bool needs { MonitorHost } {
+    let b = [0u8;16]
+    MonitorHost.appearance_receive(r.fd,mut b) == 1 && r.restore(mut s,b)
+}
+
+fn StyleSync.flush(mut r: StyleSync, mut s: State) needs { MonitorHost } {
+    if r.fd < 0 { return }
+    let flags = s.style_bits()
+    if flags == r.shadow { return }
+    let packet = r.edit(flags)
+    let status = MonitorHost.appearance_send(r.fd,packet)
+    if status == 1 {
+        r.shadow = flags
+        r.sent += 1
+    } else if status < 0 {
+        r.fd = -1
+        s.map.unsaved = true
+    }
+}
+
+fn StyleSync.sync(mut r: StyleSync, mut s: State) -> bool needs { MonitorHost } {
+    if r.fd < 0 { return false }
+    let before = s.style_bits()
+    let unsaved = s.map.unsaved
+    // Dispatch input before reading an older acknowledgement. In particular
+    // a fast second click must not be lost to a reply for the first.
+    r.flush(mut s)
+    let b = [0u8;16]
+    for _ in 0..8u64 {
+        if r.fd < 0 { break }
+        let status = MonitorHost.appearance_receive(r.fd,mut b)
+        if status == 0 { break }
+        if status < 0 {
+            r.fd = -1
+            s.map.unsaved = true
+            break
+        }
+        let _ = r.restore(mut s,b)
+    }
+    before != s.style_bits() || unsaved != s.map.unsaved
+}

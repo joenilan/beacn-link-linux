@@ -192,11 +192,12 @@ def apply_supplemental(records: list[dict], package_sources: list[dict | None],
     return sorted(resolved_text_warnings), matched_file_count
 
 
-def collect() -> tuple[list[dict], list[str], list[dict | None]]:
+def collect(manifest=MANIFEST, features="studio") -> tuple[list[dict], list[str], list[dict | None]]:
     command = ["cargo", "metadata", "--format-version", "1", "--locked", "--offline",
-               "--filter-platform", PLATFORM, "--manifest-path", str(MANIFEST),
-               "--features", "studio"]
-    result = subprocess.run(command, cwd=MANIFEST.parent, check=True, capture_output=True, text=True, timeout=90)
+               "--filter-platform", PLATFORM, "--manifest-path", str(manifest)]
+    if features:
+        command.extend(["--features", features])
+    result = subprocess.run(command, cwd=manifest.parent, check=True, capture_output=True, text=True, timeout=90)
     metadata = json.loads(result.stdout)
     packages = {package["id"]: package for package in metadata["packages"]}
     resolve = metadata.get("resolve") or {}
@@ -273,6 +274,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--notices", type=Path, default=ROOT / "local" / "THIRD_PARTY_NOTICES.txt")
     parser.add_argument("--manifest", type=Path, default=ROOT / "local" / "third-party-notices.json")
+    parser.add_argument("--blood-preview", type=Path, metavar="WGPU_CARGO_TOML",
+                        help="include Blood control and the matching wgpu-native dependency graph")
     parser.add_argument(
         "--supplemental", type=Path,
         help="optional verified, offline supplemental-notices JSON artifact",
@@ -319,7 +322,16 @@ def main() -> int:
             supplemental = load_supplemental(supplemental_path)
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
             parser.error(f"invalid supplemental artifact: {error}")
-    records, warnings, package_sources = collect()
+    features = "studio,blood-control" if args.blood_preview else "studio"
+    records, warnings, package_sources = collect(features=features)
+    if args.blood_preview:
+        extra, problems, sources = collect(args.blood_preview.resolve(strict=True), "")
+        seen = {(r["name"], r["version"]) for r in records}
+        for record, source in zip(extra, sources, strict=True):
+            if (record["name"], record["version"]) not in seen and record["name"] != "wgpu-native":
+                records.append(record)
+                package_sources.append(source)
+        warnings.extend(w for w in problems if w not in warnings)
     if supplemental is not None:
         resolved_warnings, supplemental_file_count = apply_supplemental(
             records, package_sources, supplemental
@@ -331,7 +343,8 @@ def main() -> int:
         )
     else:
         supplemental_file_count = 0
-    lines = ["LinX third-party license and notice texts", "", "Generated from locked offline Cargo metadata for x86_64-unknown-linux-gnu, features: studio.", ""]
+    lines = ["LinX third-party license and notice texts", "",
+             f"Generated from locked offline Cargo metadata for {PLATFORM}, features: {features}.", ""]
     for record in records:
         lines.extend(["=" * 78, f"{record['name']} {record['version'] or ''}".strip(),
                       f"License expression: {record['license'] or 'not declared'}",
@@ -365,7 +378,7 @@ def main() -> int:
     notice_bytes = ("\n".join(lines) + "\n").encode()
     manifest = {
         "generatedAtUtc": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-        "platform": PLATFORM, "features": ["studio"], "packages": records, "warnings": warnings,
+        "platform": PLATFORM, "features": features.split(","), "packages": records, "warnings": warnings,
         "noticeTextSha256": hashlib.sha256(notice_bytes).hexdigest(),
     }
     if supplemental is not None:

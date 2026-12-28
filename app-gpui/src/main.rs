@@ -58,7 +58,11 @@ fn main() {
             env!("CARGO_PKG_VERSION")
         );
         #[cfg(feature = "perf-harness")]
-        println!("Benchmark build: --benchmark [--scene map-idle|map-active|list-scroll|drag|repeated-open-close] [--seconds N] [--apps 16..64] (private session runner required)");
+        println!("Benchmark build: --benchmark [--scene map-idle|map-active|map-minimal|map-reopen|mixer-active|mixer-idle|picker-scroll|list-scroll|drag|repeated-open-close] [--seconds N] [--apps 4|16..64] (map-minimal, map-reopen and mixer need 4, picker-scroll needs 32, list-scroll needs 16..64, private session runner required)");
+        #[cfg(all(feature = "perf-harness", feature = "blood-control"))]
+        println!("Private desktop comparison: --benchmark --scene worker-active|worker-idle --apps 4 --seconds 6");
+        #[cfg(all(feature = "blood-control", target_os = "linux"))]
+        println!("--blood-desktop: with --studio, use the bundled linx-console for the mixer and Sound Map. Fall back to the Rust UI if unavailable.");
         return;
     }
     let software = args
@@ -77,9 +81,19 @@ fn main() {
         let rest: Vec<_> = args
             .iter()
             .filter(|a| *a != "--start-hidden" && *a != "--map" && *a != "--headless")
+            .map(String::as_str)
             .collect();
-        if rest.len() == 1 && rest[0] == "--studio" {
+        let bundled = cfg!(feature = "blood-control")
+            && matches!(
+                rest.as_slice(),
+                ["--studio", "--blood-desktop"] | ["--blood-desktop", "--studio"]
+            );
+        if rest == ["--studio"] || bundled {
             use beacn_linx_gpui::single_instance::{claim, Claim};
+            if bundled && std::env::var_os("LINX_BLOOD_MONITOR").is_some() {
+                eprintln!("--blood-desktop cannot be combined with a read-only monitor.");
+                std::process::exit(2);
+            }
             // Before anything touches PipeWire, the Studio or the control
             // socket: a second launch only asks the running LinX to show.
             let instance = match claim(hidden, map) {
@@ -109,6 +123,10 @@ fn main() {
             apply_software_renderer(software == 1);
             // Arguments to reuse for launch at login.
             let mut login = vec!["--studio".to_string()];
+            if bundled {
+                // Headless re-exec and Settings both use this argument list.
+                login.push("--blood-desktop".into());
+            }
             if software == 1 {
                 login.push("--software-renderer".into());
             }
@@ -117,7 +135,33 @@ fn main() {
                 beacn_linx_gpui::headless::run(instance, login);
                 return;
             }
-            beacn_linx_gpui::link_ui::run(hidden, map, login, instance);
+            #[cfg(feature = "blood-control")]
+            if bundled && instance.is_some() {
+                // Select the sibling of the actual executable even when launched
+                // via a symlink. Never resolve a control client through PATH.
+                let viewer = std::env::current_exe().map(|p| p.with_file_name("linx-console"));
+                // SAFETY: startup is still single-threaded. The child gets
+                // the existing private control channels from the Link worker.
+                unsafe {
+                    std::env::remove_var("LINX_BLOOD_CONTROL");
+                    if let Ok(path) = viewer {
+                        std::env::set_var("LINX_BLOOD_CONTROL", path);
+                        std::env::set_var("LINX_WAYLAND_ACTIVATION", "1");
+                    }
+                }
+            }
+            // Decide startup ownership before GPUI takes the environment
+            // token for its first surface (which could be a different one).
+            let blood_desktop = beacn_linx_gpui::link_ui::use_blood_desktop(instance.as_ref());
+            let startup = if blood_desktop {
+                let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+                // SAFETY: still single-threaded, before GPUI or the Link worker.
+                unsafe { std::env::remove_var("XDG_ACTIVATION_TOKEN") };
+                token.filter(|t| beacn_linx_gpui::single_instance::valid_token(t))
+            } else {
+                None
+            };
+            beacn_linx_gpui::link_ui::run(hidden, map, login, instance, blood_desktop, startup);
             return;
         }
     }

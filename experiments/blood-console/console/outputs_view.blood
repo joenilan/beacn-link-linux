@@ -1,0 +1,155 @@
+namespace console
+
+fn State.output_focus(s: State, action: OutputAction, mut cmds: ui.Cmds<Msg>) {
+    if s.map.open || s.map.overlay || s.picker.open { return }
+    if action is .Open && !s.output.open {
+        let button = if s.map.trial.pending { "close" } else { "manage" }
+        let root = if s.map.monitor.enabled || s.map.local_playback() {
+            ui.key("desktop").child("sheet").child("offset").child("panel")
+        } else { ui.key("outputs") }
+        cmds.focus(root.child("header").child(button))
+    }
+    if action is .Close && s.output.open {
+        if s.map.monitor.enabled || s.map.local_playback() { cmds.focus(desktop_root().child("header").child("outputs").child("action")) }
+        else { cmds.focus(ui.key("console").child("section").child("outputs")) }
+    }
+}
+
+// Use a stable ordinal to distinguish identical labels without displaying
+// private device names, graph IDs or action tokens.
+fn OutputMenu.label(o: OutputMenu, row: SoundOutput) -> str {
+    let count = 0u64
+    let ordinal = 1u64
+    for i in 0..o.rows.len() {
+        if o.rows[i].name != row.name { continue }
+        count += 1
+        if o.rows[i].id < row.id { ordinal += 1 }
+    }
+    if count < 2 { row.name.clone() } else { "${row.name}  (${ordinal})" }
+}
+
+priv fn output_row(s: State, row: SoundOutput, mut v: ui.View<Msg>, p: plasma.Palette) {
+    let active = row.current
+    let editing = s.output.editing
+    let hidden = row.hidden && !active
+    let name = s.output.label(row)
+    let blocked = !s.output_enabled() || !s.output.actionable(row)
+    let label = if active { "In use" } else if row.id >= UNIDENTIFIED { "Unavailable" }
+        else if editing && hidden { "Show" } else if editing { "Hide" }
+        else if !row.ready { "Unavailable" } else { "Use output" }
+    let hint = if row.id >= UNIDENTIFIED { "Device identity unavailable" }
+        else if hidden { "Hidden from the output list" }
+        else if row.id == STUDIO && !row.ready { "Waiting for Studio" }
+        else if row.id == STUDIO { "Restore remembered Link channels" }
+        else { "This PC" }
+    let ink = if active { p.accent } else if hidden { p.muted } else { p.text }
+    let title = plasma.type_style(mut v,14.0,ui.FACE_SEMIBOLD,ink)
+    let detail = plasma.type_style(mut v,12.0,ui.FACE_REGULAR,p.muted)
+    let card = v.style(ui.Style { bg: .Some(plasma.ink(p.surface)),radius: 8.0,
+        border: .Some(plasma.ink(if active { p.accent } else { p.surface })),border_w: 1.0 })
+    let dot = v.style(ui.Style { bg: .Some(plasma.ink(if active { p.accent } else { p.border })),radius: 4.0 })
+    v.row_at("output",row.id,ui.Box { h: .Fill,align: .Center,pad: ui.Insets.xy(16.0,0.0),gap: 12.0,style: card }) { mut v =>
+        v.rect("mark",ui.Box { w: .Fixed(8.0),h: .Fixed(8.0),style: dot })
+        v.decorative()
+        v.col("device",ui.Box { w: .Fill,gap: 2.0 }) { mut v =>
+            v.text_box("name",name,.Fill,.Fixed(19.0),title)
+            v.text_box("detail",hint,.Fill,.Fixed(16.0),detail)
+        }
+        plasma.button_with(mut v,"action",label,plasma.ButtonSpec { disabled: blocked,width: .Fixed(118.0),height: 32.0 },
+            p,.Output(.Choose(row.id,s.output.version)))
+        v.describe(if blocked { ui.DISABLED } else { 0u8 },name)
+    }
+}
+
+priv fn output_list(s: State, o: OutputMenu, mut v: ui.View<Msg>, p: plasma.Palette) {
+    let total = o.visible.len()
+    let end = std.num.min<u64>(o.first+OUTPUT_WINDOW,total)
+    let detail = plasma.type_style(mut v,14.0,ui.FACE_REGULAR,p.muted)
+    v.col("list",ui.Box { h: .Fill,gap: 5.0,pad: ui.Insets.xy(18.0,0.0) }) { mut v =>
+        if total == 0 {
+            let empty = if o.invalid { "Inconsistent inventory. Waiting for an update." }
+                else if s.map.monitor.enabled && s.map.monitor.phase != 2 { s.map.monitor.status() }
+                else if o.rows.len() > 0 && s.map.output_read_only() { "All outputs are hidden. Choose Show all to see them." }
+                else if o.rows.len() > 0 { "All outputs are hidden. Choose Manage to show them." }
+                else { "No sound outputs available" }
+            v.text_box("empty",empty,.Fill,.Hug,detail)
+        } else {
+            for pos in o.first..end { output_row(s,o.rows[o.visible[pos]],mut v,p) }
+            for i in (end-o.first)..OUTPUT_WINDOW {
+                v.row_at("space",i,ui.Box { h: .Fill }) { mut v => v.decorative() }
+            }
+        }
+    }
+    if total > OUTPUT_WINDOW {
+        v.on_input(|move e| match e.kind {
+            .Wheel { dy, .. } => {
+                if dy > 0.0 && end < total { .Send(Msg.Output(.Scroll(false,false))) }
+                else if dy < 0.0 && o.first > 0 { .Send(Msg.Output(.Scroll(true,false))) }
+                else { .Pass }
+            }
+            _ => .Pass
+        })
+    }
+}
+
+fn sound_outputs(s: State, mut v: ui.View<Msg>, p: plasma.Palette) {
+    let root = v.style(ui.Style { bg: .Some(plasma.ink(p.background)) })
+    let title = plasma.type_style(mut v,20.0,ui.FACE_SEMIBOLD,p.text)
+    let hint = plasma.type_style(mut v,12.0,ui.FACE_REGULAR,p.muted)
+    let status = plasma.type_style(mut v,12.0,ui.FACE_MEDIUM,p.accent)
+    let total = s.output.visible.len()
+    let start = s.output.first
+    let end = std.num.min<u64>(start+OUTPUT_WINDOW,total)
+    let managing = s.output.editing
+    v.key(.Escape,ui.Mods {},.Output(.Close))
+    if total > OUTPUT_WINDOW {
+        v.key(.PageUp,ui.Mods {},.Output(.Scroll(true,true)))
+        v.key(.PageDown,ui.Mods {},.Output(.Scroll(false,true)))
+    }
+    if s.output_undo() {
+        v.key(.Char { ch: 'z' },ui.Mods { cmd: true },.Output(.Undo(s.output.version)))
+        v.key(.Char { ch: 'z' },ui.Mods { ctrl: true },.Output(.Undo(s.output.version)))
+    }
+    v.col("outputs",ui.Box { h: .Fill,style: root }) { mut v =>
+        v.row("header",ui.Box { h: .Fixed(58.0),pad: ui.Insets.xy(18.0,0.0),gap: 8.0,align: .Center }) { mut v =>
+            v.text("title","Sound output",title)
+            v.describe_heading()
+            v.space()
+            if !s.map.output_read_only() && !managing {
+                plasma.button_with(mut v,"undo","Undo move",plasma.ButtonSpec { disabled: !s.output_undo() },
+                    p,.Output(.Undo(s.output.version)))
+            }
+            plasma.button_with(mut v,"manage",if managing { "Done" } else if s.map.output_read_only() { "Show all" } else { "Manage" },
+                plasma.ButtonSpec { disabled: s.map.trial.pending },p,.Output(.Manage))
+            plasma.button(mut v,"close","Back to mixer",.Normal,p,.Output(.Close))
+        }
+        plasma.rule(mut v,"divider",p)
+        v.row("info",ui.Box { h: .Fixed(45.0),pad: ui.Insets.xy(18.0,0.0),gap: 8.0,align: .Center }) { mut v =>
+            let mode = if s.map.output_read_only() { "Read only" }
+                else if s.map.trial.guarded { "Guarded routing" }
+                else if s.map.trial.enabled { "Synthetic routing" } else { "Offline demo" }
+            v.text("mode",mode,status)
+            let info = if s.output.legacy { "The older feed has no default output information." }
+                else if s.map.monitor.limited { "Incomplete inventory. Controls unavailable." }
+                else if s.paused { "Resume the mixer to change outputs." }
+                else if s.map.output_read_only() { "Change your output in LinX." }
+                else if managing { "Hiding a device leaves its audio routes in place." }
+                else { "Switching moves all apps. Studio restores remembered channels." }
+            v.text_box("detail",info,.Fill,.Hug,hint)
+        }
+        output_list(s,s.output,mut v,p)
+        v.row("foot",ui.Box { h: .Fixed(48.0),pad: ui.Insets.xy(18.0,0.0),gap: 8.0,align: .Center }) { mut v =>
+            let hidden = s.output.rows.len().saturating_sub(total)
+            let feedback = if s.map.notice.undo { "Output changed    ·    Ctrl+Z to undo" }
+                else if s.map.notice.text != "" { s.map.notice.text.clone() }
+                else if hidden > 0 && !s.output.invalid { "${hidden} hidden" } else { "Esc  Back to mixer" }
+            v.text_box("feedback",feedback,.Fill,.Hug,hint)
+            v.describe_live_polite()
+            if total > OUTPUT_WINDOW {
+                v.text("range","${start+1}–${end} of ${total}",hint)
+                plasma.button_with(mut v,"prev","Previous",plasma.ButtonSpec { disabled: start == 0 },p,.Output(.Scroll(true,true)))
+                plasma.button_with(mut v,"next","Next",plasma.ButtonSpec { disabled: end == total },p,.Output(.Scroll(false,true)))
+            }
+        }
+    }
+}

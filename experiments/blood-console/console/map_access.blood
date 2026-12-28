@@ -1,0 +1,22 @@
+namespace console
+
+// Keep one input plane for captured gestures. Each app exposes its own
+// full name, current route and selection state in both visual layouts.
+fn SoundMap.item_route(m: SoundMap, i: u64) -> view str from { m } {
+    let target = m.routes.output[i]
+    if target == 0 { return "Not linked" }
+    if target == 1 { return "Link In 1" }
+    if target == 2 { return "Link In 2" }
+    if target == 3 { return "Link In 3" }
+    if target == 4 { return "Link In 4" }
+    if target == STUDIO { return "BEACN Studio" }
+    if !m.valid(target) { return "Unavailable" }
+    m.outputs[m.zone_key(target)-5]
+}
+
+fn SoundMap.describe_app(m: SoundMap, mut v: ui.View<Msg>, i: u64) {
+    let selected = (m.selected & APPS[i]) != 0
+    let flags = if m.read_only() { 0u8 } else if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }
+    v.describe_image(m.names[i])
+    v.describe(flags,m.item_route(i))
+}

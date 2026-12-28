@@ -10,6 +10,11 @@ use std::{
     sync::Arc,
 };
 
+mod routing;
+pub use routing::{RouteMatch, RouteTarget, RoutingSnapshot, SinkId};
+#[cfg(feature = "guarded-map")]
+pub(crate) mod guarded;
+
 pub const CHANNELS: usize = 4;
 const SNAPSHOT_BYTES: usize = 1 << 20;
 
@@ -19,6 +24,7 @@ unsafe extern "C" {
     fn lb_set_card(bus: *mut c_void, card: c_int);
     fn lb_maintain(bus: *mut c_void) -> c_int;
     fn lb_snapshot(bus: *mut c_void, out: *mut c_char, size: usize) -> c_int;
+    fn lb_routing_snapshot(bus: *mut c_void, out: *mut c_char, size: usize) -> c_int;
     fn lb_route(bus: *mut c_void, node: u32, serial: u64, channel: c_int) -> c_int;
     fn lb_target_name(bus: *mut c_void, node: u32, out: *mut c_char, size: usize) -> c_int;
     fn lb_route_named(bus: *mut c_void, node: u32, serial: u64, name: *const c_char) -> c_int;
@@ -212,12 +218,20 @@ fn transport(code: &str) -> Transport {
 }
 
 pub fn parse(raw: &str) -> Result<Snapshot, String> {
+    parse_records(raw, None)
+}
+
+fn parse_records(
+    raw: &str,
+    mut evidence: Option<&mut routing::Evidence>,
+) -> Result<Snapshot, String> {
     let mut snapshot = Snapshot::default();
     let mut seen_bus = false;
+    let mut seen_default = false;
     for line in raw.lines().filter(|l| !l.is_empty()) {
         let f = line.split('\t').collect::<Vec<_>>();
         match f[0] {
-            "bus" if f.len() == 9 => {
+            "bus" if f.len() == 9 && (!seen_bus || evidence.is_none()) => {
                 let card: i64 = int(f[4])?;
                 let error = unhex(f[8])?;
                 snapshot.status = BusStatus {
@@ -279,7 +293,14 @@ pub fn parse(raw: &str) -> Result<Snapshot, String> {
                     .map(|v| (v * 1000.).round().min(u16::MAX as f32) as u16),
                 mute: f[16] == "1",
             }),
-            "default" if f.len() == 3 => {
+            "route" | "owned" => {
+                evidence
+                    .as_deref_mut()
+                    .ok_or("Unexpected routing evidence in mixer snapshot.")?
+                    .record(&f)?;
+            }
+            "default" if f.len() == 3 && (!seen_default || evidence.is_none()) => {
+                seen_default = true;
                 snapshot.default_output = Some(unhex(f[1])?).filter(|s| !s.is_empty());
                 snapshot.configured_output = Some(unhex(f[2])?).filter(|s| !s.is_empty());
             }
@@ -304,6 +325,9 @@ pub fn parse(raw: &str) -> Result<Snapshot, String> {
     }
     if !seen_bus {
         return Err("Bus status absent.".into());
+    }
+    if evidence.is_some() && !seen_default {
+        return Err("Routing snapshot missing default record.".into());
     }
     snapshot.streams.sort_by_key(|s| (s.node, s.serial));
     // The desktop's own outputs by name, then LinX's channels in order.
@@ -354,9 +378,19 @@ impl LinkBus {
         }
     }
     pub fn snapshot(&mut self) -> Result<Snapshot, String> {
+        parse(self.snapshot_text(lb_snapshot)?)
+    }
+    /// Capture explicit targets and actual graph links in the same native
+    /// observation. Ordinary mixer snapshots omit this work.
+    pub fn routing_snapshot(&mut self) -> Result<RoutingSnapshot, String> {
+        RoutingSnapshot::parse(self.snapshot_text(lb_routing_snapshot)?)
+    }
+    fn snapshot_text(
+        &mut self,
+        read: unsafe extern "C" fn(*mut c_void, *mut c_char, usize) -> c_int,
+    ) -> Result<&str, String> {
         self.buffer.fill(0);
-        let code =
-            unsafe { lb_snapshot(self.raw, self.buffer.as_mut_ptr().cast(), self.buffer.len()) };
+        let code = unsafe { read(self.raw, self.buffer.as_mut_ptr().cast(), self.buffer.len()) };
         if code != 0 {
             return Err("Audio bus snapshot unavailable.".into());
         }
@@ -365,7 +399,7 @@ impl LinkBus {
             .iter()
             .position(|b| *b == 0)
             .ok_or("Unterminated bus snapshot.")?;
-        parse(std::str::from_utf8(&self.buffer[..len]).map_err(|_| "Invalid bus snapshot.")?)
+        std::str::from_utf8(&self.buffer[..len]).map_err(|_| "Invalid bus snapshot.".into())
     }
     /// Point a stream at Link In 1..4, or 0 to clear LinX's target.
     pub fn route(&mut self, stream: &Stream, channel: u8) -> Result<(), String> {

@@ -33,6 +33,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[cfg(feature = "guarded-map")]
+pub mod guarded;
+
 /// Longest application name LinX publishes to BEACN App.
 pub const MAX_WIRE_NAME: usize = 64;
 /// Windows treats the host as gone after 10 publish ticks without a reply.
@@ -379,7 +382,7 @@ pub struct State {
     pub outputs: Vec<Output>,
     /// The output the desktop currently uses as its default (node.name).
     pub default_output: Option<String>,
-    /// Sound output is a device on this PC: LinX channels are not in use.
+    /// The desktop default is local. Individual apps can still use Link sends.
     pub local_output: bool,
 }
 
@@ -584,6 +587,10 @@ pub fn is_linx_output(name: &str) -> bool {
 /// their previous output and releases every owned object.
 pub struct LinkService {
     bus: LinkBus,
+    #[cfg(feature = "guarded-map")]
+    map_owner: Arc<()>,
+    #[cfg(feature = "guarded-map")]
+    map_origin: guarded::Origin,
     remembered: BTreeMap<String, u8>,
     /// Output each app used before LinX first moved it (node.name).
     previous: BTreeMap<String, String>,
@@ -626,6 +633,10 @@ impl LinkService {
     ) -> Result<Self, String> {
         let mut service = Self {
             bus: LinkBus::open()?,
+            #[cfg(feature = "guarded-map")]
+            map_owner: Arc::new(()),
+            #[cfg(feature = "guarded-map")]
+            map_origin: guarded::Origin::default(),
             remembered,
             pinned,
             released,
@@ -650,6 +661,11 @@ impl LinkService {
     }
     pub fn state(&self) -> &State {
         &self.state
+    }
+    /// Read the existing bus without running a maintenance cycle, applying
+    /// remembered routes or updating the service's published state.
+    pub fn routing_snapshot(&mut self) -> Result<crate::link_bus::RoutingSnapshot, String> {
+        self.bus.routing_snapshot()
     }
     pub fn remembered(&self) -> &BTreeMap<String, u8> {
         &self.remembered
@@ -764,7 +780,19 @@ impl LinkService {
     }
 
     fn observe(&mut self) -> Result<(), String> {
+        #[cfg(not(feature = "guarded-map"))]
         let snapshot = self.bus.snapshot()?;
+        #[cfg(feature = "guarded-map")]
+        let snapshot = {
+            let routing = self.bus.routing_snapshot()?;
+            self.map_origin = guarded::Origin::capture(&routing);
+            routing.into_graph()
+        };
+        self.observe_snapshot(snapshot);
+        Ok(())
+    }
+
+    fn observe_snapshot(&mut self, snapshot: crate::link_bus::Snapshot) {
         let live: BTreeSet<_> = snapshot.streams.iter().map(|s| (s.node, s.serial)).collect();
         self.handled.retain(|id| live.contains(id));
         self.attempts.retain(|id, _| live.contains(id));
@@ -805,7 +833,6 @@ impl LinkService {
                 self.state.local_output = self.local;
             }
         }
-        Ok(())
     }
 
     /// One maintenance cycle: heal the bus, re-apply remembered channels to

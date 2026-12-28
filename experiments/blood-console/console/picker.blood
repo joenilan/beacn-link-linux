@@ -1,0 +1,247 @@
+namespace console
+
+// The inventory is larger than a Sound Map page. Rows carry the opaque
+// worker token and the page where the owner can validate that token.
+// In the offline demo the four fixture tokens are also their group bits.
+const APP_WINDOW: u64 = 6
+
+@derive(Copy)
+enum AppAction {
+    Open, Channel(u64), Close, Search, Clear
+    Focus(u64,u64), Choose(u64,u64), Assign(u64,u64,u64), Undo(u64)
+}
+
+struct AppRow {
+    id: u64
+    name: str
+    folded: str
+    page: u64 = 0
+    route: u64 = 0
+    output: str = ""
+    running: bool = false
+    muted: bool = false
+    order: u64 = 0
+}
+
+struct AppPicker {
+    open: bool = false
+    channel: u64 = 0
+    editor: ui.TextField = ui.TextField {}
+    rows: Vec<AppRow> = []
+    results: Vec<u64> = []
+    first: u64 = 0
+    selected: u64 = 0
+    seen: u64 = 0
+    version: u64 = 0
+    ambiguous: bool = false
+}
+
+fn AppPicker.invalidate(mut a: AppPicker) {
+    a.version += 1
+    a.rows.clear()
+    a.results.clear()
+    a.first = 0
+    a.selected = 0
+    a.seen = 0
+    a.ambiguous = false
+}
+
+fn AppPicker.index(a: AppPicker, id: u64) -> Option<u64> {
+    for i in 0..a.rows.len() {
+        if a.rows[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn AppPicker.position(a: AppPicker, id: u64) -> Option<u64> {
+    for i in 0..a.results.len() {
+        if a.rows[a.results[i]].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn AppPicker.reveal(mut a: AppPicker, pos: u64) {
+    if pos < a.first { a.first = pos }
+    else if pos >= a.first+APP_WINDOW { a.first = pos+1-APP_WINDOW }
+}
+
+fn AppPicker.filter(mut a: AppPicker, edited: bool) {
+    a.version += 1
+    let needle = std.text.lower(a.editor.value.trim())
+    a.results.clear()
+    for i in 0..a.rows.len() {
+        if needle.len == 0 || std.text.contains(a.rows[i].folded,needle) { a.results.push(i) }
+    }
+    a.first = std.num.min<u64>(a.first,a.results.len().saturating_sub(APP_WINDOW))
+    if edited {
+        a.first = 0
+        if a.position(a.selected) is .Some(pos) { a.reveal(pos) }
+    }
+}
+
+// Preserve the previous order across changes in playback or routing.
+// Newly arrived apps follow existing rows. Names are folded only when
+// added or renamed. Meters never call this code.
+priv fn earlier_app(a: AppRow, b: AppRow) -> bool {
+    if a.order != b.order { return a.order < b.order }
+    let linked = a.route >= 1 && a.route <= 4
+    if linked != (b.route >= 1 && b.route <= 4) { return linked }
+    if a.running != b.running { return a.running }
+    if a.folded != b.folded { return a.folded < b.folded }
+    a.id < b.id
+}
+
+priv fn AppPicker.add(a: AppPicker, mut next: Vec<AppRow>, id: u64, page: u64, name: str,
+    route: u64, output: str, running: bool, muted: bool) -> bool {
+    if id == 0 { return false }
+    for j in 0..next.len() { if next[j].id == id { return false } }
+    let order = a.index(id) ?? a.rows.len()
+    let folded = if order < a.rows.len() && a.rows[order].name == name {
+        a.rows[order].folded.clone()
+    } else { std.text.lower(name) }
+    next.push(AppRow { id,page,name: name.clone(),folded: move folded,order,route,output: output.clone(),running,muted })
+    let pos = next.len()-1
+    while pos > 0 && earlier_app(next[pos],next[pos-1]) {
+        next.swap(pos,pos-1)
+        pos -= 1
+    }
+    true
+}
+
+priv fn AppPicker.replace(mut a: AppPicker, move next: Vec<AppRow>, revision: u64) {
+    // Row order is frozen while open. A route, icon or volume update
+    // needs fresh action guards but does not invalidate search offsets.
+    let same = a.rows.len() == next.len()
+    if same {
+        for i in 0..next.len() {
+            if next[i].id != a.rows[i].id || next[i].name != a.rows[i].name {
+                same = false
+                break
+            }
+        }
+    }
+    let opening = a.seen == 0 && a.channel != 0
+    a.seen = revision
+    a.ambiguous = false
+    a.rows = move next
+    if same { a.version += 1; return }
+    if a.index(a.selected) is .None { a.selected = 0 }
+    a.filter(false)
+    // Scope the first selection to the strip that opened the picker.
+    // Keep subsequent selections by row identity across inventory changes.
+    if opening {
+        for i in 0..a.results.len() {
+            let row = a.rows[a.results[i]]
+            if row.route == a.channel { a.selected = row.id; a.reveal(i); break }
+        }
+    }
+}
+
+// Called only with a complete validated LXV2 packet. A duplicate ID on
+// separate pages is still ambiguous, even when each page is valid alone.
+fn AppPicker.read(mut a: AppPicker, bytes: [u8], revision: u64) {
+    if bytes[4] != 2 {
+        a.invalidate()
+        a.seen = revision
+        return
+    }
+    let next: Vec<AppRow> = []
+    for page in 0..bytes[6].to_u64() {
+        let start = VIEW_HEADER+page*VIEW_PAGE
+        for i in 0..4u64 {
+            let at = start+96+i*104
+            let flags = bytes[at+1]
+            if (flags&1) == 0 { continue }
+            let row = std.bytes.load_u32_le(bytes,at+4).to_u64()
+            let route = bytes[at].to_u64()
+            let output = if route >= 5 { view_text(bytes,start+(route-5)*48,44) } else { "" }
+            let name = view_text(bytes,at+8)
+            if !a.add(mut next,row,page,if name == "" { "App" } else { name },route,output,
+                (flags&2) != 0,(flags&4) != 0) {
+                a.invalidate()
+                a.seen = revision
+                a.ambiguous = true
+                return
+            }
+        }
+    }
+    a.replace(move next,revision)
+}
+
+priv fn AppPicker.fixtures(mut a: AppPicker, m: SoundMap, paused: bool) {
+    let next: Vec<AppRow> = []
+    for i in 0..4u64 {
+        if (m.live & APPS[i]) == 0 { continue }
+        let route = m.routes.output[i]
+        let output = ""
+        for j in 0..2u64 {
+            if route == m.devices[j] { output = m.outputs[j].clone() }
+        }
+        let _ = a.add(mut next,APPS[i],0,m.names[i],route,output,!paused,m.muted[i])
+    }
+    a.replace(move next,m.revision)
+}
+
+fn State.can_assign(s: State) -> bool {
+    if !s.picker.open || s.picker.ambiguous || s.map.open || s.paused || s.map.trial.pending || s.map.read_only() {
+        return false
+    }
+    if !s.map.monitor.enabled { return s.picker.seen == s.map.revision }
+    let r = s.map.monitor
+    r.phase == 2 && !r.limited && r.revision != 0 && r.revision == s.picker.seen
+}
+
+fn State.can_restore(s: State) -> bool {
+    s.can_assign() && (if s.map.trial.routing() { s.map.trial.undo != 0 } else { s.map.undo is .Some(_) })
+}
+
+fn AppPicker.accepts(a: AppPicker, id: u64, version: u64) -> bool {
+    a.open && version == a.version && id != 0 && a.position(id) is .Some(_)
+}
+
+fn State.app_action(mut s: State, action: AppAction) {
+    if s.map.open || s.map.overlay { return }
+    if action is .Open || action is .Channel(_) {
+        let channel = if action is .Channel(n) { n } else { 0u64 }
+        if channel > 4 { return }
+        if s.picker.open { return }
+        s.picker = AppPicker { open: true,channel,version: s.picker.version+1,editor: plasma.filter_editor() }
+        if !s.map.trial.pending { s.map.notice = MapNotice {} }
+        if !s.map.monitor.enabled { s.picker.fixtures(s.map,s.paused) }
+        return
+    }
+    if !s.picker.open { return }
+    match action {
+        .Open | .Channel(_) | .Search => {}
+        .Close => s.picker = AppPicker { version: s.picker.version+1 }
+        .Clear => {
+            s.picker.editor.set("")
+            s.picker.filter(true)
+        }
+        .Focus(id,version) | .Choose(id,version) => {
+            if !s.picker.accepts(id,version) { return }
+            if s.picker.position(id) is .Some(pos) { s.picker.reveal(pos) }
+            if action is .Choose(_,_) {
+                s.picker.selected = id
+                if !s.map.trial.pending { s.map.notice = MapNotice {} }
+            }
+        }
+        .Assign(id,target,version) => {
+            if !s.can_assign() || target > 4 || id != s.picker.selected || !s.picker.accepts(id,version) { return }
+            if s.picker.index(id) is .Some(i) {
+                if s.picker.rows[i].route == target { return }
+                if s.map.monitor.enabled {
+                    s.map.request_app(id,s.picker.rows[i].page,s.picker.seen,target)
+                } else {
+                    s.map.place(id,target,ui.Size { w: 0.0,h: 0.0 })
+                    s.picker.fixtures(s.map,s.paused)
+                }
+            }
+        }
+        .Undo(version) => {
+            if version != s.picker.version || !s.can_restore() { return }
+            s.map.restore(ui.Size { w: 0.0,h: 0.0 })
+            if !s.map.monitor.enabled { s.picker.fixtures(s.map,s.paused) }
+        }
+    }
+}

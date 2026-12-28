@@ -23,6 +23,8 @@ fn main() {
     println!("cargo:rerun-if-changed=native/desktop_target.inc");
     println!("cargo:rerun-if-changed=native/meter.inc");
     println!("cargo:rerun-if-changed=native/link_bus.c");
+    println!("cargo:rerun-if-changed=native/link_bus_tests.inc");
+    println!("cargo:rerun-if-changed=native/link_bus_guarded.inc");
     if env::var_os("CARGO_FEATURE_NATIVE_PIPEWIRE").is_none() {
         return;
     }
@@ -104,6 +106,12 @@ fn main() {
         ])
         .arg(&bus)
         .args(pipewire_flags());
+        if env::var_os("CARGO_FEATURE_GUARDED_MAP").is_some() {
+            cc.arg("-DBCL_GUARDED_MAP");
+        }
+        if env::var_os("CARGO_FEATURE_NATIVE_TEST_FAULTS").is_some() {
+            cc.arg("-DBCL_TEST_FAULTS");
+        }
         assert!(
             cc.status().expect("C compiler required").success(),
             "link bus compilation failed"

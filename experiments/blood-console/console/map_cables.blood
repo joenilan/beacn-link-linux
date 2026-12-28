@@ -1,0 +1,82 @@
+namespace console
+
+// Both the path and the beads follow the same cubic, leaving and entering
+// horizontally. Use one canvas per bank of four. Each cable then fits the
+// 256-stroke limit even across a 4K screen (16 curve segments + 44 beads).
+fn cable_point(a: ui.canvas.Pt, b: ui.canvas.Pt, t: f32) -> ui.canvas.Pt {
+    let u = 1.0-t
+    a.translate((b.x-a.x)*(1.5*u*t+t*t*t),(b.y-a.y)*t*t*(3.0-2.0*t))
+}
+
+priv fn cable(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt,
+    color: u32, opacity: f32, phase: f32, reduced: bool, pulse: f32, attack: f32) {
+    let length = a.dist(b)
+    if length < 1.0 { return }
+    let x = (a.x+b.x)*0.5
+    // Modulate the existing strokes. No extra glow pass or animation clock.
+    let base = opacity*(0.35+0.32*pulse)
+    let line = pen(color,2.0+1.5*pulse+1.8*attack,base+(0.82-base)*attack)
+    c.cubic_bezier(a,ui.canvas.Pt.new(x,a.y),ui.canvas.Pt.new(x,b.y),b,line)
+    if reduced { return }
+    let n = (length/26.0).ceil().clamp(3.0,44.0).to_u64()
+    let radius = 2.6+1.6*pulse+1.8*attack
+    let dot = pen(color,radius,opacity+(1.0-opacity)*attack)
+    for k in 0..n {
+        let t = (k.to_f32()+phase)/n.to_f32()
+        ring(mut c,cable_point(a,b,t),radius*0.5,dot)
+    }
+}
+
+fn studio_wires(m: SoundMap, mut c: ui.canvas.Ctx, size: ui.Size, light: bool) {
+    let hub = zone_rect(STUDIO,size,false)
+    for i in 0..4u64 {
+        let q = zone_center(i+1,size)
+        let x = if i%2 == 0 { hub.x } else { hub.right() }
+        let y = hub.y+hub.h*(if i < 2 { 0.225 } else { 0.775 })
+        let opacity = if m.reduced && m.count(i+1) != 0 { 0.55f32 } else { m.flow.opacity(i) }
+        let pulse = if m.reduced { 0.0f32 } else { m.flow.pulse[i] }
+        let attack = if m.reduced { 0.0f32 } else { m.flow.attack[i] }
+        cable(mut c,q,ui.canvas.Pt.new(x,y),port_ink(i+1,light,m.accent),opacity,m.flow.studio[i],m.reduced,pulse,attack)
+    }
+}
+
+fn SoundMap.zone_key(m: SoundMap, dest: u64) -> u64 {
+    if dest == m.devices[0] { 5u64 } else if dest == m.devices[1] { 6u64 } else { dest }
+}
+
+// The same preview controls both the endpoint and the pulse color. In a
+// gap the moving badge stays connected to its output, never its empty slot.
+fn SoundMap.lead(m: SoundMap, i: u64, size: ui.Size) -> Option<(ui.canvas.Pt,ui.canvas.Pt)> {
+    if (m.live & APPS[i]) == 0 || (m.lanes && !m.pulling(i)) { return .None }
+    let dest = m.preview(i)
+    if dest == 0 { return .None }
+    let end = if dest == EVERYTHING { m.orb(size) } else { m.destination(dest,size) }
+    .Some((m.puck(i,size),end))
+}
+
+fn app_wires(m: SoundMap, mut c: ui.canvas.Ctx, size: ui.Size, p: plasma.Palette, light: bool) {
+    for i in 0..4u64 {
+        let .Some(ends) = m.lead(i,size) else { continue }
+        let dest = m.preview(i)
+        let key = m.zone_key(dest)
+        let all = dest == EVERYTHING
+        let color = if all { p.text } else { port_ink(key,light,m.accent) }
+        let playing = (m.flow.playing & APPS[i]) != 0
+        let linked = playing && !m.reduced && !m.lanes && dest >= 1 && dest <= 4
+        let pulse = if linked { m.flow.pulse[dest-1] } else { 0.0f32 }
+        let attack = if linked { m.flow.attack[dest-1] } else { 0.0f32 }
+        let alpha = if !playing { 0.4f32 } else if all { 0.7f32 } else if linked { 0.55+0.45*pulse } else { 0.85f32 }
+        cable(mut c,ends.0,ends.1,color,alpha,m.flow.app[i],m.reduced,pulse,attack)
+    }
+}
+
+fn volume_ring(m: SoundMap, mut c: ui.canvas.Ctx, i: u64, q: ui.canvas.Pt, size: ui.Size, light: bool) {
+    let r = bubble_radius(size)+4.5
+    if m.muted[i] {
+        ring(mut c,q,r,pen(0xe58a8a,2.5,0.9))
+    } else if m.volume[i] >= 0 && m.volume[i] < 100 {
+        ring(mut c,q,r,pen(0x000000,2.5,0.35))
+        let color = port_ink(m.zone_key(m.routes.output[i]),light,m.accent)
+        c.ring(q,r,-1.570796,4.712389,m.volume[i].to_f32()/100.0,pen(color,2.5,0.95))
+    }
+}

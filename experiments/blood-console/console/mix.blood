@@ -1,0 +1,234 @@
+namespace console
+
+// Level requests are absolute. The guarded owner advertises them separately.
+// The fixed queue holds at most two properties per visible strip and app.
+const SEND_GAIN: u8 = 15
+const SEND_MUTE: u8 = 16
+const DEVICE_GAIN: u8 = 17
+const DEVICE_MUTE: u8 = 18
+const APP_VOLUME: u8 = 19
+const APP_MUTE: u8 = 20
+const UNKNOWN_LEVEL: u8 = 255
+
+@derive(Copy)
+struct MixEdit {
+    token: u32 = 0
+    page: u8 = 0
+    tag: u8 = 0
+    value: u8 = 0
+    expected: u8 = UNKNOWN_LEVEL
+}
+
+struct MixQueue {
+    items: [MixEdit;16] = [MixEdit {};16]
+    count: u64 = 0
+}
+
+@derive(Copy)
+struct DeviceLevel {
+    gain: f32 = -6.0
+    muted: bool = false
+}
+
+fn gain_db(amp: f32) -> f32 {
+    if amp > 0.0 { (20.0*amp.log10()).clamp(-60.0,0.0).round() } else { -60.0 }
+}
+
+fn gain_step(db: f32) -> u8 { (db.round()+60.0).to_u8() }
+fn mute_step(muted: bool) -> u8 { if muted { 1u8 } else { 0u8 } }
+
+fn MapTrial.adjusting(t: MapTrial) -> bool {
+    t.pending && t.request[4] >= SEND_GAIN && t.request[4] <= APP_MUTE
+}
+
+fn MapTrial.fader_pending(t: MapTrial) -> bool {
+    t.pending && (t.request[4] == SEND_GAIN || t.request[4] == DEVICE_GAIN)
+}
+
+fn MapTrial.active_edit(t: MapTrial) -> MixEdit {
+    MixEdit { tag: t.request[4],page: t.request[6],token: std.bytes.load_u32_le(t.request,24),value: t.request[5] }
+}
+
+priv fn MixEdit.same(a: MixEdit, b: MixEdit) -> bool {
+    a.tag == b.tag && a.token == b.token && a.page == b.page
+}
+
+fn SoundMap.can_mix(m: SoundMap) -> bool {
+    m.monitor.enabled && m.trial.routing() && m.monitor.mixer &&
+        (!m.trial.guarded || m.monitor.guarded_mixer) && m.monitor.phase == 2 &&
+        m.monitor.revision != 0 && !m.monitor.limited && (!m.trial.pending || m.trial.adjusting())
+}
+
+// The lookup is repeated before dispatching a queued input, after the
+// preceding receipt, and never falls back to a slot or display label.
+fn SoundMap.confirmed(m: SoundMap, edit: MixEdit) -> u8 {
+    let token = edit.token.to_u64()
+    let r = m.monitor
+    if !m.can_mix() || token == 0 || edit.page.to_u64() >= r.pages { return UNKNOWN_LEVEL }
+    if edit.tag == SEND_GAIN || edit.tag == SEND_MUTE {
+        if r.local || !r.studio_ready || edit.page != 0 || token > 4 || !r.known[token-1] { return UNKNOWN_LEVEL }
+        return if edit.tag == SEND_GAIN { r.steps[token-1] } else { mute_step(r.mutes[token-1]) }
+    }
+    if edit.tag == DEVICE_GAIN || edit.tag == DEVICE_MUTE {
+        if !r.local || !r.device_known || r.device != token || r.device_page != edit.page { return UNKNOWN_LEVEL }
+        return if edit.tag == DEVICE_GAIN { gain_step(r.level.gain) } else { mute_step(r.level.muted) }
+    }
+    if (edit.tag == APP_VOLUME || edit.tag == APP_MUTE) && r.page == edit.page.to_u64() && r.page == r.wanted {
+        for i in 0..4u64 {
+            if (m.live & APPS[i]) == 0 || m.row_ids[i] != token { continue }
+            if m.trial.guarded && m.volume[i] < 0 { return UNKNOWN_LEVEL }
+            if edit.tag == APP_MUTE { return mute_step(m.muted[i]) }
+            if m.volume[i] >= 0 { return m.volume[i].to_u8() }
+        }
+    }
+    UNKNOWN_LEVEL
+}
+
+// Feed the most recent proposal back to Plasma during a drag so a final
+// return to the original value and repeated key/wheel steps are preserved.
+// The labels, mute state and meters still come from the owner's snapshot.
+fn SoundMap.proposed(m: SoundMap, edit: MixEdit) -> u8 {
+    let actual = m.confirmed(edit)
+    if actual == UNKNOWN_LEVEL || !m.trial.adjusting() { return actual }
+    for i in 0..m.trial.mix.count {
+        if m.trial.mix.items[i].same(edit) { return m.trial.mix.items[i].value }
+    }
+    let active = m.trial.active_edit()
+    if active.same(edit) { active.value } else { actual }
+}
+
+priv fn SoundMap.send_edit(mut m: SoundMap, edit: MixEdit) {
+    let packet = [0u8;44]
+    std.bytes.store_u32_le_slice(mut packet,0,0x314d584c)
+    packet[4] = edit.tag
+    packet[5] = edit.value
+    packet[6] = edit.page
+    std.bytes.store_u64_le_slice(mut packet,16,m.monitor.revision)
+    std.bytes.store_u32_le_slice(mut packet,24,edit.token)
+    m.enqueue_trial(packet)
+}
+
+fn SoundMap.adjust(mut m: SoundMap, edit: MixEdit) {
+    let current = m.proposed(edit)
+    if current == UNKNOWN_LEVEL || current == edit.value { return }
+    let limit = if edit.tag == APP_VOLUME { 100u8 }
+        else if edit.tag == SEND_GAIN || edit.tag == DEVICE_GAIN { 60u8 } else { 1u8 }
+    if edit.value > limit { return }
+    if !m.trial.pending { m.send_edit(edit); return }
+    let active = m.trial.active_edit()
+    if m.trial.sent == 0 && active.same(edit) {
+        m.trial.request[5] = edit.value
+        return
+    }
+    for i in 0..m.trial.mix.count {
+        if m.trial.mix.items[i].same(edit) {
+            m.trial.mix.items[i].value = edit.value
+            return
+        }
+    }
+    let n = m.trial.mix.count
+    if n >= 16 { return }
+    let before = if active.same(edit) { active.value } else { current }
+    m.trial.mix.items[n] = MixEdit { expected: before,..edit }
+    m.trial.mix.count += 1
+}
+
+fn SoundMap.finish_edit(mut m: SoundMap) {
+    let active = m.trial.active_edit()
+    if m.trial.outcome > 1 || m.trial.awaiting != m.monitor.revision || m.confirmed(active) != active.value {
+        m.trial.mix.count = 0
+        m.notice = MapNotice { text: "Level changed or unavailable. Check the current mix." }
+        return
+    }
+    m.notice = MapNotice {}
+    while m.trial.mix.count > 0 {
+        let edit = m.trial.mix.items[0]
+        m.trial.mix.count -= 1
+        for i in 0..m.trial.mix.count { m.trial.mix.items[i] = m.trial.mix.items[i+1] }
+        if m.confirmed(edit) != edit.expected {
+            m.trial.mix.count = 0
+            m.notice = MapNotice { text: "Mix changed. Pending edits canceled." }
+            return
+        }
+        if edit.value != edit.expected { m.send_edit(edit); return }
+    }
+}
+
+fn SoundMap.app_level(mut m: SoundMap, id: u64, tag: u8, dy: f32) {
+    if tag == APP_VOLUME && (!dy.is_finite() || dy == 0.0) { return }
+    for i in 0..4u64 {
+        if APPS[i] != id || (m.live & id) == 0 { continue }
+        let edit = MixEdit { tag,token: m.row_ids[i].to_u32(),page: m.monitor.page.to_u8() }
+        let current = if m.monitor.enabled { m.proposed(edit) }
+            else if tag == APP_MUTE { mute_step(m.muted[i]) } else { m.volume[i].to_u8() }
+        if current == UNKNOWN_LEVEL { return }
+        let value = if tag == APP_MUTE { 1u8-current }
+            else { (current.to_f32()-dy*0.125).round().clamp(0.0,100.0).to_u8() }
+        if m.monitor.enabled { m.adjust(MixEdit { value,..edit }) }
+        else if tag == APP_MUTE { m.muted[i] = value != 0 }
+        else { m.volume[i] = value.to_i32() }
+        return
+    }
+}
+
+fn SoundMap.local_playback(m: SoundMap) -> bool {
+    if m.monitor.enabled { m.monitor.local } else { m.routes.desktop > ABSENT }
+}
+
+fn SoundMap.local_level(m: SoundMap) -> DeviceLevel {
+    if m.monitor.enabled { return m.monitor.level }
+    for j in 0..2u64 {
+        if m.devices[j] == m.routes.desktop { return m.levels[j] }
+    }
+    DeviceLevel { gain: -60.0 }
+}
+
+fn SoundMap.device_silent(m: SoundMap, route: u64) -> bool {
+    if route <= ABSENT || route != m.routes.desktop || !m.local_playback() { return false }
+    if m.monitor.enabled && !m.monitor.device_known { return false }
+    let level = m.local_level()
+    level.muted || level.gain <= -60.0
+}
+
+// Indices 0..3 are the fixed Link sends. A local control always carries
+// its own device identity, even when a different output becomes current.
+fn SoundMap.mix_key(m: SoundMap, id: u64, mute: bool) -> MixEdit {
+    if id < 4 { return MixEdit { token: (id+1).to_u32(),tag: if mute { SEND_MUTE } else { SEND_GAIN } } }
+    if m.local_playback() && id == m.routes.desktop && id > OUTPUT_DOMAIN {
+        return MixEdit { token: (id-OUTPUT_DOMAIN).to_u32(),page: m.monitor.device_page,
+            tag: if mute { DEVICE_MUTE } else { DEVICE_GAIN } }
+    }
+    MixEdit {}
+}
+
+fn State.mix_enabled(s: State, id: u64) -> bool {
+    if s.paused || s.map.open || s.map.overlay || s.output.open || s.picker.open { return false }
+    if s.map.monitor.enabled { return s.map.confirmed(s.map.mix_key(id,false)) != UNKNOWN_LEVEL }
+    if !s.map.local_playback() { return id < 4 }
+    id == s.map.routes.desktop && s.map.valid(id)
+}
+
+fn State.thumb(s: State, id: u64, db: f32) -> f32 {
+    if !s.map.trial.adjusting() { return db }
+    let n = s.map.proposed(s.map.mix_key(id,false))
+    if n == UNKNOWN_LEVEL { db } else { n.to_f32()-60.0 }
+}
+
+fn State.change_level(mut s: State, id: u64, revision: u64, gain: Option<f32>) {
+    if revision != s.map.monitor.revision || !s.mix_enabled(id) { return }
+    if gain is .Some(n) && (!n.is_finite() || n < -60.0 || n > 0.0) { return }
+    if s.map.monitor.enabled {
+        let edit = s.map.mix_key(id,gain is .None)
+        let value = if gain is .Some(n) { gain_step(n) } else { 1u8-s.map.proposed(edit) }
+        s.map.adjust(MixEdit { value,..edit })
+    } else if id < 4 {
+        if gain is .Some(n) { s.gain[id] = n.round() }
+        else { s.muted[id] = !s.muted[id] }
+    } else {
+        for j in 0..2u64 {
+            if s.map.devices[j] != id { continue }
+            if gain is .Some(n) { s.map.levels[j].gain = n.round() }
+            else { s.map.levels[j].muted = !s.map.levels[j].muted }
+        }
+    }
+}

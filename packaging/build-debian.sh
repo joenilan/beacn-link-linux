@@ -20,6 +20,14 @@ source /root/.cargo/env
 rustup toolchain install --profile minimal "$TOOLCHAIN" 2>&1 | grep -v -E "^(info|  )" || true
 
 cd /src
+if [[ ${2:-} == --blood-preview ]]; then
+  CARGO_TARGET_DIR=/target cargo build --release --locked --features studio,blood-control \
+    --manifest-path app-gpui/Cargo.toml --bin beacn-linx-gpui
+  BIN=/target/release/beacn-linx-gpui
+  test "$("$BIN" --version)" = "LinX $VERSION"
+  install -m700 "$BIN" /out/primary
+  exit 0
+fi
 CARGO_TARGET_DIR=/target cargo build --release --locked --features studio,native-control \
   --manifest-path app-gpui/Cargo.toml --bin beacn-linx-gpui
 BIN=/target/release/beacn-linx-gpui

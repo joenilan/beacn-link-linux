@@ -1,0 +1,8 @@
+Workspace {
+    toolchain: "0.0.25"
+    members: [
+        "console", "meters", "plasma", "pkg/abi", "pkg/color", "pkg/gpu",
+        "pkg/motion", "pkg/svg", "pkg/xml", "pkg/verify", "pkg/ui", "pkg/ui/authority", "pkg/ui/doc",
+        "pkg/ui/handoff", "pkg/ui/render_plan", "pkg/ui/tokens"
+    ]
+}

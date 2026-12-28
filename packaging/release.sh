@@ -34,6 +34,7 @@ done
 
 die() { echo "release: $*" >&2; exit 1; }
 cd "$ROOT"
+[[ $VERSION != *-beta.* ]] || die "Use packaging/preview.sh for an opt-in beta"
 if [ "$DIRTY" = 0 ] && ! git diff --quiet HEAD --; then
   die "uncommitted changes; commit first (a release builds the exact commit)"
 fi
@@ -50,38 +51,7 @@ echo "LinX $VERSION ($COMMIT) -> $OUT"
 supplemental=()
 [ -f local/supplemental-notices.json ] && supplemental=(--supplemental local/supplemental-notices.json)
 python3 scripts/collect_notices.py "${supplemental[@]}"
-python3 - "$OUT/THIRD_PARTY_NOTICES.txt" <<'EOF'
-import json, re, sys
-out = sys.argv[1]
-data = json.load(open("local/third-party-notices.json"))
-text = open("local/THIRD_PARTY_NOTICES.txt").read()
-missing = []
-for w in data["warnings"]:
-    m = re.match(r"No readable license/notice text for (\S+) (\S+)$", w)
-    if m:
-        missing.append(m.groups())
-licenses = {p["name"] + " " + p["version"]: p.get("license") or "" for p in data["packages"]}
-if missing:
-    text += ("\n\n" + "=" * 78 + "\nPackages whose source archive contains no license file\n" + "=" * 78 +
-             "\nFor the packages below, the published crate archive ships no license or notice\n"
-             "file. Each is listed with the license expression declared in its Cargo\n"
-             "metadata, followed by the standard text of that license from SPDX\n"
-             "license-list-data v3.27.0. No copyright holder line was available upstream.\n")
-    used = set()
-    for name, version in missing:
-        expr = licenses.get(f"{name} {version}", "")
-        ids = sorted(set(re.findall(r"[A-Za-z0-9.\-]+", expr)) - {"OR", "AND", "WITH"})
-        text += f"\n- {name} {version}: {expr}\n"
-        used.update(ids)
-    for spdx in sorted(used):
-        try:
-            body = open(f"packaging/licenses/{spdx}.txt").read()
-        except FileNotFoundError:
-            sys.exit(f"release: no standard text for {spdx} in packaging/licenses")
-        text += "\n" + "-" * 78 + f"\n{spdx}\n" + "-" * 78 + "\n" + body
-open(out, "w").write(text)
-print(f"Notices: {len(data['packages'])} packages, {len(missing)} with declared-license texts")
-EOF
+python3 packaging/notices.py "$OUT/THIRD_PARTY_NOTICES.txt" local/third-party-notices.json local/THIRD_PARTY_NOTICES.txt
 
 # ---- staging (shared layout for every package) -----------------------------
 stage() { # stage <binary> <destdir>

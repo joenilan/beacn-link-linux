@@ -22,6 +22,33 @@ pub struct Reading {
     pub frames: u64,
 }
 
+/// Private benchmark source. Only its own fresh slot can be written. The
+/// consumer sees the same aggregate representation as the native producer.
+#[cfg(feature = "synthetic-meter")]
+#[derive(Default)]
+pub struct SyntheticMeter(std::sync::Arc<Mailbox>);
+
+#[cfg(feature = "synthetic-meter")]
+impl SyntheticMeter {
+    pub fn reader(&self) -> std::sync::Arc<Mailbox> {
+        self.0.clone()
+    }
+
+    pub fn publish(&mut self, sample: Reading) {
+        let slot = &self.0;
+        assert!(sample.sequence > 0 && sample.sequence % 2 == 0);
+        assert!(sample.sequence > slot.sequence.load(SeqCst));
+        slot.sequence.store(sample.sequence - 1, SeqCst);
+        for i in 0..2 {
+            slot.peak[i].store(sample.peak[i].to_bits(), SeqCst);
+            slot.power[i].store(sample.rms[i].powi(2).to_bits(), SeqCst);
+        }
+        slot.frames.store(sample.frames, SeqCst);
+        slot.sequence.store(sample.sequence, SeqCst);
+        slot.valid.store(1, SeqCst);
+    }
+}
+
 /// Rejects readings whose producer has stopped advancing its sequence.
 /// Reset this guard when the active lease or pair changes.
 #[derive(Debug, Default)]

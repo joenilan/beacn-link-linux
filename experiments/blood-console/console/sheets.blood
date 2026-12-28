@@ -1,0 +1,301 @@
+namespace console
+
+// Keep the mixer mounted and isolate focus, keyboard and pointer input.
+priv fn desktop_sheet(s: State, mut v: ui.View<Msg>, p: plasma.Palette) {
+    let settings = s.mixer_options
+    let scrim = v.style(ui.Style { overlay: true,blocks_input: true,opacity: s.panel.shown,
+        bg: .Some(if s.light { ui.Color.from_rgb(0x1b232a,0.25) } else { ui.Color.from_rgb(0,0.55) }),
+        radius: if s.map.monitor.enabled { FRAME_RADIUS } else { 0.0 } })
+    let card = v.style(ui.Style { overlay: true,blocks_input: true,bg: .Some(plasma.ink(if !s.light && settings { 0x26282c } else { p.background })),
+        border: .Some(plasma.ink(p.border)),border_w: 1.0,radius: if settings { 14.0 } else { 10.0 } })
+    let w = if settings { 560.0f32 } else { 340.0f32 }
+    let left = if settings { (v.width()-w)/2.0 } else { v.width()-w-14.0 }
+    let top = if settings { (v.height()-442.0)/2.0 } else { 62.0f32 }
+    let inset = if settings { 20.0f32 } else { 13.0f32 }
+    v.stack("sheet",ui.Box { style: scrim,h: .Fill,pad: ui.Insets.zero() }) { mut v =>
+        v.rect("outside",ui.Box.fill())
+        v.on_click(if settings { Msg.MixerOptions } else { Msg.Output(.Close) })
+        v.decorative()
+        v.row("offset",ui.Box { h: .Fill,pad: ui.Insets { left,top } }) { mut v =>
+            v.col("panel",ui.Box { style: card,w: .Fixed(w),h: if settings { .Fixed(442.0) } else { .Hug },
+                pad: ui.Insets.xy(inset,12.0),gap: 6.0 }) { mut v =>
+                v.describe_dialog()
+                if settings { settings_panel(s,mut v,p) } else { output_panel(s,mut v,p) }
+            }
+        }
+    }
+}
+
+priv fn sheet_card(mut v: ui.View<Msg>, p: plasma.Palette, light: bool) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(plasma.ink(if light { p.surface } else { 0x1e2024 })),radius: 10.0,
+        border: .Some(plasma.ink(p.border)),border_w: 1.0 })
+}
+
+priv fn setting_row(s: State, mut v: ui.View<Msg>, p: plasma.Palette, action: u8, label: str, help: str) {
+    let checked = s.settings.checked(action)
+    let known = s.settings.seq != 0
+    let disabled = !s.settings.enabled(action)
+    let muted = action == LOGIN_HIDDEN && !s.settings.checked(LOGIN_START)
+    let name = plasma.type_style(mut v,11.5,ui.FACE_MEDIUM,if muted { p.muted } else { p.text })
+    let hint = plasma.type_style(mut v,10.0,ui.FACE_REGULAR,p.muted)
+    let pick = v.style(ui.Style { bg: .Some(ui.Color.clear()),hover_bg: .Some(if disabled { ui.Color.clear() } else { plasma.ink(p.hover) }),
+        radius: 7.0,color: .Some(ui.Color.clear()),font: ui.Font.sized(0.0,0u8),pad: ui.Insets.zero() })
+    let track = v.style(ui.Style { radius: 8.0,bg: .Some(plasma.ink(if checked { port_ink(1,s.light,s.map.accent) } else { p.border })) })
+    let knob = v.style(ui.Style { radius: 6.0,bg: .Some(plasma.ink(if s.light { 0xffffff } else { 0x101114 })) })
+    v.stack_at("setting",action.to_u64(),ui.Box { h: .Fixed(48.0) }) { mut v =>
+        v.button_box("switch",label,.Fill,.Fill,pick,.Setting(action,s.settings.seq))
+        if known { v.describe_switch(checked) }
+        if disabled { v.describe(ui.DISABLED,if known { "" } else { "Unavailable" }) }
+        v.row("face",ui.Box { h: .Fill,align: .Center,gap: 4.0 }) { mut v =>
+            v.decorative()
+            v.col("copy",ui.Box { w: .Fill,gap: 2.0 }) { mut v =>
+                v.text("label",label,name)
+                v.text("hint",help,hint)
+            }
+            if known {
+                v.row("track",ui.Box { w: .Fixed(28.0),h: .Fixed(16.0),pad: ui.Insets.all(2.0),style: track }) { mut v =>
+                    if checked { v.space() }
+                    v.rect("knob",ui.Box { w: .Fixed(12.0),h: .Fixed(12.0),style: knob })
+                }
+            } else { v.text("missing","—",hint) }
+        }
+    }
+}
+
+priv fn setting_icon(mut v: ui.View<Msg>, key: str, ink: u32) {
+    let face = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(ink,0.14)),radius: 7.0,
+        border: .Some(ui.Color.from_rgb(ink,if key == "map" { 0.0 } else { 0.36 })),border_w: 1.0 })
+    v.stack("badge",ui.Box { w: .Fixed(30.0),h: .Fixed(30.0),style: face }) { mut v =>
+        tool_icon(mut v,key,ink)
+    }
+}
+
+priv fn settings_panel(s: State, mut v: ui.View<Msg>, p: plasma.Palette) {
+    let caption = plasma.type_style(mut v,9.0,ui.FACE_MEDIUM,p.muted)
+    let name = plasma.type_style(mut v,11.5,ui.FACE_MEDIUM,p.text)
+    let hint = plasma.type_style(mut v,10.0,ui.FACE_REGULAR,p.muted)
+    let title = plasma.type_style(mut v,16.0,ui.FACE_MEDIUM,p.text)
+    let card = sheet_card(mut v,p,s.light)
+    let accent = port_ink(1,s.light,s.map.accent)
+    let pad = ui.Insets.xy(12.0,0.0)
+    let plain = ui.Style { bg: .Some(ui.Color.clear()),hover_bg: .Some(plasma.ink(p.hover)),radius: 6.0,
+        color: .Some(plasma.ink(p.muted)),font: ui.Font.aligned(17.0,ui.FACE_REGULAR,.Center),pad: ui.Insets.zero() }
+    v.key(.Escape,ui.Mods {},.MixerOptions)
+    v.row("header",ui.Box { h: .Fixed(46.0),align: .Center,gap: 10.0 }) { mut v =>
+        setting_icon(mut v,"options",accent)
+        v.col("about",ui.Box { gap: 3.0 }) { mut v =>
+            v.text("title","Settings",title)
+            v.describe_heading()
+            v.text("detail","LinX ${DESKTOP_VERSION} · Audio routing & appearance",hint)
+        }
+        v.button_box("close","×",.Fixed(28.0),.Fixed(28.0),v.style(plain),.MixerOptions)
+        v.describe_click_label("Close settings")
+    }
+    v.row("columns",ui.Box { h: .Fill,gap: 16.0 }) { mut v =>
+        v.col("left",ui.Box { w: .Fill,h: .Fill,gap: 8.0 }) { mut v =>
+            v.text("connection","—   C O N N E C T I O N",caption)
+            v.col("status",ui.Box { style: card,h: .Fixed(148.0),pad }) { mut v =>
+                setting_row(s,mut v,p,CONNECT_START,"Connect on launch","Open the Studio link when LinX starts.")
+                plasma.rule(mut v,"first",p)
+                setting_row(s,mut v,p,LOGIN_START,"Launch at login","Start LinX when you sign in.")
+                plasma.rule(mut v,"second",p)
+                setting_row(s,mut v,p,LOGIN_HIDDEN,"Background at login","Run routing and the tray only.")
+            }
+            v.rect("gap",ui.Box { h: .Fixed(1.0) })
+            v.text("map","—   S O U N D   M A P",caption)
+            v.row("shortcuts",ui.Box { style: card,h: .Fixed(92.0),gap: 8.0,pad: ui.Insets.all(10.0) }) { mut v =>
+                setting_icon(mut v,"map",port_ink(3,s.light,s.map.accent))
+                v.col("tip",ui.Box { gap: 3.0 }) { mut v =>
+                    v.text("name","Route apps from anywhere",name)
+                    v.text_box("info",if s.map.read_only() { "Drag an app or Everything to preview a move. Audio stays unchanged." }
+                        else { "Drag apps to a channel or device. Scroll for volume, middle-click to mute." },.Fill,.Hug,hint)
+                    let key = v.style(ui.Style { bg: .Some(plasma.ink(p.background)),border: .Some(plasma.ink(p.border)),border_w: 1.0,
+                        font: ui.Font.aligned(9.0,ui.FACE_MEDIUM,.Center),radius: 4.0,..plain })
+                    v.button_box("open","Ctrl + Alt + M",.Fixed(76.0),.Fixed(18.0),key,.Map(.Toggle))
+                    v.describe_click_label("Open Sound Map")
+                }
+            }
+        }
+        v.col("right",ui.Box { w: .Fill,h: .Fill,gap: 8.0 }) { mut v =>
+            v.text("appearance","—   A P P E A R A N C E",caption)
+            v.col("colors",ui.Box { style: card,h: .Fixed(148.0),gap: 7.0,pad: ui.Insets.all(10.0) }) { mut v =>
+                v.row("themes",ui.Box { h: .Fixed(67.0),gap: 6.0 }) { mut v =>
+                    for i in 0..2u64 { theme_tile(mut v,p,i == 1,s.light == (i == 1),s.map.accent) }
+                }
+                plasma.rule(mut v,"rule",p)
+                v.row("accents",ui.Box { h: .Fill,align: .Center,justify: .Center,gap: 2.0 }) { mut v =>
+                    let names = ["Mint","Blue","Violet","Amber","Rose"]
+                    for i in 0..5u64 {
+                        let swatch = port_ink(1,false,i.to_u8())
+                        let active = s.map.accent.to_u64() == i
+                        let face = v.style(ui.Style { radius: 12.0,border_w: 1.0,border: .Some(if active { plasma.ink(p.text) } else { ui.Color.clear() }),
+                            bg: .Some(ui.Color.clear()),hover_bg: .Some(plasma.ink(p.hover)),pressed_border: .Some(plasma.ink(p.focus)),
+                            color: .Some(ui.Color.clear()),font: ui.Font.sized(0.0,0u8),pad: ui.Insets.zero() })
+                        v.col_at("choice",i,ui.Box { w: .Fixed(43.0),align: .Center,gap: 3.0 }) { mut v =>
+                            v.stack("sample",ui.Box { w: .Fixed(24.0),h: .Fixed(24.0) }) { mut v =>
+                                v.button_box("swatch",names[i],.Fill,.Fill,face,.SetAccent(i.to_u8()))
+                                v.describe_radio(active)
+                                let tone = v.style(ui.Style { radius: 8.0,gradient: .Some(ui.Gradient { from: plasma.ink(swatch),
+                                    to: plasma.ink(port_ink(2,false,i.to_u8())),vertical: true }) })
+                                v.row("inside",ui.Box { h: .Fill,pad: ui.Insets.all(4.0) }) { mut v =>
+                                    v.decorative()
+                                    v.rect("chip",ui.Box { w: .Fixed(16.0),h: .Fixed(16.0),style: tone })
+                                }
+                            }
+                            v.text("name",names[i],caption)
+                        }
+                    }
+                }
+            }
+            v.rect("gap",ui.Box { h: .Fixed(1.0) })
+            v.text("updates","—   U P D A T E S",caption)
+            v.col("version",ui.Box { style: card,h: .Fill,pad }) { mut v =>
+                let phase = s.settings.phase
+                let text = match phase {
+                    1 => "Checking for updates…"
+                    2 => "LinX ${DESKTOP_VERSION} is up to date."
+                    3 => "New version available."
+                    4 => "Update check failed."
+                    5 => "Update in progress."
+                    _ => "LinX ${DESKTOP_VERSION}"
+                }
+                let color = if phase == 4 { 0xe58a8au32 } else if phase == 2 { if s.light { 0x2e8b57u32 } else { 0x61d889u32 } }
+                    else if phase == 3 || phase == 5 { port_ink(4,s.light,s.map.accent) } else { p.muted }
+                let dot = v.style(ui.Style { radius: 3.5,bg: .Some(plasma.ink(color)) })
+                v.row("check",ui.Box { h: .Fill,align: .Center,gap: 7.0 }) { mut v =>
+                    v.rect("dot",ui.Box { w: .Fixed(7.0),h: .Fixed(7.0),style: dot })
+                    v.col("status",ui.Box { w: .Fill,gap: 2.0 }) { mut v =>
+                        v.text("name","Software update",name)
+                        v.text_box("state",text,.Fill,.Hug,hint)
+                        v.describe_live_polite()
+                    }
+                    let check = v.style(ui.Style { font: ui.Font.aligned(14.0,ui.FACE_REGULAR,.Center),color: .Some(plasma.ink(accent)),..plain })
+                    v.button_box("now",if phase == 1 { "Checking…" } else { "Check now" },.Fixed(84.0),.Fixed(30.0),check,.Setting(CHECK_NOW,s.settings.seq))
+                    if !s.settings.enabled(CHECK_NOW) { v.describe(ui.DISABLED,"") }
+                }
+                plasma.rule(mut v,"rule",p)
+                setting_row(s,mut v,p,AUTO_CHECK,"Check automatically","Look for new releases every six hours.")
+            }
+        }
+    }
+    plasma.rule(mut v,"line",p)
+    v.row("foot",ui.Box { h: .Fixed(32.0),gap: 10.0,align: .Center }) { mut v =>
+        let text = if s.settings.result != 0 || s.settings.failed { "LinX could not apply this change. Check the setting and try again." }
+            else if s.settings.seq == 0 { "Startup and update settings are unavailable with this connection." }
+            else if (s.settings.flags&16) == 0 { "Read only · Startup and update settings follow LinX. Appearance changes apply to this preview." }
+            else if s.map.unsaved { "Appearance changes apply to this session only." }
+            else { "Apps keep their channel through pauses and restarts. Closing the window keeps LinX running." }
+        v.text_box("help",text,.Fill,.Hug,hint)
+        let red = if s.light { 0xa1373du32 } else { 0xe58a8au32 }
+        let quit = v.style(ui.Style { font: ui.Font.aligned(14.0,ui.FACE_REGULAR,.Center),color: .Some(plasma.ink(red)),border_w: 1.0,
+            border: .Some(ui.Color.from_rgb(red,0.32)),bg: .Some(ui.Color.from_rgb(red,0.08)),..plain })
+        v.button_box("quit","Quit LinX",.Fixed(84.0),.Fixed(28.0),quit,.Setting(QUIT_APP,s.settings.seq))
+        if !s.settings.enabled(QUIT_APP) { v.describe(ui.DISABLED,"") }
+    }
+}
+
+priv fn theme_tile(mut v: ui.View<Msg>, p: plasma.Palette, light: bool, active: bool, accent: u8) {
+    let bg = v.style(ui.Style { bg: .Some(plasma.ink(if light { 0xf8f9f8 } else { 0x242629 })),radius: 6.0,
+        border_w: 1.0,border: .Some(plasma.ink(if active { port_ink(1,light,accent) } else { p.border })) })
+    let body = fill(mut v,if light { 0xe9ebe9 } else { 0x303338 })
+    let text = plasma.type_style(mut v,10.0,ui.FACE_MEDIUM,if active { p.text } else { p.muted })
+    let key = if light { "Light" } else { "Dark" }
+    v.col(key,ui.Box { w: .Fill,gap: 4.0,align: .Center }) { mut v =>
+        v.stack("tile",ui.Box { h: .Fixed(46.0) }) { mut v =>
+            v.col("mock",ui.Box { h: .Fill,style: bg,pad: ui.Insets.all(5.0),gap: 5.0 }) { mut v =>
+                v.rect("title",ui.Box { w: .Fixed(34.0),h: .Fixed(3.0),style: fill(mut v,p.muted) })
+                v.row("channels",ui.Box { gap: 2.0,h: .Fill }) { mut v =>
+                    for i in 0..4u64 {
+                        let ink = fill(mut v,port_ink(i+1,light,accent))
+                        v.col_at("strip",i,ui.Box { w: .Fill,h: .Fill,style: body }) { mut v =>
+                            v.rect("accent",ui.Box { h: .Fixed(2.0),style: ink })
+                        }
+                    }
+                }
+            }
+            let button = v.style(ui.Style { bg: .Some(ui.Color.clear()),pressed_border: .Some(plasma.ink(p.focus)),
+                font: ui.Font.sized(0.0,0u8),color: .Some(ui.Color.clear()),pad: ui.Insets.zero() })
+            v.button_box("pick",key,.Fill,.Fill,button,.SetLight(light))
+            v.describe_radio(active)
+        }
+        v.text("name",if active { "•  ${key}" } else { key },text)
+    }
+}
+
+priv fn output_panel(s: State, mut v: ui.View<Msg>, p: plasma.Palette) {
+    let o = s.output
+    let total = o.visible.len()
+    let end = std.num.min<u64>(o.first+OUTPUT_WINDOW,total)
+    let read = s.map.output_read_only()
+    let title = plasma.type_style(mut v,14.0,ui.FACE_MEDIUM,p.text)
+    let hint = plasma.type_style(mut v,11.0,ui.FACE_REGULAR,p.muted)
+    let small = plasma.ButtonSpec { kind: .Quiet,height: 28.0 }
+    v.key(.Escape,ui.Mods {},.Output(.Close))
+    if total > OUTPUT_WINDOW {
+        v.key(.PageUp,ui.Mods {},.Output(.Scroll(true,true)))
+        v.key(.PageDown,ui.Mods {},.Output(.Scroll(false,true)))
+    }
+    if s.output_undo() {
+        v.key(.Char { ch: 'z' },ui.Mods { cmd: true },.Output(.Undo(o.version)))
+        v.key(.Char { ch: 'z' },ui.Mods { ctrl: true },.Output(.Undo(o.version)))
+    }
+    v.row("header",ui.Box { h: .Fixed(30.0),gap: 5.0,align: .Center }) { mut v =>
+        v.text("title","Sound output",title)
+        v.describe_heading()
+        v.space()
+        if s.output_undo() { plasma.button_with(mut v,"undo","Undo",small,p,.Output(.Undo(o.version))) }
+        plasma.button_with(mut v,"manage",if o.editing { "Done" } else if read { "Show all" } else { "Edit" },
+            plasma.ButtonSpec { disabled: s.map.trial.pending,..small },p,.Output(.Manage))
+        plasma.button_with(mut v,"close","×",plasma.ButtonSpec { width: .Fixed(28.0),..small },p,.Output(.Close))
+        v.describe_click_label("Close sound output")
+    }
+    let hidden = o.rows.len().saturating_sub(total)
+    if hidden != 0 { v.text("hidden","${hidden} hidden",hint) }
+    let help = if o.invalid { "Inconsistent inventory. Waiting for an update." }
+        else if o.legacy { "Default output unavailable with this version of LinX." }
+        else if s.map.monitor.limited { "Incomplete inventory. Controls unavailable." }
+        else if s.paused { "Resume the mixer to change outputs." }
+        else if o.editing && !read { "Hiding an output keeps its audio routes in place." }
+        else if s.map.local_playback() { "Everything plays here, assigned apps included. BEACN Studio restores each app to its Link channel." }
+        else { "Choose a device to play everything on this PC. Your Link channels are saved." }
+    v.text_box("info",help,.Fill,.Hug,hint)
+    if total == 0 { v.text("none",if hidden == 0 { "No sound outputs available" } else { "All outputs hidden" },hint) }
+    v.col("list",ui.Box { gap: 1.0 }) { mut v =>
+        for i in o.first..end {
+            let row = o.rows[o.visible[i]]
+            let disabled = !s.output_enabled() || !o.actionable(row)
+            let mark = v.style(ui.Style { radius: 4.0,border: .Some(plasma.ink(if row.current { p.accent } else { p.border })),
+                border_w: 1.0,bg: .Some(if row.current { plasma.ink(p.accent) } else { ui.Color.clear() }) })
+            let bg = fill(mut v,if s.light { p.surface } else { 0x1d2023 })
+            let name = if row.id == STUDIO { "BEACN Studio (LinX)" } else { o.label(row) }
+            let action = if row.current { "In use" } else if row.id >= UNIDENTIFIED { "Unavailable" }
+                else if o.editing && row.hidden { if read { "Hidden" } else { "Show" } }
+                else if o.editing && !read { "Hide" } else if !row.ready { "Unavailable" } else { "" }
+            let face = v.style(ui.Style { font: ui.Font.sized(13.0,ui.FACE_MEDIUM),pad: ui.Insets.xy(0.0,9.0),
+                bg: .Some(ui.Color.clear()),
+                color: .Some(plasma.ink(if row.current || !disabled { p.text } else { p.muted })),
+                hover_bg: .Some(plasma.ink(if disabled { p.surface } else { p.hover })),pressed_border: .Some(plasma.ink(p.focus)) })
+            v.row_at("output",row.id,ui.Box { h: .Fixed(37.0),pad: ui.Insets.xy(12.0,0.0),align: .Center,style: bg,gap: 8.0 }) { mut v =>
+                v.rect("dot",ui.Box { w: .Fixed(8.0),h: .Fixed(8.0),style: mark })
+                v.decorative()
+                v.button_box("action",name,.Fill,.Fill,face,.Output(.Choose(row.id,o.version)))
+                v.describe(if disabled { ui.DISABLED } else { 0u8 },action)
+                if action != "" { v.text("state",action,hint) }
+            }
+        }
+    }
+    if total > OUTPUT_WINDOW {
+        v.on_input(|move e| match e.kind {
+            .Wheel { dy, .. } => if dy != 0.0 { .Send(Msg.Output(.Scroll(dy < 0.0,false))) } else { .Pass }
+            _ => .Pass
+        })
+        v.row("pages",ui.Box { h: .Fixed(28.0),align: .Center,gap: 6.0 }) { mut v =>
+            v.text("count","${o.first+1}–${end} of ${total}",hint)
+            v.space()
+            plasma.button_with(mut v,"prev","Previous",plasma.ButtonSpec { disabled: o.first == 0,..small },p,.Output(.Scroll(true,true)))
+            plasma.button_with(mut v,"next","Next",plasma.ButtonSpec { disabled: end == total,..small },p,.Output(.Scroll(false,true)))
+        }
+    }
+    if read { v.text("mode","Read only · Change sound output in LinX.",hint) }
+    else if s.map.notice.text != "" { v.text_box("feedback",s.map.notice.text,.Fill,.Hug,hint); v.describe_live_polite() }
+}

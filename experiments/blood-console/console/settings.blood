@@ -1,0 +1,58 @@
+namespace console
+
+// LXS1. Echo one snapshot with a single action, never a filename, command
+// line or update URL. The graphical primary owns persistence and shutdown.
+const CONNECT_START: u8 = 1
+const LOGIN_START: u8 = 2
+const LOGIN_HIDDEN: u8 = 3
+const AUTO_CHECK: u8 = 4
+const CHECK_NOW: u8 = 5
+const QUIT_APP: u8 = 6
+
+@derive(Copy)
+struct Settings {
+    seq: u64 = 0
+    flags: u8 = 0
+    phase: u8 = 0
+    result: u8 = 0
+    action: u8 = 0
+    sent: u64 = 0
+    failed: bool = false
+}
+
+fn Settings.checked(p: Settings, action: u8) -> bool {
+    let bit = match action { 1 => 1u8,2 => 2u8,3 => 4u8,4 => 8u8,_ => 0u8 }
+    (p.flags&bit) != 0
+}
+
+fn Settings.enabled(p: Settings, action: u8) -> bool {
+    p.seq != 0 && (p.flags&16) != 0 && p.action == 0 && action >= 1 && action <= QUIT_APP &&
+        (action != LOGIN_HIDDEN || p.checked(LOGIN_START)) &&
+        (action != CHECK_NOW || (p.phase != 1 && p.phase != 5))
+}
+
+fn Settings.queue(mut p: Settings, action: u8, seq: u64) {
+    if !p.enabled(action) || seq != p.seq { return }
+    p.action = action
+    p.failed = false
+}
+
+fn Settings.packet(p: Settings) -> [u8;16] {
+    let b = [0u8;16]
+    std.bytes.store_u32_le_slice(mut b,0,0x3153584c)
+    b[4] = p.action
+    b[5] = p.flags
+    b[6] = p.phase
+    b[7] = p.result
+    std.bytes.store_u64_le_slice(mut b,8,p.seq)
+    b
+}
+
+fn Settings.accept(mut p: Settings, b: [u8], desktop: bool) -> bool {
+    if b.len != 16 || std.bytes.load_u32_le(b,0) != 0x3153584c || b[4] != 0 ||
+        b[5] >= 32 || ((b[5]&16) != 0 && !desktop) || (b[5]&6) == 4 || b[6] > 5 || b[7] > 1 { return false }
+    let seq = std.bytes.load_u64_le(b,8)
+    if seq <= p.seq { return false }
+    p = Settings { seq,flags: b[5],phase: b[6],result: b[7] }
+    true
+}

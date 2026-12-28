@@ -28,7 +28,7 @@ def parser():
     p.add_argument("--default", required=True, help="absolute path to default backend executable")
     p.add_argument("--patched", required=True, help="absolute path to Fast backend executable")
     p.add_argument("--scene", choices=SCENES, default="map-active")
-    p.add_argument("--apps", type=int, choices=range(16, 65), default=32)
+    p.add_argument("--apps", type=int, choices=(4, *range(16, 65)), default=32)
     p.add_argument("--seconds", type=int, default=20)
     p.add_argument("--output", help="result JSON path (default: private session results)")
     p.add_argument("--inside-session", action="store_true", help=argparse.SUPPRESS)
@@ -117,8 +117,12 @@ def run_one(label, binary, args, root):
     if result_line is None:
         raise RuntimeError(f"{label} emitted no BENCH_RESULT; see {log}")
     result = json.loads(result_line)
-    if result.get("apps") != args.apps or result.get("outputs") != 6 or result.get("phase") != "Running":
+    outputs = 2 if args.apps == 4 else 6
+    if result.get("apps") != args.apps or result.get("outputs") != outputs or result.get("phase") != "Running":
         raise RuntimeError(f"{label} fixture correctness check failed: {result}")
+    if args.apps == 4 and args.scene in ("map-idle", "map-active", "drag"):
+        if not result.get("fixed_full_map") or result.get("light") is not False:
+            raise RuntimeError(f"{label} skipped full map drawing: {result}")
     if args.scene == "list-scroll" and not result.get("scroll_reversed"):
         raise RuntimeError(f"{label} did not complete forward and reverse real picker scrolling: {result}")
     if args.scene in ("map-active", "drag") and not result.get("map_renders", 0):
@@ -137,6 +141,8 @@ def run_one(label, binary, args, root):
 
 def main():
     args = parser().parse_args()
+    if args.scene == "list-scroll" and args.apps == 4:
+        raise SystemExit("--scene list-scroll requires at least 16 apps")
     if args.seconds < 5 or args.seconds > 600:
         raise SystemExit("--seconds must be in 5..600")
     for name in ("default", "patched"):

@@ -1,0 +1,209 @@
+namespace console
+
+@derive(Copy)
+pub enum WindowAction { Idle, Minimize, Close }
+
+pub enum Msg {
+    Gain(u64,f32,u64), Mute(u64,u64), Reset, Pause, Session(u8,u64), Theme, Accent, Map(MapMsg)
+    MapLevel(plasma.DragInput,ui.Size,u64,u64)
+    Apps(AppAction), Filter(ui.FieldChange), Output(OutputAction)
+    UseStudio(u64,u64), MixerOptions, Returns, SetLight(bool), SetAccent(u8)
+    Window(WindowAction), Setting(u8,u64), OpenSettings
+}
+
+pub struct State {
+    map: SoundMap = SoundMap {}
+    picker: AppPicker = AppPicker {}
+    output: OutputMenu = OutputMenu {}
+    gain: [f32;4] = [-6.0,-14.0,-9.0,-21.0]
+    muted: [bool;4] = [false;4]
+    paused: bool = false
+    map_failed: bool = false
+    mixer_options: bool = false
+    settings: Settings = Settings {}
+    panel: PanelFade = PanelFade {}
+    window_action: WindowAction = .Idle
+    show_returns: bool = false
+    light: bool = false
+    sends: [meters.Meter;4] = [meters.Meter {};4]
+    returns: [meters.Meter;4] = [meters.Meter {};4]
+}
+
+pub fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if s.panel.kind != 0 && s.panel.kind == s.visible_panel() && !(msg is .Map(.Toggle)) {
+        let dismiss = (s.mixer_options && msg is .MixerOptions) || (s.output.open && msg is .Output(.Close)) ||
+            (s.picker.open && msg is .Apps(.Close))
+        if dismiss { s.panel.closing = true; return move cmds }
+        if s.panel.closing {
+            if (s.output.open && msg is .Output(.Open)) || (s.picker.open && msg is .Apps(.Open)) ||
+               (s.mixer_options && msg is .OpenSettings) { s.panel.closing = false }
+            return move cmds
+        }
+    }
+    if msg is .OpenSettings {
+        if !s.mixer_options { return on(mut s,.MixerOptions,move cmds) }
+        return move cmds
+    }
+    if msg is .MixerOptions && !s.map.open && !s.output.open && !s.picker.open {
+        if s.mixer_options { cmds.focus(desktop_root().child("header").child("options").child("action")) }
+        else { cmds.focus(ui.key("desktop").child("sheet").child("offset").child("panel").child("header").child("close")) }
+    }
+    if msg is .Output(action) { s.output_focus(action,mut cmds) }
+    if msg is .Apps(action) { s.app_focus(action,mut cmds) }
+    if msg is .Map(.Step(_)) && s.map.open && !s.map.read_only() {
+        cmds.focus(ui.key("map").child("plane"))
+    }
+    s.apply(move msg)
+    move cmds
+}
+
+fn label(db: f32) -> str {
+    if db <= -60.0 { "Silent" } else { "${db.to_i32()} dB" }
+}
+
+fn linear(db: f32) -> f32 {
+    if db <= -60.0 { 0.0 } else { 10.0f32.pow(db/20.0) }
+}
+
+fn State.apply(mut s: State, move msg: Msg) {
+    if msg is .Window(action) {
+        if s.map.monitor.enabled && !s.map.open && !s.map.overlay && !s.mixer_options && !s.output.open &&
+            !(s.window_action is .Close) { s.window_action = action }
+        return
+    }
+    if s.mixer_options {
+        match msg {
+            .Setting(action,seq) => if s.map.trial.guarded && s.map.monitor.desktop { s.settings.queue(action,seq) }
+            .SetLight(light) => s.light = light
+            .SetAccent(n) => if n < 5 { s.map.accent = n }
+            .MixerOptions => s.mixer_options = false
+            .Map(.Toggle) => { s.mixer_options = false; s.map.apply(.Toggle) }
+            _ => {}
+        }
+        return
+    }
+    if msg is .Output(action) { s.output_action(action); return }
+    if s.output.open && msg is .Map(.Toggle) { s.output_action(.Close) }
+    if s.output.open && !(msg is .Theme) { return }
+    if msg is .Apps(action) { s.app_action(action); return }
+    if msg is .Filter(change) {
+        if s.picker.open && s.picker.editor.apply_change(change) is .Changed {
+            s.picker.filter(true)
+        }
+        return
+    }
+    if s.picker.open && msg is .Map(.Toggle) { s.app_action(.Close) }
+    if s.picker.open && !(msg is .Theme) { return }
+    if msg is .MapLevel(event,size,revision,page) {
+        if !s.paused && revision == s.map.monitor.revision && page == s.map.monitor.page &&
+            (event.kind is .Middle || event.kind is .Wheel(_)) {
+            s.map.apply(.Pointer(event,size))
+        }
+        return
+    }
+    match msg {
+        .MixerOptions => if (s.map.monitor.enabled || s.map.local_playback()) && !s.map.open && !s.map.overlay { s.mixer_options = true }
+        .SetAccent(_) | .SetLight(_) | .Setting(_,_) | .OpenSettings => {}
+        .Returns => if s.map.local_playback() && !s.map.open { s.show_returns = !s.show_returns }
+        .UseStudio(device,revision) => s.use_studio(device,revision)
+        .Apps(_) | .Filter(_) | .Output(_) | .MapLevel(_,_,_,_) | .Window(_) => {}
+        .Map(action) => s.map.apply(action)
+        .Session(phase,revision) => if !s.map.open { s.map.change_session(phase,revision) }
+        .Pause => if !s.map.monitor.enabled {
+            s.paused = !s.paused
+            s.sends = [meters.Meter {};4]
+            s.returns = [meters.Meter {};4]
+        }
+        .Theme => s.light = !s.light
+        .Accent => s.map.accent = (s.map.accent+1)%5
+        .Reset => if !s.paused && !s.map.monitor.enabled && !s.map.local_playback() { s.gain = State {}.gain }
+        .Gain(id,n,revision) => s.change_level(id,revision,.Some(n))
+        .Mute(id,revision) => s.change_level(id,revision,.None)
+    }
+}
+
+// Synthetic linear envelopes only. No PCM, device or transport is involved.
+priv fn sample(t: f32, gain: f32) -> meters.Reading {
+    let a = 0.52+0.34*(t*3.1).sin()+0.13*(t*14.0).sin()
+    let b = 0.52+0.30*(t*3.1+0.5).sin()+0.15*(t*10.0).cos()
+    let left = a*gain
+    let right = b*gain
+    meters.Reading { present: 1, peak: [left,right], rms: [left*0.62,right*0.55] }
+}
+
+const PERIOD: u64 = 33_000_000
+@derive(Copy)
+pub struct Clock { due: u64 = 0, tick: u64 = 0, effects_due: u64 = 0 }
+
+fn Clock.advance(mut clock: Clock, mut s: State, now: u64) -> bool {
+    clock.effects_due = 0
+    if s.picker.open || s.output.open { clock.due = 0; return false }
+    let changed = false
+    if s.map.open {
+        changed = s.map.settle(now)
+        if s.map.notice.advance(now) { changed = true }
+        clock.effects_due = earlier(s.map.motion.due,s.map.notice.until_ns)
+    }
+    let sampled = clock.sample_levels(mut s,now)
+    changed || sampled
+}
+
+priv fn earlier(a: u64, b: u64) -> u64 {
+    if a == 0 || (b != 0 && b < a) { b } else { a }
+}
+
+priv fn Clock.sample_levels(mut clock: Clock, mut s: State, now: u64) -> bool {
+    if s.map.monitor.enabled { clock.due = 0; return false }
+    let playing = if s.map.open { s.playing() } else { 0u64 }
+    if s.paused || (s.map.open && (s.map.reduced || !s.map.flowing(playing))) {
+        clock.due = 0
+        let clear = s.map.flow.playing != 0
+        if clear { s.map.flow = Flow {} }
+        return clear
+    }
+    if now < clock.due { return false }
+    if clock.due == 0 { clock.due = now }
+    let steps = 1+(now-clock.due)/PERIOD
+    clock.due += steps*PERIOD
+    clock.tick += steps
+    // Mix synthetic envelopes by the map's current assignments. Returns
+    // remain independent even with every app playing on a local device.
+    let mix = [meters.Reading { present: 1,peak: [0.0;2],rms: [0.0;2] };4]
+    for i in 0..4u64 {
+        let route = s.map.routes.output[i]
+        if route < 1 || route > 4 || s.map.muted[i] || (s.map.live & APPS[i]) == 0 { continue }
+        let t = clock.tick.to_f32()*0.033+i.to_f32()*1.35
+        let app = sample(t,s.map.volume[i].to_f32()/100.0)
+        for side in 0..2u64 { mix[route-1].peak[side] += app.peak[side] }
+    }
+    for i in 0..4u64 {
+        let t = clock.tick.to_f32()*0.033+i.to_f32()*1.35
+        let gain = if s.muted[i] { 0.0f32 } else { linear(s.gain[i]) }
+        for side in 0..2u64 {
+            mix[i].peak[side] *= gain
+            mix[i].rms[side] = mix[i].peak[side]*0.62
+        }
+        if !s.map.open {
+            let _ = meters.update(mut s.sends[i],mix[i],now)
+            let _ = meters.update(mut s.returns[i],sample(t*0.7+2.0,0.32),now)
+        }
+    }
+    if s.map.open { s.map.follow(mix,playing,steps.to_f32()) }
+    true
+}
+
+fn Clock.wait_ms(clock: Clock, now: u64) -> u64 {
+    let due = earlier(clock.due,clock.effects_due)
+    if due == 0 { return 2000 }
+    let wake = ui.Wakeup.At { deadline_ns: due }
+    wake.wait_ms(now,2000)
+}
+
+// The staged Linux host accepts poll's longest positive timeout for a
+// settled offline mixer. Input, repaint and window close wake it normally.
+const IDLE_POLL_MS: u64 = 2147483647
+
+fn Clock.mixer_wait_ms(clock: Clock, now: u64, s: State, pending: bool) -> u64 {
+    if s.paused && !s.map.monitor.enabled && !pending && clock.due == 0 && clock.effects_due == 0 { return IDLE_POLL_MS }
+    clock.wait_ms(now)
+}

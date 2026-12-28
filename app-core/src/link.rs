@@ -7,6 +7,10 @@ use beacn_link_protocol::{
     metering::Mailbox,
 };
 pub use beacn_link_protocol::link_engine::Target;
+#[cfg(feature = "blood-monitor")]
+mod monitor;
+#[cfg(feature = "blood-monitor")]
+pub mod map;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -33,7 +37,7 @@ pub struct LinkApp {
     pub channel: u8,
     /// Channel LinX re-applies to this app's new streams.
     pub remembered: Option<u8>,
-    /// Placement overriding the remembered channel (a device on this PC).
+    /// Placement overriding the default, including a Link send while playing locally.
     pub pinned: Option<Target>,
     pub running: bool,
     pub streams: usize,
@@ -44,6 +48,18 @@ pub struct LinkApp {
     /// Its own volume in thousandths (1000 = 100%), when known.
     pub volume: Option<u16>,
     pub mute: bool,
+}
+
+impl LinkApp {
+    /// A saved assignment may outlive the stream or differ from its current
+    /// route. Only a running stream on the observed send can light that cable.
+    pub fn playing_on(&self, channel: u8) -> bool {
+        (1..=CHANNELS).contains(&channel)
+            && self.channel == channel
+            && self.running
+            && !self.mute
+            && self.volume != Some(0)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -62,6 +78,17 @@ pub enum Phase {
 #[derive(Clone, Default)]
 pub struct LinkView {
     pub phase: Phase,
+    /// One lifetime of LinkService. A new PipeWire connection may reuse
+    /// both the node ID and object serial of the previous graph.
+    #[cfg(feature = "blood-monitor")]
+    pub(crate) graph_epoch: u64,
+    /// Immutable identity table paired with this exact published view.
+    #[cfg(feature = "blood-monitor")]
+    pub(crate) map: Arc<map::Inventory>,
+    /// Kept inside the worker and its companion. Only a receipt can
+    /// grant an undo ID to Blood. Display updates can revoke it.
+    #[cfg(feature = "blood-control")]
+    pub(crate) guarded_undo: Option<u64>,
     pub auto_connect: bool,
     /// A Studio is connected to this PC.
     pub studio: bool,
@@ -90,7 +117,7 @@ pub struct LinkView {
     /// The desktop's current default output (node.name); LinX's channels
     /// all count as the one LinX entry.
     pub default_output: Option<String>,
-    /// Sound plays on a device on this PC; LinX channels are not in use.
+    /// The desktop default is local. Individual apps can still use Link sends.
     pub local_output: bool,
     /// The default desktop output's own volume (0..1 linear) and mute.
     pub output_volume: Option<f32>,
@@ -102,28 +129,52 @@ pub struct OutputChoice {
     /// node.name, what the default refers to.
     pub name: String,
     pub description: String,
+    /// PipeWire node and object.serial, never sent to the Blood viewer.
+    /// The grouped LinX entry has no individual output instance.
+    #[cfg(feature = "blood-monitor")]
+    pub(crate) object: Option<(u32, u64)>,
 }
 
 #[cfg(feature = "perf-harness")]
 pub fn synthetic_fixture(app_count: usize, active: bool) -> LinkView {
-    let apps = (0..app_count.clamp(16, 64)).map(|i| LinkApp {
-        key: format!("benchmark-app-{i:02}"),
-        name: format!("Benchmark Application {i:02}"),
-        channel: (i % 5) as u8,
-        remembered: Some((i % 4 + 1) as u8),
-        pinned: None,
-        running: active,
-        streams: if active { 1 } else { 0 },
-        icon: "applications-multimedia".into(),
-        binary: format!("benchmark-app-{i:02}"),
-        volume: Some(1000),
-        mute: false,
+    // Match the Blood demo's visible map inventory before assigning row IDs.
+    // The larger picker workloads retain their six outputs and unlinked rows.
+    let compact = app_count == 4;
+    let count = if compact { 4 } else { app_count.clamp(16, 64) };
+    let rows = [("Firefox", 800), ("Spotify", 650), ("Discord", 750), ("Steam", 900)];
+    let apps = (0..count).map(|i| {
+        let key = format!("benchmark-app-{i:02}");
+        let home = (i % 4 + 1) as u8;
+        let (name, icon, binary, volume) = if compact {
+            let (name, volume) = rows[i];
+            let icon = name.to_ascii_lowercase();
+            (name.to_owned(), icon.clone(), icon, volume)
+        } else {
+            (format!("Benchmark Application {i:02}"), "applications-multimedia".into(), key.clone(), 1000)
+        };
+        LinkApp {
+            key, name, icon, binary,
+            channel: if compact { home } else { (i % 5) as u8 },
+            remembered: Some(home),
+            pinned: None,
+            running: active,
+            streams: if active { 1 } else { 0 },
+            volume: Some(volume),
+            mute: false,
+        }
     }).collect();
-    let outputs = (0..6).map(|i| OutputChoice {
+    let output_count = if compact { 2 } else { 6 };
+    let outputs = (0..output_count).map(|i| OutputChoice {
         name: format!("benchmark-output-{i}"),
-        description: format!("Benchmark output {}", i + 1),
+        description: if compact {
+            ["Speakers", "Headset"][i as usize].to_owned()
+        } else {
+            format!("Benchmark output {}", i + 1)
+        },
+        #[cfg(feature = "blood-monitor")]
+        object: Some((i, u64::from(i) + 1)),
     }).collect();
-    LinkView {
+    let view = LinkView {
         phase: Phase::Running,
         auto_connect: false,
         studio: true,
@@ -133,7 +184,30 @@ pub fn synthetic_fixture(app_count: usize, active: bool) -> LinkView {
         outputs,
         default_output: Some("benchmark-output-0".into()),
         ..Default::default()
-    }
+    };
+    #[cfg(feature = "blood-monitor")]
+    let view = {
+        let map = view.map.updated(&view, 0, view.apps.iter().enumerate().map(|(i, app)| {
+            (app.key.as_str(), vec![(i as u32, i as u64 + 1)])
+        }));
+        LinkView { map: Arc::new(map), ..view }
+    };
+    view
+}
+
+/// A full desktop mixer also needs the grouped Studio output. As in
+/// the native inventory, it has no individual device object or map ID.
+#[cfg(all(feature = "perf-harness", feature = "blood-control"))]
+pub fn synthetic_studio_fixture(active: bool) -> LinkView {
+    let mut view = synthetic_fixture(4, active);
+    let name = "linx_link_in_1".to_owned();
+    view.default_output = Some(name.clone());
+    view.outputs.push(OutputChoice {
+        name,
+        description: LINX_OUTPUT.into(),
+        object: None,
+    });
+    view
 }
 
 impl LinkView {
@@ -157,6 +231,17 @@ impl LinkView {
 
 #[derive(Clone, Debug)]
 pub enum LinkCommand {
+    /// Read-only preflight. A positive result is a count, never an apply permit.
+    #[cfg(feature = "blood-monitor")]
+    CheckMap(Box<map::DropCheck>, SyncSender<Result<usize, map::Rejection>>),
+    /// Compare a captured move with the graph without applying it.
+    #[cfg(feature = "blood-monitor")]
+    ObserveMap(Box<map::DropCheck>, SyncSender<Result<map::RouteObservation, map::Rejection>>),
+    #[cfg(feature = "guarded-map")]
+    GuardedMap(map::guarded::Request),
+    /// Only the in-memory worker accepts these requests.
+    #[cfg(all(feature = "blood-monitor", feature = "perf-harness"))]
+    TrialMap(Box<map::trial::Request>),
     Connect,
     Pause,
     /// Assign an application key to Link In 1..4, or 0 for desktop output.
@@ -381,11 +466,34 @@ impl HiddenOutputs {
         let path = self.path.as_ref().ok_or("No LinX settings directory.")?;
         save_atomic(path, "hidden-outputs", format_hidden(hidden).as_bytes())
     }
+
+    /// Publish the new menu only after the settings file has been replaced.
+    pub fn set_hidden(
+        &self,
+        current: &mut BTreeSet<String>,
+        name: &str,
+        hide: bool,
+    ) -> Result<(), String> {
+        let next = changed_hidden(current, name, hide);
+        self.save(&next)?;
+        *current = next;
+        Ok(())
+    }
+}
+
+fn changed_hidden(current: &BTreeSet<String>, name: &str, hide: bool) -> BTreeSet<String> {
+    let mut next = current.clone();
+    if hide {
+        next.insert(name.to_owned());
+    } else {
+        next.remove(name);
+    }
+    next
 }
 pub fn format_hidden(hidden: &std::collections::BTreeSet<String>) -> String {
     let mut out = String::from("linx-hidden-outputs=1\n");
     for name in hidden {
-        out.extend(name.bytes().map(|b| format!("{b:02x}")));
+        out.push_str(&hex(name));
         out.push('\n');
     }
     out
@@ -395,24 +503,22 @@ pub fn parse_hidden(text: &str) -> std::collections::BTreeSet<String> {
     if lines.next() != Some("linx-hidden-outputs=1") {
         return Default::default();
     }
-    lines
-        .filter_map(|hex| {
-            if hex.is_empty() || hex.len() % 2 != 0 {
-                return None;
-            }
-            let bytes = (0..hex.len())
-                .step_by(2)
-                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
-                .collect::<Option<Vec<_>>>()?;
-            String::from_utf8(bytes).ok()
-        })
-        .collect()
+    lines.filter_map(unhex).collect()
 }
 
 const TICK: Duration = Duration::from_millis(500);
 const RETRY: Duration = Duration::from_secs(2);
 
+#[cfg(feature = "blood-monitor")]
+enum FeedOwner {
+    Reader(mpsc::Sender<BTreeSet<String>>),
+    #[cfg(feature = "blood-control")]
+    Control { outputs: map::guarded::OutputOwner, shortcut: map::guarded::Shortcut },
+}
+
 pub struct LinkWorker {
+    #[cfg(feature = "blood-monitor")]
+    monitor: Option<(JoinHandle<()>, FeedOwner)>,
     tx: SyncSender<LinkCommand>,
     latest: Arc<Mutex<Arc<LinkView>>>,
     stop: Arc<AtomicBool>,
@@ -427,6 +533,8 @@ impl LinkWorker {
         let ending = stop.clone();
         let thread = thread::spawn(move || run(rx, view, ending));
         Self {
+            #[cfg(feature = "blood-monitor")]
+            monitor: None,
             tx,
             latest,
             stop,
@@ -443,7 +551,11 @@ impl LinkWorker {
         let view = latest.clone();
         let ending = stop.clone();
         let thread = thread::spawn(move || synthetic_run(rx, view, ending));
-        Self { tx, latest, stop, thread: Some(thread) }
+        Self {
+            #[cfg(feature = "blood-monitor")]
+            monitor: None,
+            tx, latest, stop, thread: Some(thread)
+        }
     }
     pub fn view(&self) -> LinkView {
         self.latest.lock().map(|v| (**v).clone()).unwrap_or_default()
@@ -462,8 +574,45 @@ impl LinkWorker {
     /// Joins the worker; LinX's channels are released before this returns.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        #[cfg(feature = "blood-monitor")]
+        if let Some((monitor, _)) = self.monitor.take() {
+            let _ = monitor.join();
+        }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(feature = "perf-harness")]
+impl LinkView {
+    // Shared by the standalone GPUI fixture and the isolated Blood trial.
+    // No LinkService, device or configuration access.
+    fn set_fixture_level(&mut self, edit: LinkCommand) {
+        match edit {
+            LinkCommand::Level { channel, volume, mute } => {
+                if let Some(level) = channel.checked_sub(1).and_then(|i| self.levels.get_mut(i as usize)) {
+                    if let Some(volume) = volume { level.volume = volume; level.known = true; }
+                    if let Some(mute) = mute { level.mute = mute; level.known = true; }
+                }
+            }
+            LinkCommand::OutputLevel { name, volume, mute } => {
+                if self.default_output.as_deref() == Some(name.as_str()) {
+                    if let Some(volume) = volume {
+                        self.output_volume = Some(volume.clamp(0.0, 1.0));
+                    }
+                    if let Some(mute) = mute {
+                        self.output_mute = mute;
+                    }
+                }
+            }
+            LinkCommand::AppLevel { key, volume, mute } => {
+                if let Some(app) = self.apps.iter_mut().find(|app| app.key == key) {
+                    if let Some(volume) = volume { app.volume = Some((volume.clamp(0.0, 1.5) * 1000.0).round() as u16); }
+                    if let Some(mute) = mute { app.mute = mute; }
+                }
+            }
+            _ => unreachable!("fixture level command"),
         }
     }
 }
@@ -474,11 +623,42 @@ fn synthetic_run(
     latest: Arc<Mutex<Arc<LinkView>>>,
     ending: Arc<AtomicBool>,
 ) {
+    #[cfg(feature = "blood-monitor")]
+    let mut trial = map::trial::Session::default();
     while !ending.load(Ordering::Acquire) {
         let Ok(command) = rx.recv_timeout(Duration::from_millis(100)) else { continue };
         let Ok(shared) = latest.lock() else { continue };
         let mut view = (**shared).clone();
         match command {
+            #[cfg(feature = "guarded-map")]
+            LinkCommand::GuardedMap(request) => {
+                request.reply(map::guarded::Status::Rejected(map::Rejection::Unavailable), None);
+                continue;
+            }
+            #[cfg(feature = "blood-monitor")]
+            LinkCommand::TrialMap(request) => {
+                let receipt = trial.execute(&request, &mut view, Instant::now());
+                drop(shared);
+                if let Ok(mut shared) = latest.lock() {
+                    *shared = Arc::new(view);
+                    request.respond(receipt);
+                }
+                continue;
+            }
+            #[cfg(feature = "blood-monitor")]
+            LinkCommand::CheckMap(_, reply) => {
+                // The UI benchmark has no PipeWire graph to verify.
+                let _ = reply.try_send(Err(map::Rejection::Unavailable));
+                continue;
+            }
+            #[cfg(feature = "blood-monitor")]
+            LinkCommand::ObserveMap(_, reply) => {
+                let _ = reply.try_send(Err(map::Rejection::Unavailable));
+                continue;
+            }
+            edit @ (LinkCommand::Level { .. } | LinkCommand::OutputLevel { .. } | LinkCommand::AppLevel { .. }) => {
+                view.set_fixture_level(edit);
+            }
             LinkCommand::Connect => { view.phase = Phase::Running; view.message = None; }
             LinkCommand::Pause => { view.phase = Phase::Paused; }
             LinkCommand::Assign(key, channel) => {
@@ -489,25 +669,9 @@ fn synthetic_run(
             }
             LinkCommand::AutoConnect(value) => view.auto_connect = value,
             LinkCommand::DefaultOutput(name) => view.default_output = Some(name),
-            LinkCommand::OutputLevel { name, volume, mute } => {
-                if view.default_output.as_deref() == Some(name.as_str()) {
-                    if let Some(volume) = volume {
-                        view.output_volume = Some(volume.clamp(0.0, 1.0));
-                    }
-                    if let Some(mute) = mute {
-                        view.output_mute = mute;
-                    }
-                }
-            }
             LinkCommand::Place(key, target) => {
                 if let Some(app) = view.apps.iter_mut().find(|app| app.key == key) {
                     app.pinned = target;
-                }
-            }
-            LinkCommand::Level { channel, volume, mute } => {
-                if let Some(level) = channel.checked_sub(1).and_then(|i| view.levels.get_mut(i as usize)) {
-                    if let Some(volume) = volume { level.volume = volume; level.known = true; }
-                    if let Some(mute) = mute { level.mute = mute; level.known = true; }
                 }
             }
             LinkCommand::PlaceAll(target) => {
@@ -515,12 +679,6 @@ fn synthetic_run(
                     app.pinned = target.clone();
                     if let Some(Target::Channel(channel)) = target { app.channel = channel; }
                     if target.is_none() { app.channel = 0; }
-                }
-            }
-            LinkCommand::AppLevel { key, volume, mute } => {
-                if let Some(app) = view.apps.iter_mut().find(|app| app.key == key) {
-                    if let Some(volume) = volume { app.volume = Some((volume.clamp(0.0, 1.5) * 1000.0) as u16); }
-                    if let Some(mute) = mute { app.mute = mute; }
                 }
             }
             LinkCommand::Restore { key, pinned, remembered } => {
@@ -540,6 +698,39 @@ fn synthetic_run(
 impl Drop for LinkWorker {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+// Keep both failures until their respective stores succeed. A later
+// success may retire our own warning, but never an unrelated command error.
+#[derive(Default)]
+struct SaveFailures {
+    channels: Option<String>,
+    placements: Option<String>,
+}
+
+impl SaveFailures {
+    fn warning(&self) -> Option<&String> {
+        self.placements.as_ref().or(self.channels.as_ref())
+    }
+
+    fn update(
+        &mut self,
+        message: &mut Option<String>,
+        channels: Option<Result<(), String>>,
+        placements: Option<Result<(), String>>,
+    ) {
+        let showing = message.is_some() && message.as_ref() == self.warning();
+        let failed = matches!(channels, Some(Err(_))) || matches!(placements, Some(Err(_)));
+        if let Some(result) = channels {
+            self.channels = result.err().map(|e| format!("Could not save channel choices: {e}"));
+        }
+        if let Some(result) = placements {
+            self.placements = result.err().map(|e| format!("Could not save placements: {e}"));
+        }
+        if showing || failed {
+            *message = self.warning().cloned();
+        }
     }
 }
 
@@ -566,20 +757,83 @@ fn run(rx: mpsc::Receiver<LinkCommand>, latest: Arc<Mutex<Arc<LinkView>>>, endin
     }
     let mut retry_at = Instant::now();
     let mut next_tick = Instant::now();
+    #[cfg(feature = "guarded-map")]
+    let mut routes = map::guarded::Session::default();
+    // Keep unsaved state across ticks. A later move cannot claim success
+    // just because an earlier failed save left the in-memory copy current.
+    let mut unsaved = SaveFailures::default();
     let publish = |view: &LinkView| {
-        if let Ok(mut latest) = latest.lock() {
-            *latest = Arc::new(view.clone());
-        }
+        let mut latest = latest.lock().ok()?;
+        let published = Arc::new(view.clone());
+        *latest = published.clone();
+        Some(published)
     };
     while !ending.load(Ordering::Acquire) {
-        match rx.recv_timeout(next_tick.saturating_duration_since(Instant::now())) {
+        let wait = next_tick.saturating_duration_since(Instant::now());
+        #[cfg(feature = "guarded-map")]
+        let wait = routes.delay(wait);
+        let received = rx.recv_timeout(wait);
+        // Validate the desktop request before it can interrupt routing.
+        // Reuse the native commands and report only the published outcome.
+        #[cfg(feature = "blood-control")]
+        let (received, desktop) = match received {
+            Ok(LinkCommand::GuardedMap(request)) if request.is_desktop() => {
+                match routes.desktop_command(&request, &view) {
+                    Some(command) => (Ok(command), Some(request)),
+                    None => (Err(mpsc::RecvTimeoutError::Timeout), None),
+                }
+            }
+            other => (other, None),
+        };
+        #[cfg(feature = "guarded-map")]
+        if matches!(&received, Ok(LinkCommand::Pause | LinkCommand::Assign(..) |
+            LinkCommand::DefaultOutput(_) | LinkCommand::Place(..) |
+            LinkCommand::PlaceAll(_) | LinkCommand::Restore { .. })) {
+            routes.interrupt(service.as_mut());
+        }
+        #[cfg(feature = "blood-control")]
+        if matches!(&received, Ok(LinkCommand::Level { .. } | LinkCommand::OutputLevel { .. } |
+            LinkCommand::AppLevel { .. })) {
+            routes.interrupt_level(service.as_mut());
+        }
+        match received {
             Ok(command) => match command {
+                #[cfg(feature = "guarded-map")]
+                LinkCommand::GuardedMap(request) => {
+                    routes.start(request, &view, service.as_mut());
+                }
+                #[cfg(all(feature = "blood-monitor", feature = "perf-harness"))]
+                LinkCommand::TrialMap(request) => {
+                    request.deny();
+                    if Instant::now() < next_tick { continue; }
+                }
+                #[cfg(feature = "blood-monitor")]
+                LinkCommand::CheckMap(check, reply) => {
+                    let result = service.as_mut()
+                        .ok_or(map::Rejection::Unavailable)
+                        .and_then(|s| check.validate(&view, s));
+                    let _ = reply.try_send(result);
+                    // A preflight must not save preferences, drive a routing
+                    // cycle early or publish a speculative view.
+                    if Instant::now() < next_tick { continue; }
+                }
+                #[cfg(feature = "blood-monitor")]
+                LinkCommand::ObserveMap(check, reply) => {
+                    let result = service.as_mut()
+                        .ok_or(map::Rejection::Unavailable)
+                        .and_then(|s| s.routing_snapshot().map_err(|_| map::Rejection::Unavailable))
+                        .and_then(|routing| check.observe(&view, &routing));
+                    let _ = reply.try_send(result);
+                    if Instant::now() < next_tick { continue; }
+                }
                 LinkCommand::Connect => {
                     want = true;
                     retry_at = Instant::now();
                     view.message = None;
                 }
                 LinkCommand::Pause => {
+                    #[cfg(feature = "guarded-map")]
+                    routes.disconnected();
                     want = false;
                     if let Some(s) = service.take() {
                         remembered = s.remembered().clone();
@@ -658,14 +912,21 @@ fn run(rx: mpsc::Receiver<LinkCommand>, latest: Arc<Mutex<Arc<LinkView>>>, endin
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        if Instant::now() < next_tick && service.is_some() {
-            // Commands were handled; refresh the view right away below.
-        } else {
+        #[cfg(feature = "guarded-map")]
+        if routes.waiting(service.as_mut()) { continue; }
+        let due = Instant::now() >= next_tick || service.is_none();
+        #[cfg(feature = "guarded-map")]
+        let due = due && !routes.publishing();
+        if due {
             next_tick = Instant::now() + TICK;
             if want && service.is_none() && Instant::now() >= retry_at {
                 match LinkService::connect(remembered.clone(), pinned.clone(), released.clone()) {
                     Ok(s) => {
                         eprintln!("LinX connected");
+                        #[cfg(feature = "blood-monitor")]
+                        {
+                            view.graph_epoch += 1;
+                        }
                         service = Some(s);
                     }
                     Err(error) => {
@@ -678,6 +939,8 @@ fn run(rx: mpsc::Receiver<LinkCommand>, latest: Arc<Mutex<Arc<LinkView>>>, endin
             } else if let Some(s) = service.as_mut() {
                 if let Err(error) = s.tick() {
                     // PipeWire went away: release and reconnect automatically.
+                    #[cfg(feature = "guarded-map")]
+                    routes.disconnected();
                     eprintln!("LinX lost PipeWire: {error}");
                     remembered = s.remembered().clone();
                     pinned = s.pinned().clone();
@@ -690,19 +953,26 @@ fn run(rx: mpsc::Receiver<LinkCommand>, latest: Arc<Mutex<Arc<LinkView>>>, endin
             }
         }
         if let Some(s) = service.as_ref() {
-            if s.remembered() != &remembered {
-                remembered = s.remembered().clone();
-                if let Err(error) = store.save(&remembered) {
-                    view.message = Some(format!("Could not save channel choices: {error}"));
-                }
+            let save_channels = s.remembered() != &remembered;
+            let save_placements = s.pinned() != &pinned || s.released() != &released;
+            #[cfg(feature = "guarded-map")]
+            let save_channels = save_channels || (unsaved.channels.is_some() && routes.confirming());
+            #[cfg(feature = "guarded-map")]
+            let save_placements = save_placements || (unsaved.placements.is_some() && routes.confirming());
+            if save_channels || save_placements {
+                let channels = save_channels.then(|| {
+                    remembered = s.remembered().clone();
+                    store.save(&remembered)
+                });
+                let devices = save_placements.then(|| {
+                    pinned = s.pinned().clone();
+                    released = s.released().clone();
+                    placements.save(&pinned, &released)
+                });
+                unsaved.update(&mut view.message, channels, devices);
             }
-            if s.pinned() != &pinned || s.released() != &released {
-                pinned = s.pinned().clone();
-                released = s.released().clone();
-                if let Err(error) = placements.save(&pinned, &released) {
-                    view.message = Some(format!("Could not save placements: {error}"));
-                }
-            }
+            #[cfg(feature = "guarded-map")]
+            routes.refresh_undo(s);
             fill(&mut view, s);
         } else {
             view.apps.clear();
@@ -723,8 +993,24 @@ fn run(rx: mpsc::Receiver<LinkCommand>, latest: Arc<Mutex<Arc<LinkView>>>, endin
             view.beacn = Beacn::default();
             view.link_out = LinkOut::default();
         }
-        publish(&view);
+        #[cfg(feature = "blood-control")]
+        {
+            view.guarded_undo = if unsaved.warning().is_some() {
+                None
+            } else {
+                routes.undo_id()
+            };
+        }
+        let _published = publish(&view);
+        #[cfg(feature = "blood-control")]
+        if let Some(request) = desktop {
+            request.desktop_published(_published.as_ref());
+        }
+        #[cfg(feature = "guarded-map")]
+        routes.published(unsaved.warning().is_none(), _published.as_ref());
     }
+    #[cfg(feature = "guarded-map")]
+    routes.disconnected();
     drop(service); // releases channels; streams return to desktop output
     view.phase = Phase::Paused;
     view.apps.clear();
@@ -733,7 +1019,7 @@ fn run(rx: mpsc::Receiver<LinkCommand>, latest: Arc<Mutex<Arc<LinkView>>>, endin
     view.last_reply = None;
     view.beacn = Beacn::default();
     view.link_out = LinkOut::default();
-    publish(&view);
+    let _ = publish(&view);
 }
 
 fn fill(view: &mut LinkView, service: &LinkService) {
@@ -760,12 +1046,16 @@ fn fill(view: &mut LinkView, service: &LinkService) {
         .map(|o| OutputChoice {
             name: o.name.clone(),
             description: o.description.clone(),
+            #[cfg(feature = "blood-monitor")]
+            object: Some((o.node, o.serial)),
         })
         .collect();
     if let Some(linx) = state.outputs.iter().find(|o| is_linx_output(&o.name)) {
         view.outputs.push(OutputChoice {
             name: linx.name.clone(),
             description: LINX_OUTPUT.into(),
+            #[cfg(feature = "blood-monitor")]
+            object: None,
         });
     }
     view.default_output = match &state.default_output {
@@ -799,6 +1089,30 @@ fn fill(view: &mut LinkView, service: &LinkService) {
             mute: a.mute,
         })
         .collect();
+    #[cfg(feature = "blood-monitor")]
+    {
+        let index = view.map.updated(
+            view,
+            state.bus.generation,
+            state.apps.iter().map(|app| {
+                let streams = app.streams.iter().map(|s| (s.node, s.serial)).collect();
+                (app.key.as_str(), streams)
+            }),
+        );
+        #[cfg(feature = "guarded-map")]
+        let index = {
+            let mut index = index;
+            index.origin.clone_from(service.map_origin());
+            #[cfg(feature = "blood-control")]
+            {
+                index.stream_levels = state.apps.iter().flat_map(|app| &app.streams)
+                    .filter_map(|s| Some(((s.node, s.serial), (s.volume?, s.mute))))
+                    .collect();
+            }
+            index
+        };
+        view.map = Arc::new(index);
+    }
     for channel in 1..=CHANNELS {
         view.meters[channel as usize - 1] = service.meter(channel);
         view.out_meters[channel as usize - 1] = service.out_meter(channel);
@@ -808,6 +1122,43 @@ fn fill(view: &mut LinkView, service: &LinkService) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "perf-harness")]
+    #[test]
+    fn compact_benchmark_matches_blood_inventory_without_shrinking_the_picker() {
+        for active in [false, true] {
+            let v = synthetic_fixture(4, active);
+            assert_eq!(v.apps.len(), 4);
+            assert_eq!(v.outputs.len(), 2);
+            assert_eq!(v.outputs[0].description, "Speakers");
+            assert_eq!(v.outputs[1].description, "Headset");
+            for (i, app) in v.apps.iter().enumerate() {
+                assert_eq!(app.name, ["Firefox", "Spotify", "Discord", "Steam"][i]);
+                assert_eq!(app.volume, Some([800, 650, 750, 900][i]));
+                assert_eq!(app.channel as usize, i + 1);
+                assert_eq!(app.remembered, Some(app.channel));
+                assert_eq!(app.running, active);
+                assert!(!app.mute);
+            }
+            let large = synthetic_fixture(32, active);
+            assert_eq!((large.apps.len(), large.outputs.len()), (32, 6));
+            assert_eq!(large.apps[0].channel, 0);
+        }
+    }
+
+    #[test]
+    fn successful_saves_retire_only_their_own_warnings() {
+        let mut unsaved = SaveFailures::default();
+        let mut message = None;
+        unsaved.update(&mut message, Some(Err("first".into())), Some(Err("second".into())));
+        assert_eq!(message.as_deref(), Some("Could not save placements: second"));
+        unsaved.update(&mut message, None, Some(Ok(())));
+        assert_eq!(message.as_deref(), Some("Could not save channel choices: first"));
+        message = Some("Device disconnected".into());
+        unsaved.update(&mut message, Some(Ok(())), None);
+        assert!(unsaved.warning().is_none());
+        assert_eq!(message.as_deref(), Some("Device disconnected"));
+    }
+
     #[test]
     fn placements_round_trip_and_ignore_bad_lines() {
         let placements = BTreeMap::from([
@@ -829,7 +1180,16 @@ mod tests {
             ["alsa_output.hdmi-stereo".to_owned(), "odd\tname".to_owned()].into();
         assert_eq!(parse_hidden(&format_hidden(&hidden)), hidden);
         assert!(parse_hidden("something-else=1\n6869").is_empty());
-        assert_eq!(parse_hidden("linx-hidden-outputs=1\nzz\n686\n6869\n").len(), 1);
+        assert_eq!(parse_hidden("linx-hidden-outputs=1\nzz\n686\naé1\n6869\n").len(), 1);
+    }
+    #[test]
+    fn visibility_save_error_keeps_the_published_menu() {
+        let store = HiddenOutputs { path: None };
+        let mut hidden = BTreeSet::from(["Headset".to_owned()]);
+        let before = hidden.clone();
+        assert!(store.set_hidden(&mut hidden, "Headset", false).is_err());
+        assert!(store.set_hidden(&mut hidden, "Speakers", true).is_err());
+        assert_eq!(hidden, before);
     }
     #[test]
     fn channel_memory_round_trips_and_ignores_bad_lines() {

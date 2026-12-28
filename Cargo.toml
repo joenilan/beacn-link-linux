@@ -11,10 +11,14 @@ license = "GPL-3.0-only"
 default = []
 native-pipewire = []
 native-test-faults = ["native-pipewire"]
+# Single-producer aggregate fixtures for the private desktop benchmark.
+synthetic-meter = []
 native-usb = []
 native-playback = ["native-pipewire", "native-usb"]
 native-desktop-target = ["native-playback"]
 link-bus = ["native-pipewire", "native-usb"]
+# Off by default. Only for isolated Sound Map transaction qualification.
+guarded-map = ["link-bus"]
 qualification-peer = []
 
 [lib]

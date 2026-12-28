@@ -84,10 +84,12 @@ struct lb_object {
   struct lb_object *next;
 };
 
-/* Current `target.object` metadata value of one stream subject. */
+/* Keep legacy target.node separate. Its presence prevents treating a missing
+ * target.object as evidence that the stream follows the desktop default. */
 struct lb_target {
   uint32_t subject;
   char value[64];
+  bool legacy, unknown, by_serial;
   struct lb_target *next;
 };
 
@@ -131,9 +133,14 @@ struct link_bus {
   struct spa_hook metadata_listener;
   uint32_t metadata_id;
   struct lb_target *targets;
+  bool targets_incomplete;
   /* The session manager's default output: the one in use and the one the
    * user chose (node.name; empty when unset). */
   char default_sink[256], configured_sink[256];
+#ifdef BCL_GUARDED_MAP
+  bool invalid_configured_sink;
+  uint64_t metadata_epoch;
+#endif
   struct lb_object *objects;
   bool broken;
   char error[256];
@@ -224,29 +231,47 @@ static void lb_json_name(const char *value, char *out, size_t size) {
 static int lb_metadata_property(void *data, uint32_t subject, const char *key,
                                 const char *type, const char *value) {
   struct link_bus *b = data;
-  (void)type;
   if (subject == PW_ID_CORE) {
     if (!key || spa_streq(key, "default.audio.sink"))
       lb_json_name(key ? value : NULL, b->default_sink, sizeof(b->default_sink));
-    if (!key || spa_streq(key, "default.configured.audio.sink"))
+    if (!key || spa_streq(key, "default.configured.audio.sink")) {
       lb_json_name(key ? value : NULL, b->configured_sink, sizeof(b->configured_sink));
+#ifdef BCL_GUARDED_MAP
+      b->invalid_configured_sink = key && value && !b->configured_sink[0];
+#endif
+    }
     return 0;
   }
   if (!key) { /* subject cleared */
     lb_targets_clear(b, subject, false);
     return 0;
   }
-  if (!spa_streq(key, "target.object")) return 0;
-  lb_targets_clear(b, subject, false);
-  if (value && strlen(value) < 64) {
-    struct lb_target *t = calloc(1, sizeof(*t));
-    if (t) {
-      t->subject = subject;
-      snprintf(t->value, sizeof(t->value), "%s", value);
-      t->next = b->targets;
-      b->targets = t;
+  bool legacy = spa_streq(key, "target.node");
+  if (!legacy && !spa_streq(key, "target.object")) return 0;
+  struct lb_target *t = b->targets;
+  while (t && t->subject != subject) t = t->next;
+  if (!t) {
+    if (!value) return 0;
+    t = calloc(1, sizeof(*t));
+    if (!t) {
+      b->targets_incomplete = true;
+      return 0;
     }
+    t->subject = subject;
+    t->next = b->targets;
+    b->targets = t;
   }
+  if (legacy) {
+    t->legacy = value != NULL;
+  } else {
+    bool fits = value && strlen(value) < sizeof(t->value);
+    t->value[0] = '\0';
+    if (fits) snprintf(t->value, sizeof(t->value), "%s", value);
+    t->by_serial = type && spa_streq(type, "Spa:Id");
+    t->unknown = value && (!fits || !*value || !type ||
+        (t->by_serial ? !lb_num(value) : !spa_streq(type, "Spa:String")));
+  }
+  if (!t->legacy && !t->unknown && !t->value[0]) lb_targets_clear(b, subject, false);
   return 0;
 }
 static const struct pw_metadata_events lb_metadata_events = {
@@ -472,6 +497,10 @@ static void lb_global(void *data, uint32_t id, uint32_t permissions,
       b->metadata = pw_registry_bind(b->registry, id, type,
                                      SPA_MIN(version, (uint32_t)PW_VERSION_METADATA), 0);
       b->metadata_id = id;
+#ifdef BCL_GUARDED_MAP
+      /* A new metadata proxy may reuse the previous global ID. */
+      if (b->metadata) b->metadata_epoch++;
+#endif
       if (b->metadata)
         pw_metadata_add_listener(b->metadata, &b->metadata_listener, &lb_metadata_events, b);
     }
@@ -569,10 +598,14 @@ static void lb_global_remove(void *data, uint32_t id) {
   if (b->metadata && id == b->metadata_id) {
     spa_hook_remove(&b->metadata_listener);
     lb_targets_clear(b, 0, true);
+    b->targets_incomplete = false;
     pw_proxy_destroy((struct pw_proxy *)b->metadata);
     b->metadata = NULL;
     b->metadata_id = 0;
     b->default_sink[0] = b->configured_sink[0] = '\0';
+#ifdef BCL_GUARDED_MAP
+    b->invalid_configured_sink = false;
+#endif
   }
   for (int i = 0; i < LB_CHANNELS; i++) {
     lb_owned_forget(&b->sinks[i], id);
@@ -1287,6 +1320,85 @@ static const char *lb_identity(struct link_bus *b, struct lb_object *node, const
   return client && client->kind == LB_CLIENT ? lb_prop(client, key) : NULL;
 }
 
+/* Optional Sound Map evidence. Resolve metadata and direct sink links under
+ * the same lock as the stream, outputs and defaults. A capture tap is not a
+ * playback destination. Unknown metadata or incomplete topology cannot
+ * establish a default route. No sync or graph maintenance from this path. */
+enum lb_evidence { LB_ABSENT = 0, LB_SINK = 1, LB_UNKNOWN = 2 };
+
+static int lb_observe_target(struct link_bus *b, struct lb_object *stream,
+                             struct lb_object **result) {
+  if (!b->metadata || b->targets_incomplete) return LB_UNKNOWN;
+  struct lb_target *t = b->targets;
+  while (t && t->subject != stream->id) t = t->next;
+  if (!t) {
+    if (lb_prop(stream, "target.object") || lb_prop(stream, "target.node")) return LB_UNKNOWN;
+    return LB_ABSENT;
+  }
+  if (t->legacy || t->unknown || !t->value[0]) return LB_UNKNOWN;
+  uint64_t serial = t->by_serial ? lb_num(t->value) : 0;
+  struct lb_object *found = NULL;
+  for (struct lb_object *o = b->objects; o; o = o->next) {
+    if (o->kind != LB_NODE) continue;
+    if (t->by_serial ? o->serial != serial : !spa_streq(lb_prop(o, PW_KEY_NODE_NAME), t->value))
+      continue;
+    if (found || !o->serial || !spa_streq(lb_prop(o, PW_KEY_MEDIA_CLASS), "Audio/Sink"))
+      return LB_UNKNOWN;
+    found = o;
+  }
+  if (!found) return LB_UNKNOWN;
+  *result = found;
+  return LB_SINK;
+}
+
+static int lb_observe_links(struct link_bus *b, struct lb_object *stream,
+                            struct lb_object **result) {
+  struct lb_object *sink = NULL;
+  uint32_t connected[SPA_AUDIO_MAX_CHANNELS];
+  size_t count = 0;
+  for (struct lb_object *l = b->objects; l; l = l->next) {
+    if (l->kind != LB_LINK || l->out_node != stream->id) continue;
+    struct lb_object *in = lb_find(b, l->in_node);
+    const char *mc = lb_prop(in, PW_KEY_MEDIA_CLASS);
+    if (spa_streq(mc, "Stream/Input/Audio")) continue;
+    if (!in || in->kind != LB_NODE || !in->serial || !spa_streq(mc, "Audio/Sink") ||
+        (sink && sink != in)) return LB_UNKNOWN;
+    struct lb_object *source = lb_find(b, l->out_port);
+    struct lb_object *dest = lb_find(b, l->in_port);
+    if (!source || source->kind != LB_PORT || source->node != stream->id ||
+        source->direction != PW_DIRECTION_OUTPUT || !dest || dest->kind != LB_PORT ||
+        dest->direction != PW_DIRECTION_INPUT || dest->node != in->id) return LB_UNKNOWN;
+    sink = in;
+    size_t i = 0;
+    while (i < count && connected[i] != l->out_port) i++;
+    if (i == count) {
+      if (count == SPA_AUDIO_MAX_CHANNELS) return LB_UNKNOWN;
+      connected[count++] = l->out_port;
+    }
+  }
+  if (!sink) return LB_ABSENT;
+  /* A single linked side of a stereo stream is still settling. */
+  for (struct lb_object *p = b->objects; p; p = p->next) {
+    if (p->kind != LB_PORT || p->node != stream->id || p->direction != PW_DIRECTION_OUTPUT)
+      continue;
+    size_t i = 0;
+    while (i < count && connected[i] != p->id) i++;
+    if (i == count) return LB_UNKNOWN;
+  }
+  *result = sink;
+  return LB_SINK;
+}
+
+static void lb_route_record(struct link_bus *b, struct lb_object *stream,
+                            char **buf, size_t *left) {
+  struct lb_object *target = NULL, *linked = NULL;
+  int metadata = lb_observe_target(b, stream, &target);
+  int links = lb_observe_links(b, stream, &linked);
+  lb_put(buf, left, "route\t%u\t%" PRIu64 "\t%d\t%u\t%" PRIu64 "\t%d\t%u\t%" PRIu64 "\n",
+         stream->id, stream->serial, metadata, target ? target->id : 0, target ? target->serial : 0,
+         links, linked ? linked->id : 0, linked ? linked->serial : 0);
+}
+
 /* Text snapshot (NUL-terminated), one record per line, tab separated:
  *   bus <healthy> <metadata> <sinks_ready> <card> <transport> <links>
  *       <generation> <hex error>
@@ -1299,10 +1411,11 @@ static const char *lb_identity(struct link_bus *b, struct lb_object *node, const
  *   default <hex default output> <hex configured default output>  (node.name)
  *   output <node> <serial> <hex node name> <hex description> <hex icon name>
  *          <hex form factor> <device id> <hex device description>  (Audio/Sink)
+ * Routing snapshots also contain one route per stream and each owned sink:
+ *   route <stream id> <serial> <target kind,id,serial> <link kind,id,serial>
+ *   owned <channel> <sink id> <serial>
  * Returns 0, -1 on failure, -2 when the buffer is too small. */
-int lb_snapshot(struct link_bus *b, char *out, size_t size) {
-  if (!b || !out || size < 64) return -1;
-  pw_thread_loop_lock(b->loop);
+static int lb_snapshot_locked(struct link_bus *b, char *out, size_t size, bool routing) {
   char *buf = out;
   size_t left = size;
   int ready = 0, links = 0;
@@ -1320,6 +1433,9 @@ int lb_snapshot(struct link_bus *b, char *out, size_t size) {
   /* Routing generation: changes when metadata or any sink is recreated, so
    * the engine re-applies remembered channels. */
   uint64_t generation = b->metadata_id;
+#ifdef BCL_GUARDED_MAP
+  generation += b->metadata_epoch << 32;
+#endif
   for (int i = 0; i < LB_CHANNELS; i++) {
     struct lb_object *sink = lb_owned_node(b, &b->sinks[i]);
     generation = generation * 1000003u + (sink ? sink->serial : 0);
@@ -1357,6 +1473,11 @@ int lb_snapshot(struct link_bus *b, char *out, size_t size) {
     bool known = x->level_known && lb_owned_node(b, x);
     lb_put(&buf, &left, "level\t%d\t%d\t%.6f\t%d\n", i + 1, known,
            known ? (double)x->volume : 0.0, known && x->mute);
+    if (routing) {
+      struct lb_object *sink = lb_owned_node(b, x);
+      if (sink && sink->serial)
+        lb_put(&buf, &left, "owned\t%d\t%u\t%" PRIu64 "\n", i + 1, sink->id, sink->serial);
+    }
   }
   for (struct lb_object *o = b->objects; o; o = o->next) {
     if (o->kind != LB_NODE || !spa_streq(lb_prop(o, PW_KEY_MEDIA_CLASS), "Stream/Output/Audio"))
@@ -1378,7 +1499,13 @@ int lb_snapshot(struct link_bus *b, char *out, size_t size) {
     lb_hex(&buf, &left, lb_identity(b, o, PW_KEY_APP_ICON_NAME));
     lb_put(&buf, &left, "\t%.6f\t%d\n", o->level_known ? (double)o->volume : -1.0,
            o->level_known && o->mute);
+    if (routing) lb_route_record(b, o, &buf, &left);
   }
+#ifdef BCL_GUARDED_MAP
+  /* An unreadable configured default is not automatic selection, even
+   * when verifying that a previous change was undone. */
+  if (routing && b->invalid_configured_sink) return -1;
+#endif
   lb_put(&buf, &left, "default\t");
   lb_hex(&buf, &left, b->default_sink);
   lb_put(&buf, &left, "\t");
@@ -1413,9 +1540,23 @@ int lb_snapshot(struct link_bus *b, char *out, size_t size) {
            o->level_known && o->mute);
     lb_put(&buf, &left, "\n");
   }
-  int result = left < 64 ? -2 : 0;
+  return left < 64 ? -2 : 0;
+}
+
+static int lb_snapshot_impl(struct link_bus *b, char *out, size_t size, bool routing) {
+  if (!b || !out || size < 64) return -1;
+  pw_thread_loop_lock(b->loop);
+  int result = lb_snapshot_locked(b, out, size, routing);
   pw_thread_loop_unlock(b->loop);
   return result;
+}
+
+int lb_snapshot(struct link_bus *b, char *out, size_t size) {
+  return lb_snapshot_impl(b, out, size, false);
+}
+
+int lb_routing_snapshot(struct link_bus *b, char *out, size_t size) {
+  return lb_snapshot_impl(b, out, size, true);
 }
 
 /* Lock held. Validate a stream subject for a metadata write. */
@@ -1427,6 +1568,15 @@ static struct lb_object *lb_movable(struct link_bus *b, uint32_t node, uint64_t 
     return NULL;
   return o;
 }
+
+#ifdef BCL_GUARDED_MAP
+static int lb_owned_set_level(struct lb_owned *x, float volume, int mute);
+static int lb_node_set_level(struct lb_object *o, float volume, int mute);
+#include "link_bus_guarded.inc"
+#endif
+#ifdef BCL_TEST_FAULTS
+#include "link_bus_tests.inc"
+#endif
 
 /* Point one output stream at Link In 1..4, or 0 to clear LinX's target so it
  * follows the desktop default. The session manager performs the move. */
@@ -1466,7 +1616,7 @@ int lb_target_name(struct link_bus *b, uint32_t node, char *out, size_t size) {
   pw_thread_loop_lock(b->loop);
   int result = -1;
   for (struct lb_target *t = b->targets; t; t = t->next) {
-    if (t->subject != node) continue;
+    if (t->subject != node || !t->value[0]) continue;
     struct lb_object *target = NULL;
     uint64_t serial = lb_num(t->value);
     for (struct lb_object *o = b->objects; o && !target; o = o->next)
@@ -1505,6 +1655,23 @@ int lb_route_named(struct link_bus *b, uint32_t node, uint64_t serial, const cha
   return result < 0 ? -1 : 0;
 }
 
+/* The loop lock protects both ordinary and guarded level submissions. */
+static int lb_owned_set_level(struct lb_owned *x, float volume, int mute) {
+  uint8_t buffer[512];
+  struct spa_pod_builder pb = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
+  struct spa_pod_frame frame;
+  spa_pod_builder_push_object(&pb, &frame, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
+  if (volume >= 0.f) {
+    float values[2] = {volume, volume};
+    spa_pod_builder_add(&pb, SPA_PROP_channelVolumes,
+                        SPA_POD_Array(sizeof(float), SPA_TYPE_Float, 2, values), 0);
+  }
+  if (mute >= 0) spa_pod_builder_add(&pb, SPA_PROP_mute, SPA_POD_Bool(mute != 0), 0);
+  struct spa_pod *props = spa_pod_builder_pop(&pb, &frame);
+  return props && pw_node_set_param((struct pw_node *)x->proxy, SPA_PARAM_Props, 0, props) >= 0
+             ? 0 : -1;
+}
+
 /* Set a Link In channel's send level: linear volume 0..1 (negative keeps
  * it) and mute (negative keeps it). PipeWire echoes the change as Props. */
 int lb_set_level(struct link_bus *b, int channel, float volume, int mute) {
@@ -1514,19 +1681,7 @@ int lb_set_level(struct link_bus *b, int channel, float volume, int mute) {
   int result = -1;
   struct lb_owned *x = &b->sinks[channel - 1];
   if (!b->broken && x->proxy && lb_owned_node(b, x)) {
-    uint8_t buffer[512];
-    struct spa_pod_builder pb = SPA_POD_BUILDER_INIT(buffer, sizeof(buffer));
-    struct spa_pod_frame frame;
-    spa_pod_builder_push_object(&pb, &frame, SPA_TYPE_OBJECT_Props, SPA_PARAM_Props);
-    if (volume >= 0.f) {
-      float values[2] = {volume, volume};
-      spa_pod_builder_add(&pb, SPA_PROP_channelVolumes,
-                          SPA_POD_Array(sizeof(float), SPA_TYPE_Float, 2, values), 0);
-    }
-    if (mute >= 0) spa_pod_builder_add(&pb, SPA_PROP_mute, SPA_POD_Bool(mute != 0), 0);
-    struct spa_pod *props = spa_pod_builder_pop(&pb, &frame);
-    if (props && pw_node_set_param((struct pw_node *)x->proxy, SPA_PARAM_Props, 0, props) >= 0)
-      result = 0;
+    result = lb_owned_set_level(x, volume, mute);
   }
   pw_thread_loop_unlock(b->loop);
   return result;

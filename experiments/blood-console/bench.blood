@@ -1,0 +1,95 @@
+// Separate release entry point for the offline scene. No window or GPU.
+namespace console
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let s = State {}
+        let clock = Clock {}
+        let scene = ui.Scene.new<Msg>(840.0,548.0)
+        let shell = ui.FakeShell {}
+        let count = 1000u64
+        let warmup = 20u64
+        let start = 0u64
+        let blocks = 0u64
+        let bytes = 0u64
+        for i in 0..(warmup+count) {
+            if i == warmup {
+                blocks = std.perf.heap_allocs()
+                bytes = std.perf.heap_bytes()
+                start = std.perf.now_ns()
+            }
+            if !clock.advance(mut s,1+i*PERIOD) { return 2 }
+            scene.invalidate()
+            let kind = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+            if kind is .Idle { return 3 }
+        }
+        let ns = (std.perf.now_ns()-start)/count
+        let allocs = std.perf.heap_allocs()-blocks
+        let size = std.perf.heap_bytes()-bytes
+        std.sys.Stdio.eprintln("headless console updates=${count} ns/update=${ns} allocs=${allocs} bytes=${size}")
+        let idle = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+        if !(idle is .Idle) || scene.wants_frame() || scene.next_deadline_ns() is .Some(_) { return 4 }
+        for lanes in [false,true] { if !drag_trial(lanes) { return 5 } }
+    }
+    0
+}
+
+// Alternate between two devices under capture. The final release deliberately
+// uses a different destination than the last hover.
+priv fn drag_trial(lanes: bool) -> bool needs { std.sys.Stdio } {
+    let s = State { map: SoundMap { open: true,lanes } }
+    let clock = Clock {}
+    let scene = ui.Scene.new<Msg>(840.0,548.0)
+    let shell = ui.FakeShell {}
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    let r = scene.rect_of(ui.key("map").child("plane")) ?? ui.Rect.zero()
+    let size = ui.Size { w: r.w,h: r.h }
+    let q = s.map.puck(0,size)
+    scene.input_with(mut s,.Down { x: r.x+q.x,y: r.y+q.y },draw,on)
+    if s.map.grabbed != 1 { return false }
+    let start = 0u64
+    let blocks = 0u64
+    let bytes = 0u64
+    for i in 0..1020u64 {
+        if i == 20 {
+            blocks = std.perf.heap_allocs()
+            bytes = std.perf.heap_bytes()
+            start = std.perf.now_ns()
+        }
+        let key = 5+i%2
+        let point = if lanes {
+            let z = zone_rect(key,size,true)
+            ui.canvas.Pt.new(z.x+20.0,z.y+20.0)
+        } else { zone_center(key,size) }
+        scene.input_with(mut s,.Move { x: r.x+point.x,y: r.y+point.y },draw,on)
+        if !clock.advance(mut s,1+i*PERIOD) { return false }
+        scene.invalidate()
+        let kind = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+        if kind is .Idle || s.map.drag.hover != .Some(s.map.zone(key)) { return false }
+    }
+    let ns = (std.perf.now_ns()-start)/1000
+    let allocs = std.perf.heap_allocs()-blocks
+    let used = std.perf.heap_bytes()-bytes
+    let mode = if lanes { "minimal" } else { "orbit" }
+    std.sys.Stdio.eprintln("headless map ${mode} moves=1000 ns/move=${ns} allocs=${allocs} bytes=${used}")
+    if allocs != 0 || used != 0 { return false }
+    let end = zone_center(5,size)
+    scene.input_with(mut s,.Up { x: r.x+end.x,y: r.y+end.y },draw,on)
+    let changed = clock.advance(mut s,1+1020*PERIOD)
+    if !changed || (clock.due == 0) != lanes { return false }
+    if s.map.motion.due == 0 || clock.effects_due != s.map.motion.due { return false }
+    scene.invalidate()
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    s.apply(.Pause)
+    if clock.advance(mut s,1+1021*PERIOD) { scene.invalidate() }
+    if clock.due != 0 || s.map.motion.due == 0 { return false }
+    // Finish easing, then wake once for the move notice to expire.
+    if !clock.advance(mut s,1+1020*PERIOD+1_000_000_000) { return false }
+    if s.map.motion.due != 0 || clock.effects_due == 0 || clock.effects_due != s.map.notice.until_ns { return false }
+    let expiry = clock.effects_due
+    if !clock.advance(mut s,expiry) || clock.effects_due != 0 { return false }
+    scene.invalidate()
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    let idle = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    s.map.routes.output[0] == 101 && idle is .Idle && !scene.wants_frame() && scene.next_deadline_ns() is .None
+}

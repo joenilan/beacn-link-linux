@@ -1,0 +1,233 @@
+namespace console
+
+// LinX owns preferences in Rust. Blood uses device tokens only for the
+// displayed inventory and never writes a label or token as a preference.
+const OUTPUT_WINDOW: u64 = 5
+const UNIDENTIFIED: u64 = 0x20_0000_0000
+
+@derive(Copy)
+enum OutputAction {
+    Open, Close, Manage, Scroll(bool,bool), Choose(u64,u64), Undo(u64)
+}
+
+struct SoundOutput {
+    id: u64
+    name: str
+    page: u64 = 0
+    current: bool = false
+    hidden: bool = false
+    ready: bool = true
+}
+
+struct OutputMenu {
+    open: bool = false
+    editing: bool = false
+    version: u64 = 0
+    seen: u64 = 0
+    rows: Vec<SoundOutput> = []
+    visible: Vec<u64> = []
+    first: u64 = 0
+    current: u64 = ABSENT
+    legacy: bool = false
+    invalid: bool = false
+}
+
+fn OutputMenu.invalidate(mut o: OutputMenu) {
+    o.rows.clear()
+    o.visible.clear()
+    o.first = 0
+    o.seen = 0
+    o.version += 1
+    o.current = ABSENT
+    o.invalid = false
+    o.legacy = false
+}
+
+priv fn OutputMenu.list(mut o: OutputMenu) {
+    o.visible.clear()
+    o.version += 1
+    if o.invalid { o.current = ABSENT; return }
+    for i in 0..o.rows.len() {
+        if o.editing || !o.rows[i].hidden || o.rows[i].current { o.visible.push(i) }
+    }
+    o.first = std.num.min<u64>(o.first,o.visible.len().saturating_sub(OUTPUT_WINDOW))
+}
+
+priv fn OutputMenu.add(mut o: OutputMenu, move row: SoundOutput) {
+    for i in 0..o.rows.len() {
+        if o.rows[i].id != row.id { continue }
+        // The encoder repeats an output when its apps span several pages.
+        // Its first occurrence is the source page for future actions.
+        if o.rows[i].name != row.name || o.rows[i].current != row.current ||
+            o.rows[i].hidden != row.hidden { o.invalid = true }
+        return
+    }
+    if row.current {
+        if o.current != ABSENT { o.invalid = true; return }
+        o.current = row.id
+    }
+    o.rows.push(move row)
+}
+
+// Decode all output pages on first open and inventory changes only.
+fn OutputMenu.read(mut o: OutputMenu, bytes: [u8], revision: u64) {
+    let previous = o.first
+    let previous_default = o.current
+    o.invalidate()
+    o.seen = revision
+    if bytes[4] != 2 { return }
+    o.first = previous
+    o.legacy = (bytes[5]&4) == 0
+    if !o.legacy && (bytes[5]&8) != 0 {
+        o.add(SoundOutput { id: STUDIO,name: "BEACN Studio",current: (bytes[5]&16) != 0,
+            hidden: (bytes[5]&32) != 0,ready: (bytes[5]&64) != 0 })
+    }
+    for page in 0..bytes[6].to_u64() {
+        for slot in 0..2u64 {
+            let at = VIEW_HEADER+page*VIEW_PAGE+48*slot
+            let name = view_text(bytes,at,44)
+            if name == "" { continue }
+            let token = std.bytes.load_u32_le(bytes,at+44).to_u64()
+            let id = if token == 0 { UNIDENTIFIED+page*2+slot } else { OUTPUT_DOMAIN+token }
+            let flags = if o.legacy { 0u8 } else { bytes[at+42] }
+            o.add(SoundOutput { id,page,name: move name,current: flags == 1,hidden: flags == 2,ready: token != 0 })
+        }
+    }
+    o.list()
+    // Bring the confirmed default into view on open or after a switch.
+    // Other updates leave the user's scroll position alone.
+    if o.current != previous_default && !o.editing { o.reveal_default() }
+}
+
+priv fn OutputMenu.reveal_default(mut o: OutputMenu) {
+    for i in 0..o.visible.len() {
+        if o.rows[o.visible[i]].current {
+            if i < o.first { o.first = i }
+            if i >= o.first+OUTPUT_WINDOW { o.first = i+1-OUTPUT_WINDOW }
+            return
+        }
+    }
+}
+
+priv fn OutputMenu.fixtures(mut o: OutputMenu, m: SoundMap) {
+    o.invalidate()
+    o.seen = m.revision
+    o.add(SoundOutput { id: STUDIO,name: "BEACN Studio",current: m.routes.desktop == STUDIO,hidden: m.studio_hidden })
+    for i in 0..2u64 {
+        let id = m.devices[i]
+        if id == ABSENT { continue }
+        o.add(SoundOutput { id,name: m.outputs[i].clone(),current: m.routes.desktop == id,hidden: m.hidden[i] })
+    }
+    o.list()
+}
+
+fn SoundMap.output_read_only(m: SoundMap) -> bool {
+    m.read_only() || (m.trial.guarded && !m.monitor.guarded_outputs)
+}
+
+// The shortcut has the same owner and command as Sound output → Studio.
+// Recheck the rendered default and revision before any switch.
+fn State.studio_available(s: State) -> bool {
+    let m = s.map
+    if s.paused || s.output.open || s.picker.open || m.open || m.overlay || !m.local_playback() ||
+        m.output_read_only() { return false }
+    if !m.monitor.enabled { return !m.studio_hidden }
+    let r = m.monitor
+    r.phase == 2 && !r.limited && r.revision != 0 && r.device != 0 &&
+        r.studio_ready && r.studio_visible && m.routes.desktop == OUTPUT_DOMAIN+r.device
+}
+
+fn State.can_use_studio(s: State) -> bool {
+    !s.map.trial.pending && s.studio_available()
+}
+
+fn State.use_studio(mut s: State, device: u64, revision: u64) {
+    if device != s.map.routes.desktop || revision != s.map.monitor.revision || !s.can_use_studio() { return }
+    if s.map.monitor.enabled {
+        s.map.request_output(STUDIO,0,revision,.Switch)
+    } else {
+        s.map.place(s.map.live,STUDIO,ui.Size { w: 0.0,h: 0.0 },true)
+    }
+}
+
+fn State.output_enabled(s: State) -> bool {
+    if !s.output.open || s.paused || s.map.open || s.map.output_read_only() || s.map.trial.pending ||
+        s.output.invalid || s.output.legacy { return false }
+    if !s.map.monitor.enabled { return s.output.seen == s.map.revision }
+    let r = s.map.monitor
+    r.phase == 2 && !r.limited && r.revision != 0 && r.revision == s.output.seen
+}
+
+fn State.output_undo(s: State) -> bool {
+    s.output_enabled() && !s.output.editing &&
+        (if s.map.trial.routing() { s.map.trial.undo != 0 }
+         else { s.map.undo is .Some(_) })
+}
+
+fn OutputMenu.actionable(o: OutputMenu, row: SoundOutput) -> bool {
+    row.id < UNIDENTIFIED && !row.current && (o.editing || (!row.hidden && row.ready))
+}
+
+priv fn State.choose_output(mut s: State, id: u64, version: u64) {
+    if version != s.output.version || !s.output_enabled() { return }
+    let end = std.num.min<u64>(s.output.first+OUTPUT_WINDOW,s.output.visible.len())
+    for pos in s.output.first..end {
+        let i = s.output.visible[pos]
+        if s.output.rows[i].id != id || !s.output.actionable(s.output.rows[i]) { continue }
+        let hide = !s.output.rows[i].hidden
+        if s.map.monitor.enabled {
+            let change = if !s.output.editing { OutputChange.Switch } else if hide { OutputChange.Hide } else { OutputChange.Show }
+            s.map.request_output(id,s.output.rows[i].page,s.output.seen,change)
+            return
+        }
+        if !s.map.valid(id) || id == s.map.routes.desktop { return }
+        if s.output.editing {
+            if id == STUDIO { s.map.studio_hidden = hide }
+            for j in 0..2u64 {
+                if s.map.devices[j] == id { s.map.hidden[j] = hide }
+            }
+            s.map.notice = MapNotice { text: if hide { "Output hidden" } else { "Output shown" } }
+        } else {
+            let group = s.map.live
+            s.map.place(group,id,ui.Size { w: 0.0,h: 0.0 },true)
+        }
+        s.output.fixtures(s.map)
+        return
+    }
+}
+
+fn State.output_action(mut s: State, action: OutputAction) {
+    if s.map.open || s.map.overlay || s.picker.open { return }
+    if action is .Open {
+        if s.output.open { return }
+        s.output = OutputMenu { open: true,version: s.output.version+1 }
+        if !s.map.trial.pending { s.map.notice = MapNotice {} }
+        if !s.map.monitor.enabled { s.output.fixtures(s.map) }
+        return
+    }
+    if !s.output.open { return }
+    match action {
+        .Open => {}
+        .Close => s.output = OutputMenu { version: s.output.version+1 }
+        .Manage => {
+            if s.map.trial.pending { return }
+            s.output.editing = !s.output.editing
+            s.output.first = 0
+            s.output.list()
+            if !s.output.editing { s.output.reveal_default() }
+            s.map.notice = MapNotice {}
+        }
+        .Scroll(back,page) => {
+            let step = if page { OUTPUT_WINDOW } else { 1u64 }
+            let last = s.output.visible.len().saturating_sub(OUTPUT_WINDOW)
+            s.output.first = if back { s.output.first.saturating_sub(step) }
+                else { std.num.min<u64>(s.output.first+step,last) }
+        }
+        .Choose(id,version) => s.choose_output(id,version)
+        .Undo(version) => {
+            if version != s.output.version || !s.output_undo() { return }
+            s.map.restore(ui.Size { w: 0.0,h: 0.0 })
+            if !s.map.monitor.enabled { s.output.fixtures(s.map) }
+        }
+    }
+}

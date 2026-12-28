@@ -1,0 +1,163 @@
+namespace console
+
+priv fn guarded_view(mut s: State) {
+    s.wait_for_view()
+    s.map.trial.guarded = true
+}
+
+priv fn guarded_receipt(id: u64, revision: u64, status: u8, undo: u64) -> [u8;32] {
+    let b = receipt(id,revision,status,undo)
+    std.bytes.store_u32_le_slice(mut b,0,0x3141584c)
+    b
+}
+
+test "guarded routing uses its own protocol and requires the matching display before undo" {
+    let s = State {}
+    guarded_view(mut s)
+    let b = example_view()
+    assert s.observe(b,1)
+    s.apply(.Map(.Toggle))
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    s.apply(.Map(.Step(false)))
+    s.apply(.Map(.Send(3,false,size)))
+    let request = s.map.trial.request
+    assert s.map.trial.pending && std.bytes.load_u32_le(request,0) == 0x3143584c
+    assert request[4] == 3 && request[5] == 1 && request[6] == 0 && request[7] == 0
+    assert request[28] == 17 && s.map.routes.output[0] == 1
+    s.map.receive_receipt(receipt(1,2,0,1))
+    s.map.receive_receipt(guarded_receipt(2,2,0,2))
+    assert s.map.trial.awaiting == 0
+    s.map.receive_receipt(guarded_receipt(1,2,0,1))
+    assert !s.map.finish_request(2) && s.map.trial.undo == 0
+    b[208] = 2; b[312] = 3; b[27] = 1
+    assert s.observe(b,3) && s.map.finish_request(3)
+    assert s.map.routes.output[0] == 3 && s.map.trial.undo == 1 && s.map.notice.undo
+    s.apply(.Map(.Undo(size)))
+    let undo = s.map.trial.request
+    assert undo[4] == 8 && undo[7] == 0 && std.bytes.load_u64_le(undo,16) == 1
+    assert std.bytes.load_u64_le(undo,28) == 2
+    b[208] = 3; b[312] = 1; b[27] = 0
+    assert s.observe(b,4) && !s.map.finish_request(4)
+    s.map.receive_receipt(guarded_receipt(2,3,0,0))
+    assert s.map.finish_request(5) && s.map.trial.undo == 0 && s.map.notice.text == "Undone"
+}
+
+test "Everything requires an explicit flag even when a page has no apps" {
+    let s = State {}
+    guarded_view(mut s)
+    let b = example_view()
+    b[825] = 0
+    assert s.observe(b,1)
+    s.apply(.Map(.Toggle))
+    s.apply(.Map(.Page(false)))
+    assert s.observe(b,2) && s.map.live == 0
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    s.apply(.Map(.Send(5,false,size)))
+    assert !s.map.trial.pending
+    s.apply(.Map(.Send(5,true,size)))
+    let req = s.map.trial.request
+    assert req[4] == 5 && req[5] == 0 && req[6] == 1 && req[7] == 1 && req[24] == 8
+}
+
+test "guarded picker preserves the offscreen app token and never widens to all" {
+    let s = State {}
+    guarded_view(mut s)
+    s.apply(.Apps(.Open))
+    let b = example_view()
+    assert s.observe(b,1) && s.can_assign()
+    s.apply(.Apps(.Choose(18,s.picker.version)))
+    s.apply(.Apps(.Assign(18,0,s.picker.version)))
+    let req = s.map.trial.request
+    assert req[4] == 0 && req[5] == 1 && req[6] == 1 && req[7] == 0 && req[28] == 18
+    assert s.map.monitor.page == 0 && !s.can_assign()
+    b[208] = 2; b[824] = 0; b[27] = 1
+    assert s.observe(b,2)
+    s.map.receive_receipt(guarded_receipt(1,2,0,1))
+    assert s.map.finish_request(3) && s.can_restore()
+    s.apply(.Apps(.Undo(s.picker.version)))
+    assert s.map.trial.request[4] == 8 && s.map.trial.request[28] == 2
+}
+
+test "a newer inventory cannot be presented as confirmation of the previous move" {
+    for invalid in [false,true] {
+        let s = State {}
+        guarded_view(mut s)
+        let b = example_view()
+        assert s.observe(b,1)
+        s.map.request_app(17,0,1,2)
+        s.map.receive_receipt(guarded_receipt(1,2,0,if invalid { 99u64 } else { 1u64 }))
+        b[208] = if invalid { 2u8 } else { 3u8 }
+        b[312] = 4; b[27] = 1
+        assert s.observe(b,2) && s.map.finish_request(3)
+        assert !s.map.trial.pending && !s.map.notice.undo && s.map.trial.undo == 0
+        assert s.map.routes.output[0] == 4 && s.map.trial.guarded && !s.map.trial.enabled
+    }
+}
+
+test "only a confirmed move grants undo and the owner can revoke it without changing a label" {
+    let s = State {}
+    guarded_view(mut s)
+    let b = example_view()
+    b[27] = 1
+    assert s.observe(b,1) && s.map.trial.undo == 0
+    s.map.request_app(17,0,1,2)
+    s.map.receive_receipt(guarded_receipt(1,1,2,77))
+    assert s.map.finish_request(2) && s.map.trial.undo == 0
+    s.map.request_app(17,0,1,2)
+    b[208] = 2; b[312] = 2
+    assert s.observe(b,3)
+    s.map.receive_receipt(guarded_receipt(2,2,0,2))
+    assert s.map.finish_request(4) && s.map.trial.undo == 2
+    b[208] = 3; b[314] = 50
+    assert s.observe(b,5) && s.map.trial.undo == 2
+    b[208] = 4; b[27] = 0
+    assert s.observe(b,6) && s.map.trial.undo == 0 && !s.map.notice.undo
+}
+
+test "guarded client refuses mixer and preference writes even when the owner advertises levels" {
+    let s = State {}
+    guarded_view(mut s)
+    let b = example_view()
+    b[5] = 220
+    assert s.observe(b,1) && !s.map.read_only() && !s.map.can_mix() && !s.mix_enabled(0)
+    s.apply(.Gain(0,0.0,1)); s.apply(.Mute(0,1))
+    s.apply(.Output(.Open))
+    assert s.observe(b,2) && !s.output_enabled()
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+7,s.output.version)))
+    s.apply(.Output(.Manage))
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+7,s.output.version)))
+    s.apply(.Output(.Close))
+    s.map.request_output(OUTPUT_DOMAIN+7,0,1,.Switch)
+    s.map.request_output(OUTPUT_DOMAIN+7,0,1,.Hide)
+    s.apply(.Map(.Toggle))
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    let a = s.map.puck(0,size)
+    for kind in [plasma.DragKind.Middle,.Wheel(40.0)] {
+        s.apply(.MapLevel(plasma.DragInput { kind,point: a },size,1,0))
+    }
+    assert !s.map.trial.pending && s.map.trial.sequence == 0
+    assert s.map.volume[0] == 80 && !s.map.muted[0] && s.gain[0] == -6.0 && !s.muted[0]
+}
+
+test "busy save failure timeout and feed loss never synthesize route success" {
+    let s = State {}
+    guarded_view(mut s)
+    let b = example_view()
+    assert s.observe(b,1)
+    for status in [7u8,8,3,5] {
+        s.map.request_app(17,0,1,2)
+        let id = s.map.trial.sequence
+        s.map.receive_receipt(guarded_receipt(id,1,status,0))
+        assert s.map.finish_request(id+1) && !s.map.notice.undo && s.map.trial.undo == 0
+        if status == 8 { assert s.map.notice.text == "Routing changed but could not be saved." }
+        if status == 7 { assert s.map.notice.text == "LinX is busy. Try again." }
+    }
+    s.map.request_app(17,0,1,2)
+    s.map.trial.sent = 1
+    assert s.map.finish_request(1_500_000_001)
+    assert s.map.trial.guarded && !s.map.trial.pending && s.map.trial.sequence == 5
+    s.wait_for_view()
+    assert s.map.trial.guarded && !s.map.trial.enabled && s.map.trial.sequence == 5
+    s.map.request_app(17,0,1,2)
+    assert !s.map.trial.pending
+}

@@ -1,0 +1,202 @@
+namespace console
+
+test "only the ready guarded window handles a shortcut and consumes a press once" {
+    let r = Reader { last: 1 }
+    let s = State {}
+    s.wait_for_view()
+    let b = example_view()
+    assert s.observe(b,1)
+    assert !r.shortcut(mut s,1)
+    r.announced = true
+    assert !r.shortcut(mut s,1)
+    s.map.trial.guarded = true
+    assert !r.shortcut(mut s,2) && !s.map.open
+    s.apply(.Output(.Open))
+    assert r.shortcut(mut s,1) && s.map.open && !s.output.open
+    assert !r.shortcut(mut s,1) && s.map.open
+    assert r.shortcut(mut s,0) && !s.map.open
+    assert !s.map.trial.pending && s.map.trial.sequence == 0
+}
+
+test "a shortcut in a paused frame never replays on reconnect" {
+    let r = Reader { last: 1,announced: true }
+    let s = State {}
+    s.wait_for_view()
+    s.map.trial.guarded = true
+    let b = example_view()
+    b[4] = 3
+    assert s.observe(b,1) && !r.shortcut(mut s,1)
+    b[4] = 2; b[208] = 2
+    assert s.observe(b,2) && !r.shortcut(mut s,1) && !s.map.open
+    assert r.shortcut(mut s,0) && s.map.open
+    s.map.trial.pending = true
+    s.map.trial.undo = 41
+    assert r.shortcut(mut s,1) && !s.map.open
+    assert s.map.trial.pending && s.map.trial.undo == 41
+}
+
+test "shortcut closes a captured drag without sending a map move" {
+    let r = Reader { last: 1,announced: true }
+    let s = State {}
+    s.wait_for_view()
+    s.map.trial.guarded = true
+    let b = example_view()
+    assert s.observe(b,1) && r.shortcut(mut s,1)
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    let source = s.map.puck(0,size)
+    s.apply(.Map(.Pointer(plasma.DragInput { kind: .Press,point: source },size)))
+    assert s.map.drag.active
+    assert r.shortcut(mut s,0) && !s.map.drag.active && !s.map.open
+    s.apply(.Map(.Pointer(plasma.DragInput { kind: .Release,point: source },size)))
+    assert !s.map.trial.pending && s.map.trial.sequence == 0
+}
+
+test "a second shortcut reverses dismissal from the last shown opacity" {
+    let fade = Fade { start: 0 }
+    fade.dismiss(OPEN_NS,1.0)
+    let now = OPEN_NS+CLOSE_NS/2
+    let shown = fade.amount(now)
+    assert shown == 0.25
+    fade.reopen(now,shown)
+    assert !fade.exiting && fade.amount(now) == shown
+    assert fade.amount(now+1_000_000) > shown && fade.amount(now+OPEN_NS) == 1.0
+}
+
+test "a guarded console button requests the primary instead of opening a second surface" {
+    let r = Reader { last: 1 }
+    let s = State {}
+    s.wait_for_view()
+    s.map.trial.guarded = true
+    s.apply(.Map(.Toggle))
+    assert !r.local_button(mut s) && !s.map.open && r.queued_button
+    s.apply(.Map(.Toggle))
+    assert !r.local_button(mut s) && !s.map.open && !r.queued_button
+    let b = example_view()
+    assert s.observe(b,1)
+    r.announced = true
+    s.apply(.Map(.Toggle))
+    assert r.local_button(mut s) && !s.map.open
+    assert r.shortcut(mut s,1) && s.map.open
+    assert !r.shortcut(mut s,1) && s.map.open && !s.map.trial.pending
+}
+
+test "losing the session allows dismissal but never opens a paused surface" {
+    let r = Reader { last: 1,announced: true }
+    let s = State {}
+    s.wait_for_view()
+    s.map.trial.guarded = true
+    let b = example_view()
+    assert s.observe(b,1) && r.shortcut(mut s,1)
+    s.map.overlay = true
+    b[4] = 3; b[208] = 2
+    assert s.observe(b,2) && s.map.open
+    assert r.shortcut(mut s,0) && !s.map.open
+    assert !r.shortcut(mut s,1) && !s.map.open
+    assert !s.map.trial.pending && r.parity == 1
+}
+
+test "local map buttons still open in demo, trial and ordinary monitor modes" {
+    let r = Reader { last: 1 }
+    for mode in 0..3u64 {
+        let s = State {}
+        if mode != 0 { s.wait_for_view() }
+        s.map.trial.enabled = mode == 2
+        s.apply(.Map(.Toggle))
+        assert !r.local_button(mut s) && s.map.open && !r.queued_button
+    }
+}
+
+test "a console grant cannot activate a layer or another console request" {
+    let a = Activation {}
+    assert a.offer(9,true)
+    assert !a.offer(9,true) && !a.offer(8,false)
+    a.arm(FOCUS_SHOW,9,1)
+    assert !a.accept(FOCUS_MAP,9,9,2)
+    assert !a.accept(FOCUS_SHOW,8,9,2)
+    assert a.accept(FOCUS_SHOW,9,9,2)
+    assert !a.accept(FOCUS_SHOW,9,9,2)
+    a.arm(FOCUS_SHOW,10,3)
+    assert a.offer(11,false) && !a.wanted
+    assert !a.accept(FOCUS_SHOW,10,10,4)
+}
+
+test "closing replacing and expiring a map revoke the arm" {
+    let a = Activation {}
+    a.arm(FOCUS_MAP,1,2)
+    a.cancel()
+    assert !a.accept(FOCUS_MAP,1,1,3)
+    a.arm(FOCUS_MAP,3,4)
+    assert !a.accept(FOCUS_MAP,3,5,5)
+    assert !a.accept(FOCUS_MAP,3,3,6)
+    a.arm(FOCUS_MAP,5,7)
+    assert !a.accept(FOCUS_MAP,5,5,2_000_000_007)
+    a.arm(FOCUS_MAP,7,8)
+    assert a.accept(FOCUS_MAP,7,7,9)
+    assert !a.accept(FOCUS_MAP,7,7,10)
+}
+
+test "each consumed parity advances the opening even for a refused press" {
+    let r = Reader { last: 1,announced: true }
+    let s = State {}
+    s.wait_for_view()
+    s.map.trial.guarded = true
+    assert !r.shortcut(mut s,1) && r.turn == 1
+    assert !r.shortcut(mut s,1) && r.turn == 1
+    let b = example_view()
+    assert s.observe(b,1)
+    assert r.shortcut(mut s,0) && r.turn == 2
+    assert r.shortcut(mut s,1) && r.turn == 3
+}
+
+test "delayed Show cannot steal a newer map or its armed activation" {
+    let a = Activation {}
+    let packet = [0u8;24]
+    packet[4] = FOCUS_OFFER
+    std.bytes.store_u64_le_slice(mut packet,8,1)
+    std.bytes.store_u64_le_slice(mut packet,16,1)
+    a.arm(FOCUS_MAP,3,1)
+    assert !a.receive_offer(packet,3)
+    assert !a.receive_offer(packet[0..23],3)
+    assert a.latest == 0 && !a.wanted && a.accept(FOCUS_MAP,3,3,2)
+    std.bytes.store_u64_le_slice(mut packet,16,3)
+    assert a.receive_offer(packet,3) && a.wanted
+    assert !a.receive_offer(packet,3)
+    packet[4] = FOCUS_REVEAL
+    std.bytes.store_u64_le_slice(mut packet,8,2)
+    assert a.receive_offer(packet[0..16],5) && !a.wanted
+}
+
+test "activation refusal is reported once and cannot erase a pending edit" {
+    let a = Activation { refused: true }
+    let m = SoundMap {}
+    assert a.feedback(mut m) && !a.feedback(mut m)
+    m.trial.pending = true
+    m.notice = MapNotice { text: "Pausing…" }
+    a.refused = true
+    assert !a.feedback(mut m) && !a.refused && m.notice.text == "Pausing…"
+}
+
+test "pending map configuration accepts dismissal but cannot send a route" {
+    let s = State {}
+    s.apply(.Map(.Toggle))
+    s.map.trial.guarded = true
+    let size = ui.Size { w: 1280.0,h: 688.0 }
+    let _ = opening_input(mut s,.Map(.Send(4,true,size)),ui.Cmds.new<Msg>())
+    let _ = opening_input(mut s,.Map(.Layout),ui.Cmds.new<Msg>())
+    assert s.map.open && !s.map.lanes && !s.map.trial.pending && s.map.trial.sequence == 0
+    let _ = opening_input(mut s,.Map(.Escape),ui.Cmds.new<Msg>())
+    assert !s.map.open && !s.map.trial.pending
+    s.apply(.Map(.Toggle))
+    let _ = opening_input(mut s,.Map(.Toggle),ui.Cmds.new<Msg>())
+    assert !s.map.open
+}
+
+test "a transient full-size panel is not ready if the window manager moves it" {
+    let b = MapBounds {}
+    assert !b.stable(true,1)
+    assert !b.stable(true,16_000_001)
+    assert !b.stable(false,32_000_001)
+    assert !b.stable(true,48_000_001)
+    assert !b.stable(true,64_000_001)
+    assert b.stable(true,82_000_001)
+}

@@ -1,0 +1,484 @@
+namespace console
+
+// Most fixtures only care whether the packet caused a redraw.
+fn State.observe(mut s: State, bytes: [u8], now: u64) -> bool {
+    s.receive_view(bytes,now) ?? false
+}
+
+fn example_view() -> [u8;1240] {
+    let b = [0u8;1240]
+    b[0] = 76; b[1] = 88; b[2] = 86; b[3] = 50
+    b[4] = 2; b[6] = 2; b[7] = 3; b[8] = 2
+    b[16] = 1; b[23] = 63
+    b[48] = 1; b[59] = 63
+    b[68] = 1; b[74] = 128; b[75] = 63
+    b[128] = 1; b[135] = 63
+    b[208] = 1
+    b[216] = 65; b[260] = 7
+    b[312] = 1; b[313] = 3; b[314] = 80; b[316] = 17; b[320] = 88
+    b[728] = 66; b[772] = 8
+    b[824] = 5; b[825] = 3; b[826] = 255; b[828] = 18; b[832] = 89
+    b
+}
+
+test "monitor mirrors stereo, gains and all-page channel totals without clock synthesis" {
+    let s = State {}
+    s.wait_for_view()
+    let b = example_view()
+    assert s.observe(b,1)
+    assert s.map.names[0] == "X" && s.map.channel(1) == "2 apps" && s.map.live == 1
+    assert s.gain[0] == -6.0 && s.map.monitor.known[0] && !s.map.monitor.known[1]
+    assert s.sends[0].display.peak[1] > -7.0 && s.returns[0].display.present == 1
+    assert s.returns[3].display.present == 0
+    s.apply(.Map(.Toggle))
+    assert s.observe(b,PERIOD)
+    assert s.map.flow.active == 3 && s.map.flow.level[0] == 0.5 && s.map.flow.level[1] == 1.0
+    let clock = Clock {}
+    assert !clock.advance(mut s,PERIOD) && clock.due == 0
+    s.apply(.Map(.Page(false)))
+    assert s.observe(b,PERIOD*2)
+    assert s.map.names[0] == "Y" && s.map.outputs[0] == "B"
+    assert s.map.routes.output[0] == OUTPUT_DOMAIN+8 && s.map.volume[0] == -1
+    assert s.map.flow.active == 3
+    b[6] = 1; b[208] = 2
+    assert s.observe(b[0..728],PERIOD*3) && s.map.monitor.page == 0 && s.map.names[0] == "X"
+}
+
+test "a malformed view is distinct from an unchanged heartbeat and cannot update inventory" {
+    let s = State {}
+    s.wait_for_view()
+    let b = example_view()
+    b[4] = 3
+    assert s.receive_view(b,1) == .Some(true)
+    assert s.receive_view(b,PERIOD) == .Some(false)
+    b[208] = 9
+    b[824] = 7
+    assert s.receive_view(b,2*PERIOD) is .None
+    assert s.map.monitor.revision == 1 && !s.observe(b,3*PERIOD)
+}
+
+test "coalesced and fractional monitor updates preserve cable speed and release until a stale gap" {
+    let s = State {}
+    s.wait_for_view()
+    s.apply(.Map(.Toggle))
+    let b = example_view()
+    assert s.observe(b,1) && s.map.flow.app[0] == 0.0
+    assert s.observe(b,1+PERIOD*3+PERIOD/2)
+    assert near_flow(s.map.flow.app[0],0.033*3.5*(0.8+0.5*1.5))
+    assert near_flow(s.map.flow.studio[0],0.033*3.5*(0.6+0.5*1.6))
+    b[59] = 0
+    assert s.observe(b,1+PERIOD*5+PERIOD/2)
+    assert near_flow(s.map.flow.level[0],0.5*0.9*0.9)
+    assert near_flow(s.map.flow.pulse[0],0.2*0.65*0.65)
+    assert s.observe(b,1+PERIOD*6+FEED_STALE_NS)
+    assert s.map.flow.app[0] == 0.0 && s.map.flow.pulse[0] == 0.0 && s.map.flow.level[0] == 0.0
+}
+
+test "monitor rejects routing and control messages including middle click and scroll" {
+    let s = State {}
+    s.wait_for_view()
+    let b = example_view()
+    assert s.observe(b,1)
+    s.apply(.Gain(0,0.0,s.map.monitor.revision)); s.apply(.Mute(0,s.map.monitor.revision)); s.apply(.Pause); s.apply(.Reset)
+    assert s.gain[0] == -6.0 && !s.muted[0] && !s.paused
+    s.apply(.Map(.Toggle))
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    s.apply(.Map(.Send(3,true,size))); s.apply(.Map(.Speakers(true)))
+    let a = s.map.puck(0,size)
+    let dest = zone_center(3,size)
+    for kind in [plasma.DragKind.Middle,.Wheel(-40.0),.Press] {
+        s.apply(.Map(.Pointer(plasma.DragInput { kind,point: a },size)))
+    }
+    s.apply(.Map(.Pointer(plasma.DragInput { kind: .Motion,point: dest },size)))
+    s.apply(.Map(.Pointer(plasma.DragInput { kind: .Release,point: dest },size)))
+    assert s.map.routes.output[0] == 1 && s.map.devices[0] == OUTPUT_DOMAIN+7
+    assert !s.map.muted[0] && s.map.volume[0] == 80 && s.map.undo is .None
+    s.apply(.Map(.Layout))
+    assert s.map.lanes
+}
+
+test "invalid headers, bad routes, stale feed, pause and local-only playback cannot retain pulses" {
+    let b = example_view()
+    assert view_valid(b) && !view_valid(b[0..1239])
+    b[312] = 6
+    assert !view_valid(b)
+    b[312] = 9
+    assert !view_valid(b)
+    b[312] = 1
+    let s = State {}
+    s.wait_for_view()
+    s.apply(.Map(.Toggle))
+    assert s.observe(b,1) && s.map.flow.active == 3
+    b[208] = 2; b[5] = 1; b[7] = 0; b[312] = 5
+    assert s.observe(b,PERIOD) && s.map.flow.active == 0
+    assert s.sends[0].display.present == 0 && s.returns[0].display.present == 1
+    b[208] = 3; b[4] = 3
+    assert s.observe(b,PERIOD*2) && s.returns[0].display.present == 0
+    s.wait_for_view()
+    assert s.map.monitor.enabled && s.map.open && s.map.live == 0
+    assert s.map.monitor.revision == 0 && s.map.flow.playing == 0
+    assert safe_icon("org.mozilla.firefox") && !safe_icon("../file") && !safe_icon("/tmp/file")
+}
+
+test "a single Link override pulses across pages with the desktop still on Speakers" {
+    let s = State {}
+    s.wait_for_view()
+    let b = example_view()
+    b[5] = 205; b[258] = 1; b[26] = 3 // local default muted, Studio ready
+    b[7] = 0; b[8] = 0; b[312] = 5; b[825] = 1
+    assert s.observe(b,1)
+    s.apply(.Map(.Toggle))
+    let _ = s.observe(b,PERIOD)
+    assert s.map.flow.active == 0 && s.map.flow.playing == 0
+    // App slot zero moves to Link 2. The old Link 1 sample must stay dark.
+    b[208] = 2; b[312] = 2; b[7] = 2; b[10] = 1
+    assert s.observe(b,2*PERIOD)
+    assert s.map.monitor.local && s.map.routes.output[0] == 2
+    assert s.map.flow.active == 2 && s.map.flow.playing == 1
+    assert s.map.flow.level[0] == 0.0 && s.map.flow.level[1] == 1.0
+    assert s.map.glow(2).alpha > s.map.glow(1).alpha && s.map.glow(STUDIO).alpha == 0.5
+    assert s.sends[1].display.present == 0 && s.returns[0].display.present == 1
+    let send = s.map.flow.studio[1]
+    let app = s.map.flow.app[0]
+    b[87] = 62 // RMS rises while the peak stays fixed
+    assert s.observe(b,3*PERIOD)
+    assert s.map.flow.attack[1] > 0.0 && s.map.flow.studio[1] != send && s.map.flow.app[0] != app
+    s.apply(.Map(.Page(false)))
+    assert s.observe(b,4*PERIOD) && s.map.flow.active == 2 && s.map.flow.playing == 0
+    assert s.map.glow(STUDIO).alpha == 0.5
+    b[68] = 0
+    assert s.observe(b,5*PERIOD) && s.map.flow.active == 0
+    assert s.map.flow.pulse[1] == 0.0 && s.map.flow.attack[1] == 0.0
+    b[68] = 1; b[208] = 3; b[7] = 0; b[10] = 0; b[312] = 5
+    assert s.observe(b,6*PERIOD) && s.map.glow(STUDIO).alpha == 0.0
+}
+
+test "output identities survive reordering and invalidate same-label replacements" {
+    let s = State {}
+    s.wait_for_view()
+    let b = example_view()
+    b[264] = 65; b[308] = 9
+    b[312] = 5
+    assert s.observe(b,1)
+    let first = s.map.revision
+    let old = s.map.devices[0]
+    assert old == OUTPUT_DOMAIN+7 && s.map.outputs[0] == s.map.outputs[1]
+    assert old != s.map.devices[1] && s.map.routes.output[0] == old
+    b[208] = 2; b[260] = 9; b[308] = 7; b[312] = 6; b[368] = 97
+    assert s.observe(b,PERIOD)
+    assert s.map.revision == first && s.map.devices[1] == old && s.map.routes.output[0] == old
+    assert s.map.icon_names[0] == "a"
+    b[208] = 3; b[308] = 10
+    assert s.observe(b,2*PERIOD)
+    assert s.map.revision != first && !s.map.valid(old) && s.map.devices[1] == OUTPUT_DOMAIN+10
+    b[208] = 4; b[308] = 0
+    assert s.observe(b,3*PERIOD)
+    assert s.map.outputs[1] == "A" && !s.map.valid(s.map.devices[1])
+    assert s.map.target_at(zone_center(6,ui.Size { w: 840.0,h: 436.0 }),ui.Size { w: 840.0,h: 436.0 }) is .None
+}
+
+test "a row reorder carries the correct cable phase and a page change invalidates capture" {
+    let s = State {}
+    s.wait_for_view()
+    let b = example_view()
+    b[417] = 3; b[420] = 21
+    assert s.observe(b,1)
+    let first = s.map.revision
+    s.map.flow.app = [0.1,0.9,0.0,0.0]
+    s.map.flow.playing = 1
+    b[208] = 2; b[316] = 21; b[420] = 17
+    assert s.observe(b,PERIOD)
+    assert s.map.revision == first && s.map.flow.app == [0.9f32,0.1,0.0,0.0] && s.map.flow.playing == 2
+    s.apply(.Map(.Toggle))
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    let background = ui.canvas.Pt.new(4.0,4.0)
+    s.apply(.Map(.Pointer(point(.Press,background),size)))
+    assert s.map.drag.active
+    s.map.selected = 3
+    s.map.focus = 2
+    s.apply(.Map(.Page(false)))
+    assert !s.map.drag.active && s.map.selected == 0 && s.map.focus == 0
+    s.apply(.Map(.Pointer(point(.Release,background),size)))
+    assert s.map.open
+    assert s.observe(b,2*PERIOD) && s.map.revision != first && s.map.monitor.page == 1
+}
+
+test "viewer rejects old versions, unterminated labels and duplicate or missing IDs" {
+    let b = example_view()
+    b[3] = 49
+    assert !view_valid(b)
+    b[3] = 50; b[259] = 88
+    assert !view_valid(b)
+    b[259] = 0; b[308] = 7; b[264] = 66
+    assert !view_valid(b)
+    b[308] = 8; b[417] = 1
+    assert !view_valid(b)
+    b[420] = 17
+    assert !view_valid(b)
+    b[420] = 21
+    assert view_valid(b)
+}
+
+fn receipt(id: u64, revision: u64, status: u8, undo: u64) -> [u8;32] {
+    let b = [0u8;32]
+    std.bytes.store_u32_le_slice(mut b,0,0x3152584c)
+    b[4] = status
+    std.bytes.store_u64_le_slice(mut b,8,id)
+    std.bytes.store_u64_le_slice(mut b,16,revision)
+    std.bytes.store_u64_le_slice(mut b,24,undo)
+    b
+}
+
+test "trial waits for the matching reply and published routes in either order" {
+    let s = State {}
+    s.wait_for_view()
+    s.map.trial.enabled = true
+    let b = example_view()
+    assert s.observe(b,1)
+    s.apply(.Map(.Toggle))
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    s.apply(.Map(.Step(false)))
+    s.apply(.Map(.Send(3,false,size)))
+    assert s.map.trial.pending && s.map.routes.output[0] == 1 && s.map.undo is .None
+    let packet = s.map.trial.request
+    assert std.bytes.load_u32_le(packet,0) == 0x314d584c && packet[4] == 3 && packet[5] == 1
+    assert std.bytes.load_u64_le(packet,8) == 1 && std.bytes.load_u64_le(packet,16) == 1
+    assert std.bytes.load_u32_le(packet,28) == 17
+    s.apply(.Map(.Send(2,true,size)))
+    assert s.map.trial.request == packet
+    s.map.receive_receipt(receipt(2,1,0,2))
+    assert !s.map.finish_request(2) && s.map.trial.awaiting == 0
+    s.map.receive_receipt(receipt(1,2,0,1))
+    assert !s.map.finish_request(3) && s.map.trial.undo == 0
+    b[208] = 2; b[312] = 3
+    assert s.observe(b,4) && s.map.finish_request(4)
+    assert s.map.routes.output[0] == 3 && s.map.trial.undo == 1 && s.map.notice.undo
+    s.apply(.Map(.Undo(size)))
+    assert s.map.trial.request[4] == 8 && std.bytes.load_u64_le(s.map.trial.request,16) == 1
+    assert s.map.routes.output[0] == 3 && s.map.trial.sequence == 2
+    b[208] = 3; b[312] = 1
+    assert s.observe(b,5) && !s.map.finish_request(5)
+    s.map.receive_receipt(receipt(2,3,0,0))
+    assert s.map.finish_request(6) && s.map.notice.text == "Undone" && s.map.trial.undo == 0
+}
+
+test "trial distinguishes selected rows from Everything and uses output tokens" {
+    let s = State {}
+    s.wait_for_view()
+    s.map.trial.enabled = true
+    let b = example_view()
+    b[417] = 3; b[420] = 21
+    assert s.observe(b,1)
+    s.apply(.Map(.Toggle))
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    s.apply(.Map(.SelectAll))
+    s.apply(.Map(.Send(5,false,size)))
+    let first = s.map.trial.request
+    assert first[4] == 5 && first[5] == 2 && first[24] == 7 && first[28] == 17 && first[32] == 21
+    s.map.receive_receipt(receipt(1,1,2,0))
+    assert s.map.finish_request(2) && s.map.routes.output[0] == 1
+    s.apply(.Map(.Send(STUDIO,true,size)))
+    let all = s.map.trial.request
+    assert all[4] == 7 && all[5] == 0 && all[28] == 0 && all[32] == 0
+    s.map.receive_receipt(receipt(2,1,3,0))
+    assert s.map.finish_request(3) && !s.map.notice.undo && s.map.trial.undo == 0
+    assert s.map.notice.text == "Move incomplete. Check the current routes."
+}
+
+test "reordering a shared destination under a stationary drag keeps the badge and lead together" {
+    for lanes in [false,true] {
+        let s = State {}
+        s.wait_for_view()
+        s.map.trial.guarded = true
+        let b = example_view()
+        b[416] = 1; b[417] = 3; b[420] = 21
+        assert s.observe(b,1)
+        s.apply(.Map(.Toggle))
+        s.map.set_lanes(lanes)
+        let size = ui.Size { w: 1280.0,h: 688.0 }
+        let a = s.map.puck(0,size)
+        let at = s.map.destination(4,size).translate(-36.0,0.0)
+        s.map.pointer(point(.Press,a),size)
+        s.map.pointer(point(.Motion,at),size)
+        let shown = s.map.puck(0,size)
+        assert s.map.drop_hints[4] == "Release to move X to Link In 4   ·   Esc cancels"
+        b[208] = 2; b[316] = 21; b[420] = 17; b[424] = 89
+        assert s.observe(b,2) && s.map.held(1) && !s.map.held(0)
+        assert s.map.drop_hints[4] == "Release to move Y to Link In 4   ·   Esc cancels"
+        assert s.map.puck(1,size).dist(shown) < 0.001
+        let .Some(lead) = s.map.lead(1,size) else { assert false; return }
+        assert lead.0.dist(shown) < 0.001 && lead.1 == s.map.destination(4,size)
+        s.map.pointer(point(.Release,at),size)
+        assert s.map.trial.request[4] == 4 && s.map.trial.request[28] == 17 && s.map.trial.request[16] == 1
+    }
+}
+
+test "trial keeps the grab revision through reorder and ignores late replies after timeout or feed loss" {
+    let s = State {}
+    s.wait_for_view()
+    s.map.trial.enabled = true
+    let b = example_view()
+    b[417] = 3; b[420] = 21
+    assert s.observe(b,1)
+    s.apply(.Map(.Toggle))
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    let p = s.map.puck(0,size)
+    let target = zone_center(3,size)
+    s.apply(.Map(.Pointer(point(.Press,p),size)))
+    b[208] = 2; b[316] = 21; b[420] = 17
+    assert s.observe(b,2) && s.map.held(1) && !s.map.held(0)
+    s.apply(.Map(.Pointer(point(.Motion,target),size)))
+    assert s.map.pulling(1) && !s.map.pulling(0)
+    s.apply(.Map(.Pointer(point(.Release,target),size)))
+    assert s.map.trial.pending && s.map.trial.request[16] == 1 && s.map.trial.request[28] == 17
+    s.map.trial.sent = 3
+    assert s.map.finish_request(1_500_000_003) && !s.map.trial.pending
+    s.apply(.Map(.Send(2,true,size)))
+    assert s.map.trial.sequence == 2
+    s.wait_for_view()
+    assert !s.map.trial.pending && s.map.trial.enabled && s.map.trial.sequence == 2
+    assert s.observe(b,2_000_000_000)
+    s.apply(.Map(.Send(2,true,size)))
+    s.map.receive_receipt(receipt(2,2,0,2))
+    assert s.map.trial.sequence == 3 && !s.map.finish_request(2_000_000_001)
+}
+
+test "trial refuses truncated views and keeps mixer and demo actions locked" {
+    let s = State {}
+    s.wait_for_view()
+    s.map.trial.enabled = true
+    let b = example_view()
+    b[5] = 2
+    assert s.observe(b,1)
+    s.apply(.Map(.Toggle))
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    let p = s.map.puck(0,size)
+    s.apply(.Map(.Send(1,true,size)))
+    s.apply(.Map(.Speakers(true)))
+    s.apply(.Map(.Pointer(point(.Middle,p),size)))
+    s.apply(.Map(.Pointer(point(.Wheel(20.0),p),size)))
+    s.apply(.Gain(0,0.0,s.map.monitor.revision))
+    assert !s.map.trial.pending && !s.map.muted[0] && s.map.volume[0] == 80
+    assert s.map.devices[0] == OUTPUT_DOMAIN+7 && s.gain[0] == -6.0
+}
+
+test "an output-only page accepts Everything but never upgrades an empty selection" {
+    let s = State {}
+    s.wait_for_view()
+    s.map.trial.enabled = true
+    let b = example_view()
+    b[825] = 0
+    assert s.observe(b,1)
+    s.apply(.Map(.Toggle))
+    s.apply(.Map(.Page(false)))
+    assert s.observe(b,2) && s.map.live == 0
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    s.apply(.Map(.Send(5,false,size)))
+    assert !s.map.trial.pending
+    s.apply(.Map(.Send(5,true,size)))
+    assert s.map.trial.pending && s.map.trial.request[5] == 0
+    assert s.map.trial.request[6] == 1 && s.map.trial.request[24] == 8
+}
+
+test "an output-only page moves the Everything pill and releases the captured revision" {
+    let s = State {}
+    s.wait_for_view()
+    s.map.trial.guarded = true
+    let b = example_view()
+    b[825] = 0
+    assert s.observe(b,1)
+    s.apply(.Map(.Toggle))
+    s.apply(.Map(.Page(false)))
+    assert s.observe(b,2) && s.map.live == 0
+    let size = ui.Size { w: 1280.0,h: 688.0 }
+    let orb = s.map.orb(size)
+    let dest = zone_center(5,size)
+    s.map.pointer(point(.Press,orb),size)
+    s.map.pointer(point(.Motion,dest),size)
+    assert s.map.orb(size).dist(dest) < 0.001
+    s.map.pointer(point(.Release,dest),size)
+    assert s.map.trial.pending && s.map.trial.grabbed_at == 0
+    assert s.map.trial.request[5] == 0 && s.map.trial.request[6] == 1 && s.map.trial.request[7] == 1
+    assert s.map.trial.request[24] == 8 && s.map.trial.request[16] == 1
+}
+
+test "monitor previews Everything and app cables and settles without a routing command" {
+    for lanes in [false,true] {
+        let s = State {}
+        s.wait_for_view()
+        let b = example_view()
+        b[49] = 3; b[50] = 1
+        assert s.observe(b,1) && s.map.monitor.link_status == 3 && s.map.monitor.linked == 1
+        b[49] = 2; b[50] = 2
+        assert s.observe(b,2) && s.map.monitor.link_status == 2 && s.map.monitor.linked == 2
+        s.apply(.Map(.Toggle))
+        if lanes { s.apply(.Map(.Layout)) }
+        let size = ui.Size { w: 3440.0,h: 980.0 }
+        let clock = Clock {}
+        for all in [true,false] {
+            let start = if all { s.map.orb(size) } else { s.map.puck(0,size) }
+            let dest = s.map.destination(3,size)
+            s.apply(.Map(.Pointer(point(.Press,start),size)))
+            assert s.map.drag.active && s.map.grabbed == 1
+            s.apply(.Map(.Pointer(point(.Motion,dest),size)))
+            assert s.map.drag.hover == .Some(3) && s.map.pulling(0)
+            let at = if all { s.map.orb(size) } else { s.map.puck(0,size) }
+            assert at.dist(dest) < 0.01 && s.map.lead(0,size) is .Some(_)
+            s.apply(.Map(.Pointer(point(.Release,dest),size)))
+            assert s.map.open && !s.map.drag.active && !s.map.trial.pending && s.map.trial.sequence == 0
+            assert s.map.routes.output[0] == 1 && s.map.undo is .None && s.map.notice.text != ""
+            let _ = clock.advance(mut s,1)
+            assert clock.effects_due != 0
+            assert clock.advance(mut s,3_000_000_001)
+            assert s.map.orb(size) == s.map.orb_slot(size) && s.map.puck(0,size) == s.map.rest(0,size)
+        }
+    }
+}
+
+test "Orbit drag keeps the cable on the moving app and a real destination across gaps" {
+    let s = State {}
+    s.wait_for_view()
+    let b = example_view()
+    b[312] = 5
+    assert s.observe(b,1)
+    s.apply(.Map(.Toggle))
+    let size = ui.Size { w: 3440.0,h: 980.0 }
+    let start = s.map.puck(0,size)
+    let output = s.map.destination(s.map.devices[0],size)
+    let gap = orbit_point(size,729.0,432.0)
+    let port = s.map.destination(2,size)
+    assert s.map.routes.output[0] == s.map.devices[0] && start != output
+    s.apply(.Map(.Pointer(point(.Press,start),size)))
+    for at in [gap,port.translate(10.0,0.0),port,gap] {
+        s.apply(.Map(.Pointer(point(.Motion,at),size)))
+        let .Some(cable) = s.map.lead(0,size) else { assert false; return }
+        assert cable.0 == s.map.puck(0,size) && cable.0 != start
+        if at == gap {
+            assert s.map.drag.hover is .None && cable.1 == output
+        } else {
+            assert s.map.drag.hover == .Some(2) && cable.1 == port
+        }
+    }
+    s.apply(.Map(.Pointer(point(.Motion,s.map.destination(0,size)),size)))
+    assert s.map.drag.hover == .Some(0) && s.map.lead(0,size) is .None
+    s.apply(.Map(.Escape))
+    let .Some(back) = s.map.lead(0,size) else { assert false; return }
+    assert back.0 == s.map.puck(0,size) && back.1 == output && !s.map.trial.pending
+}
+
+test "hidden Studio returns keep their readings without waking the local mixer for paint" {
+    let s = State {}
+    s.wait_for_view()
+    let b = example_view()
+    b[5] = 205; b[258] = 1; b[26] = 1
+    assert s.observe(b,1)
+    assert !s.observe(b,PERIOD) && s.returns[0].display.present == 1
+    s.apply(.Returns)
+    assert s.observe(b,PERIOD*2)
+    s.apply(.MixerOptions)
+    assert !s.observe(b,PERIOD*3)
+    b[49] = 3
+    assert s.observe(b,PERIOD*4)
+    s.apply(.MixerOptions)
+    assert s.observe(b,PERIOD*5)
+}

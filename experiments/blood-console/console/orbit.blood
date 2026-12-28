@@ -1,0 +1,191 @@
+namespace console
+
+priv fn port_ink(key: u64, light: bool, accent: u8) -> u32 {
+    if key == 5 { return if light { 0xab4c22u32 } else { 0xf69b6bu32 } }
+    if key == 6 { return if light { 0x22668fu32 } else { 0x89cdecu32 } }
+    if key >= 1 && key <= 4 && !light && accent == 0 {
+        return [0xa5d6bfu32,0xaac4e8,0xc8aedf,0xe5c596][key-1]
+    }
+    tint(key,light,accent)
+}
+
+@derive(Copy)
+struct MapGlow {
+    alpha: f32 = 0.0
+    blur: f32 = 0.0
+    spread: f32 = 0.0
+}
+
+// Match the GPUI orbit view. Slow presenters keep static highlights
+// and drop feedback without restarting the cable clock.
+fn SoundMap.glow(m: SoundMap, key: u64) -> MapGlow {
+    if key == EVERYTHING {
+        if m.drag.source == .Some(EVERYTHING) && m.drag.moved {
+            return MapGlow { alpha: 0.7,blur: 60.0,spread: 2.0 }
+        }
+        let moving = !m.reduced && (m.flow.active != 0 || m.flowing(m.flow.playing))
+        let pulse = if moving { (m.flow.orb_phase*3.141593).sin().abs()*0.15 } else { 0.08f32 }
+        return MapGlow { alpha: 0.25+pulse,blur: 30.0,spread: 2.0 }
+    }
+    let id = m.zone(key)
+    if id == ABSENT || key == 0 { return MapGlow {} }
+    let hot = m.drag.hover == .Some(id)
+    if key == STUDIO {
+        let visible = m.flow.active != 0
+        let peak = 0.0f32
+        for i in 0..4u64 {
+            if m.count(i+1) > 0 || (m.monitor.enabled && !m.monitor.local && m.monitor.counts[i] > 0) { visible = true }
+            peak = peak.max(m.flow.level[i])
+        }
+        if m.reduced { peak = 0.0 }
+        if hot { peak = 1.0 }
+        else if !visible { return MapGlow {} }
+        return MapGlow { alpha: 0.15+peak*0.35,blur: 20.0+peak*40.0,spread: peak*6.0 }
+    }
+    if hot { return MapGlow { alpha: 0.55,blur: 40.0,spread: 8.0 } }
+    let level = if !m.reduced && key <= 4 { m.flow.level[key-1] } else { 0.0f32 }
+    MapGlow { alpha: 0.1+level*0.5,blur: 8.0+level*30.0,spread: level*6.0 }
+}
+
+// Blood's built-in box shadow is black. Paint a soft coloured silhouette
+// on the plane, without adding layout, hit targets or accessibility nodes.
+priv fn halo(mut v: ui.View<Msg>, q: ui.canvas.Pt, w: f32, h: f32, radius: f32,
+    ink: u32, k: f32, glow: MapGlow) {
+    if glow.alpha <= 0.0 { return }
+    let reach = (glow.blur+glow.spread)*k
+    let layers = reach.ceil().clamp(6.0,36.0).to_u64()
+    let face = ui.Rect.new(q.x-w*0.5,q.y-h*0.5,w,h)
+    let color = plasma.ink(ink)
+    let previous = 0.0f32
+    for i in 0..layers {
+        let u = (layers-i-1).to_f32()/layers.to_f32()
+        let d = reach*u
+        let x = ((d/k-glow.spread)/glow.blur+1.0)*0.5
+        // Soften the bright fringe in Blood's linear blending space.
+        // Account for the alpha of the larger fills already underneath.
+        let coverage = glow.alpha*(1.0-x*x*(3.0-2.0*x))
+        let alpha = coverage*(0.27+0.49*coverage)
+        let opacity = (alpha-previous)/(1.0-previous)
+        previous = alpha
+        let pad = d+reach*0.5/layers.to_f32()
+        let _ = v.paint_rect(ui.PaintRect { at: face.inset(-pad),radius: radius+pad,
+            fill: ui.Color { a: opacity,..color } })
+    }
+}
+
+priv fn face_radius(m: SoundMap, key: u64, size: ui.Size) -> f32 {
+    let r = port_radius(key,size)
+    if m.drag.hover == .Some(m.zone(key)) { r*1.1 } else { r }
+}
+
+priv fn orbit_glows(m: SoundMap, mut v: ui.View<Msg>, size: ui.Size, light: bool) {
+    let wide = wide_orbit(size)
+    let k = if wide { orbit_scale(size) } else { 0.75f32 }
+    for key in 1..7u64 {
+        if m.zone(key) == ABSENT { continue }
+        let r = face_radius(m,key,size)
+        halo(mut v,zone_center(key,size),r*2.0,r*2.0,r,port_ink(key,light,m.accent),k,m.glow(key))
+    }
+    let hub = zone_rect(STUDIO,size,false)
+    halo(mut v,center_of(hub),hub.w,hub.h,if wide { 20.0*k } else { 12.0 },
+        port_ink(1,light,m.accent),k,m.glow(STUDIO))
+    if !m.all_covered(size) {
+        let r = orb_radius(size)
+        halo(mut v,m.orb(size),r*2.0,r*2.0,r,0xc1a9d8,k,m.glow(EVERYTHING))
+    }
+}
+
+priv fn shortcut_tag(mut v: ui.View<Msg>, key: u64, q: ui.canvas.Pt, k: f32, p: plasma.Palette) {
+    let tag = v.style(ui.Style { font: ui.Font.aligned(11.0*k,ui.FACE_MEDIUM,.Center),
+        color: .Some(plasma.ink(p.muted)),bg: .Some(plasma.ink(p.surface)),
+        border: .Some(plasma.ink(p.border)),border_w: 1.0,radius: 5.0 })
+    let text = caption(mut v,p.muted,11.0*k)
+    v.row_at("hint",key,ui.Box { h: .Fill,pad: ui.Insets { left: q.x-9.0*k,top: q.y-9.0*k } }) { mut v =>
+        v.row("key",ui.Box { style: tag,w: .Fixed(18.0*k),h: .Fixed(18.0*k),align: .Center,justify: .Center }) { mut v =>
+            v.text("text",if key == STUDIO { "S" } else { "${key}" },text)
+        }
+    }
+    v.decorative()
+}
+
+priv fn wide_zones(m: SoundMap, mut v: ui.View<Msg>, size: ui.Size, p: plasma.Palette, light: bool) {
+    let k = orbit_scale(size)
+    let title = caption(mut v,p.text,13.0*k)
+    let detail = caption(mut v,p.muted,11.5*k)
+    for key in 0..8u64 {
+        let id = m.zone(key)
+        if id == ABSENT { continue }
+        let over = m.drag.hover == .Some(id)
+        if key == STUDIO || key == 0 {
+            let r = zone_rect(key,size,false)
+            let hub = key == STUDIO
+            let q = center_of(r)
+            let panel = v.style(ui.Style { radius: 20.0*k,
+                bg: .Some(ui.Color.from_rgb(if over { p.hover } else { p.surface },if hub || over { 0.97 } else { 0.22 })),
+                border: .Some(if over { plasma.ink(p.accent) } else { ui.Color.from_rgb(p.muted,if hub { 0.12 } else { 0.26 }) }),
+                border_w: if over { 2.0 } else { 1.0 } })
+            v.row_at("zone",key,ui.Box { h: .Fill,pad: ui.Insets { left: r.x,top: r.y } }) { mut v =>
+                v.rect("panel",ui.Box { style: panel,w: .Fixed(r.w),h: .Fixed(r.h) })
+            }
+            if hub {
+                let locked = m.monitor.enabled && (!m.monitor.studio_ready || m.monitor.local || m.monitor.phase != 2)
+                let mixed = m.monitor.local && m.monitor.studio_ready && m.monitor.phase == 2 && m.monitor.active != 0
+                let status = if mixed { "App sends · faders locked" } else if locked { "Idle · faders locked" }
+                    else if m.read_only() { "Read only" } else { "Linux sends" }
+                let name = caption(mut v,if locked { p.muted } else { p.text },17.0*k)
+                let hint = caption(mut v,if locked && !mixed && !light { 0xe8958b } else { p.muted },11.5*k)
+                at(mut v,key,q.translate(0.0,-11.0*k),r.w,28.0*k,"BEACN Studio",name)
+                at(mut v,key+10,q.translate(0.0,16.0*k),r.w,20.0*k,status,hint)
+            } else {
+                at(mut v,key,ui.canvas.Pt.new(q.x,r.bottom()-34.0*k),r.w,20.0*k,"Not linked",title)
+                at(mut v,key+10,ui.canvas.Pt.new(q.x,r.bottom()-15.0*k),r.w,17.0*k,"follows default",detail)
+            }
+            shortcut_tag(mut v,key,ui.canvas.Pt.new(r.right()-10.0*k,r.y),k,p)
+            continue
+        }
+        let q = zone_center(key,size)
+        let r = face_radius(m,key,size)
+        let n = m.count(id)
+        let color = port_ink(key,light,m.accent)
+        let face = v.style(ui.Style { radius: r,bg: .Some(plasma.ink(if over { p.hover } else { p.control })) })
+        v.row_at("port",id,ui.Box { h: .Fill,pad: ui.Insets { left: q.x-r,top: q.y-r } }) { mut v =>
+            v.rect("face",ui.Box { style: face,w: .Fixed(2.0*r),h: .Fixed(2.0*r) })
+        }
+        if !m.covered(q,size) && key <= 4 {
+            let num = caption(mut v,color,26.0*k)
+            at(mut v,key,q,50.0*k,42.0*k,"${key}",num)
+        }
+        let above = key == 3 || key == 4
+        let y = if above { -r-32.0*k } else { r+18.0*k }
+        let name = if key <= 4 { "Link In ${key}" } else { short_name(m.outputs[key-5],20) }
+        let apps = if n == 0 { "empty" } else if n == 1 { "1 app" } else { "${n} apps" }
+        at(mut v,key+10,q.translate(0.0,y),160.0*k,19.0*k,name,title)
+        at(mut v,key+30,q.translate(0.0,y+18.0*k),106.0*k,17.0*k,apps,detail)
+        shortcut_tag(mut v,key,q.translate(r*0.77,-r),k,p)
+    }
+}
+
+priv fn orbit_handle(m: SoundMap, mut v: ui.View<Msg>, size: ui.Size, p: plasma.Palette) {
+    let r = orb_radius(size)
+    let q = m.orb(size)
+    let active = m.drag.source == .Some(EVERYTHING)
+    let ink = if active { p.accent } else { 0xbda4dfu32 }
+    let k = if wide_orbit(size) { orbit_scale(size) } else { 0.95f32 }
+    let bg = v.style(ui.Style { radius: r,bg: .Some(plasma.ink(p.control)),
+        border: .Some(plasma.ink(ink)),border_w: if active { 3.0 } else { 2.0 } })
+    v.row("all",ui.Box { h: .Fill,pad: ui.Insets { left: q.x-r,top: q.y-r } }) { mut v =>
+        v.stack("bubble",ui.Box { w: .Fixed(r*2.0),h: .Fixed(r*2.0),style: bg }) { mut v =>
+            v.canvas_static("glyph",ui.Size { w: r*2.0,h: r*2.0 }) { mut c =>
+                let mid = ui.canvas.Pt.new(r,r)
+                ring(mut c,mid,r*0.12,pen(p.text,2.0))
+                for a in [0.0f32,3.141593] {
+                    c.arc(mid,r*0.4,a+0.32,a+2.82,pen(p.text,2.0))
+                }
+                for sign in [-1.0f32,1.0] { ring(mut c,mid.translate(sign*r*0.39,-sign*r*0.1),r*0.07,pen(ink,2.0)) }
+            }
+            v.describe_image("Drag Everything")
+        }
+    }
+    let label = caption(mut v,p.text,12.0*k)
+    if !active || !m.drag.moved { at(mut v,80,q.translate(0.0,r+13.0*k),120.0*k,18.0*k,"Everything",label) }
+}

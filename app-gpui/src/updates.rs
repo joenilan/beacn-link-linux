@@ -258,6 +258,12 @@ impl Updates {
         }
     }
 
+    // Avoid cloning release notes on every companion tick.
+    #[cfg(feature = "blood-monitor")]
+    pub(crate) fn settings_status(&self) -> (UpdateMode, &Phase, bool) {
+        (self.mode, &self.phase, self.busy())
+    }
+
     pub fn view(&self) -> UpdateView {
         UpdateView {
             phase: self.phase.clone(),
@@ -1574,6 +1580,27 @@ mod tests {
     }
 
     #[test]
+    fn opt_in_blood_preview_is_outside_the_v_tag_feed() {
+        // This parser is also deployed in 0.1.13. The prerelease flag alone
+        // doesn't isolate a preview. Keep its tag outside the v namespace.
+        let preview = serde_json::json!({
+            "tag_name": "blood-preview-0.2.0-beta.1", "draft": false,
+            "prerelease": true, "assets": []
+        });
+        let feed = |rows: &[serde_json::Value]| {
+            parse_releases(
+                &serde_json::to_vec(rows).unwrap(),
+                InstallKind::Rpm,
+                "0.1.13",
+            )
+            .unwrap()
+        };
+        assert!(feed(std::slice::from_ref(&preview)).is_none());
+        let next = serde_json::json!({"tag_name": "v0.1.14", "draft": false, "assets": []});
+        assert_eq!(feed(&[preview, next]).unwrap().version, "0.1.14");
+    }
+
+    #[test]
     fn picks_highest_published_semver() {
         let c = parse_releases(feed().as_bytes(), InstallKind::Rpm, "0.1.3")
             .unwrap()
@@ -1999,14 +2026,24 @@ mod tests {
                 .mode()
                 & 0o777
         };
-        assert_eq!(mode(".local/bin/linx"), 0o755);
+        // The installer creates files with the caller's umask. Observe it
+        // with a private fixture instead of changing it for other tests.
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(home.join("mode-probe"))
+            .unwrap();
+        let allowed = mode("mode-probe");
+        assert_eq!(mode(".local/bin/linx"), 0o755 & allowed);
         assert_eq!(
             mode(".local/share/applications/io.github.linx.desktop"),
-            0o644
+            0o644 & allowed
         );
         assert_eq!(
             mode(".local/share/icons/hicolor/scalable/apps/io.github.linx.svg"),
-            0o644
+            0o644 & allowed
         );
         assert!(!home.join(".local/lib").exists());
         assert!(

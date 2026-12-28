@@ -11,7 +11,13 @@ LinX is **unofficial and not affiliated with BEACN**. It is experimental
 compatibility software, not a BEACN product or a replacement for BEACN App on
 Windows.
 
-![LinX native Console with Spotify on Link 2 Out](assets/screenshots/linx-console.png)
+**LinX 0.2.0 Beta 1** is an opt-in Blood and Plasma desktop for Linux x86_64.
+See the [installation and rollback guide](packaging/PREVIEW.md). The beta
+controls real audio and shares your LinX settings. The
+[regular release](https://github.com/joenilan/beacn-link-linux/releases/latest)
+still uses the [Rust console](assets/screenshots/linx-console.png).
+
+![Blood desktop with synthetic application and meter data](assets/screenshots/linx-blood-preview.png)
 
 ## What works today
 
@@ -218,6 +224,7 @@ and BEACN Link are referenced only to identify the compatibility target.
 ## Further reading
 
 - [How LinX works](docs/link-console.md)
+- [Experimental Blood port milestones](docs/blood-milestones.md)
 - [96 kHz fix for the normal Studio Link profile](integrations/wireplumber/README.md)
 - [Contributing](CONTRIBUTING.md)
 - [Developer control socket](docs/native-control.md)

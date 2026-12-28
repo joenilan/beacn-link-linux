@@ -1,0 +1,9 @@
+// Stock Blood has no xdg_activation_v1. Decline before requesting bytes.
+namespace console
+
+fn can_activate(window: ui.Window) -> bool needs { ui.WaylandHost } { false }
+
+fn submit_activation(window: ui.Window, mut token: [u8]) -> bool needs { ui.WaylandHost } {
+    for i in 0..token.len { token[i] = 0 }
+    false
+}

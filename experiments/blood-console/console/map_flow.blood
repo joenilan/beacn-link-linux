@@ -1,0 +1,155 @@
+namespace console
+
+// Sound Map consumes linear stereo readings, never the mixer's dB or peak holds.
+// Keep the travelled fraction of one bead spacing so a louder sample changes
+// speed without jumping backward or multiplying by the age of the window.
+struct Flow {
+    level: [f32;4] = [0.0;4]
+    pulse: [f32;4] = [0.0;4]
+    attack: [f32;4] = [0.0;4]
+    studio: [f32;4] = [0.0;4]
+    app: [f32;4] = [0.0;4]
+    // Fraction of one |sin(2t)| cycle on the existing cable clock.
+    orb_phase: f32 = 0.0
+    active: u64 = 0
+    playing: u64 = 0
+    last_sample: u64 = 0
+}
+
+fn State.playing(s: State) -> u64 {
+    if s.paused { return 0 }
+    let mask = 0u64
+    for i in 0..4u64 {
+        if (s.map.live & APPS[i]) == 0 || s.map.muted[i] || s.map.volume[i] == 0 { continue }
+        let out = s.map.routes.output[i]
+        if s.map.device_silent(out) { continue }
+        if out >= 1 && out <= 4 && (s.muted[out-1] || s.gain[out-1] <= -60.0) { continue }
+        mask = mask | APPS[i]
+    }
+    mask
+}
+
+fn SoundMap.pulling(m: SoundMap, i: u64) -> bool {
+    if m.monitor.enabled && m.drag.source != .Some(EVERYTHING) { return m.drag.moved && m.held(i) }
+    m.drag.moved && (m.grabbed & APPS[i]) != 0
+}
+
+fn SoundMap.flowing(m: SoundMap, playing: u64) -> bool {
+    for i in 0..4u64 {
+        if (playing & APPS[i]) == 0 { continue }
+        if m.pulling(i) || (!m.lanes && m.routes.output[i] != 0) { return true }
+    }
+    false
+}
+
+// Keep previews separate from the route that feeds the actual Studio meter.
+fn SoundMap.preview(m: SoundMap, i: u64) -> u64 {
+    if m.pulling(i) {
+        if m.drag.source == .Some(EVERYTHING) { return EVERYTHING }
+        if m.drag.hover is .Some(dest) { return dest }
+    }
+    m.routes.output[i]
+}
+
+fn peak_of(reading: meters.Reading) -> f32 {
+    if reading.present == 0 { return 0.0 }
+    let peak = 0.0f32
+    for side in reading.peak {
+        if side.is_finite() { peak = peak.max(side) }
+    }
+    peak.min(1.0)
+}
+
+// A sustained peak can mask the beat. Give the cable a faster envelope
+// with room for the RMS to move, even when the peak stays at full scale.
+// The peak bounds the response and still shows brief transients on its own.
+priv fn cable_drive(reading: meters.Reading, peak: f32) -> f32 {
+    let rms = 0.0f32
+    for side in reading.rms {
+        if side.is_finite() { rms = rms.max(side) }
+    }
+    0.4*peak+0.6*(2.0*rms).min(peak)
+}
+
+priv fn travel(phase: f32, speed: f32, dt: f32) -> f32 {
+    let next = phase+speed*dt
+    next-next.floor()
+}
+
+fn Flow.opacity(f: Flow, i: u64) -> f32 {
+    if (f.active & APPS[i]) == 0 { 0.08 } else { 0.35+f.pulse[i]*0.65 }
+}
+
+fn Flow.speed(f: Flow, dest: u64) -> f32 {
+    if dest == EVERYTHING { return 2.0 }
+    if dest < 1 || dest > 4 { return 1.25 }
+    0.8+f.level[dest-1]*1.5+4.5*f.attack[dest-1]
+}
+
+// The native receiver coalesces packets. Use fractional ticks so the dots
+// keep moving at the same speed through uneven frames. A gap past the
+// reader's timeout starts a fresh envelope instead of replaying old motion.
+fn SoundMap.follow_live(mut m: SoundMap, mix: [meters.Reading;4], playing: u64, now: u64) {
+    let last = m.flow.last_sample
+    let elapsed = if last != 0 && now > last { now-last } else { 0u64 }
+    if elapsed > FEED_STALE_NS { m.flow = Flow {} }
+    let steps = if elapsed > FEED_STALE_NS { 0.0f32 } else { elapsed.to_f32()/PERIOD.to_f32() }
+    m.follow(mix,playing,steps)
+    m.flow.last_sample = now
+}
+
+// Keep GPUI's slower peak release for the halos and travel speed.
+fn SoundMap.follow(mut m: SoundMap, mix: [meters.Reading;4], playing: u64, steps: f32) {
+    let dt = steps*0.033
+    let decay = if steps == 1.0 { 0.9f32 } else { 0.9f32.pow(steps) }
+    let pulse_decay = if steps == 1.0 { 0.65f32 } else { 0.65f32.pow(steps) }
+    let f = m.flow.clone()
+    let previous = f.active
+    f.playing = playing & m.live
+    f.active = 0
+    for i in 0..4u64 {
+        let out = m.routes.output[i]
+        if (f.playing & APPS[i]) != 0 && out >= 1 && out <= 4 {
+            f.active = f.active | APPS[out-1]
+        }
+    }
+    if m.monitor.enabled {
+        f.active = 0
+        for i in 0..4u64 {
+            if (m.monitor.active & APPS[i]) != 0 && mix[i].present != 0 {
+                f.active = f.active | APPS[i]
+            }
+        }
+    }
+    for i in 0..4u64 {
+        if (f.active & APPS[i]) == 0 {
+            f.level[i] = 0.0
+            f.pulse[i] = 0.0
+            f.attack[i] = 0.0
+            f.studio[i] = 0.0
+            continue
+        }
+        let peak = peak_of(mix[i])
+        let drive = cable_drive(mix[i],peak)
+        // Compare a rise to this channel's recent level. A quiet beat can
+        // stand out as much as a loud one. Ignore the first reading and
+        // small fluctuations near silence. A sustained tone settles.
+        if (previous & APPS[i]) != 0 {
+            let rise = (drive-f.pulse[i]-0.004)/(0.025+0.24*f.pulse[i])
+            f.attack[i] = (f.attack[i]*pulse_decay).max(rise.min(1.0))
+        }
+        f.pulse[i] = drive+(f.pulse[i]-drive).max(0.0)*pulse_decay
+        let level = if peak >= f.level[i] { peak } else { peak+(f.level[i]-peak)*decay }
+        f.level[i] = level
+        f.studio[i] = travel(f.studio[i],0.6+level*1.6+4.5*f.attack[i],dt)
+    }
+    if f.active != 0 || m.flowing(f.playing) {
+        f.orb_phase = travel(f.orb_phase,2.0/3.141593,dt)
+    } else { f.orb_phase = 0.0 }
+    for i in 0..4u64 {
+        if (f.playing & APPS[i]) == 0 { f.app[i] = 0.0; continue }
+        let dest = m.preview(i)
+        if dest != 0 || m.pulling(i) { f.app[i] = travel(f.app[i],f.speed(dest),dt) }
+    }
+    m.flow = f
+}

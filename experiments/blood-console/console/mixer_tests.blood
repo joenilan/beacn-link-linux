@@ -1,0 +1,308 @@
+namespace console
+
+priv fn strip_id(i: u64) -> ui.Id {
+    ui.key("console").child("bank").child("channels").child("strip").index(i).child("body")
+}
+
+priv fn fader_id(i: u64) -> ui.Id {
+    plasma.slider_id(strip_id(i).child("mix").child("gain"))
+}
+
+fn input(mut w: ui.Scene<Msg>, mut s: State, mut shell: ui.FakeShell, ev: ui.Input) {
+    w.input_with(mut s,ev,draw,on)
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+}
+
+test "the console keeps its faders while a separate Sound Map opens" {
+    let s = State {}
+    let parent = ui.Scene.new<Msg>(840.0,548.0)
+    let shell = ui.FakeShell {}
+    let _ = parent.step_with(s,mut shell,ui.OutlineText {},mixer)
+    let map = ui.key("console").child("header").child("map")
+    let button = parent.rect_of(map) ?? ui.Rect.zero()
+    assert button.w > 0.0
+    let x = button.x+button.w/2.0
+    let y = button.y+button.h/2.0
+    parent.input_with(mut s,.Down { x,y },mixer,on)
+    parent.input_with(mut s,.Up { x,y },mixer,on)
+    assert s.map.open
+    let _ = parent.step_with(s,mut shell,ui.OutlineText {},mixer)
+    assert parent.rect_of(fader_id(0)) is .Some(_)
+    assert parent.rect_of(ui.key("map").child("plane")) is .None
+    let overlay = ui.Scene.new<Msg>(1280.0,800.0)
+    let _ = overlay.step_with(s,mut shell,ui.OutlineText {},draw)
+    assert overlay.rect_of(ui.key("map").child("plane")) is .Some(_)
+    assert overlay.rect_of(fader_id(0)) is .None
+}
+
+test "gain uses the LinX silent stop and rejects proposals outside the range" {
+    let s = State {}
+    s.apply(.Gain(0,-61.0,0))
+    s.apply(.Gain(0,1.0,0))
+    s.apply(.Gain(0,std.f32.NAN,0))
+    s.apply(.Gain(4,-30.0,0))
+    assert s.gain[0] == -6.0
+    assert linear(-60.0) == 0.0 && linear(-59.0) > 0.0 && linear(0.0) == 1.0
+    assert (linear(-20.0)-0.1).abs() < 0.00001
+    assert label(-60.0) == "Silent" && label(0.0) == "0 dB"
+}
+
+test "long mixer sleep requires a settled pause with no pending work" {
+    let clock = Clock {}
+    let s = State { paused: true }
+    assert clock.mixer_wait_ms(1,s,false) == IDLE_POLL_MS
+    assert clock.mixer_wait_ms(1,s,true) == 2000
+    assert clock.mixer_wait_ms(1,State {},false) == 2000
+    s.map.monitor.enabled = true
+    assert clock.mixer_wait_ms(1,s,false) == 2000
+    s.map.monitor.enabled = false
+    clock.effects_due = 16_000_001
+    assert clock.mixer_wait_ms(1,s,false) == 16
+    clock.due = 5_000_001
+    assert clock.mixer_wait_ms(1,s,false) == 5
+}
+
+test "silent and muted sends keep independent returns, pause stops scheduling" {
+    let s = State {}
+    let clock = Clock {}
+    s.apply(.Gain(0,-60.0,0))
+    s.apply(.Mute(1,0))
+    assert clock.advance(mut s,1) && clock.wait_ms(1) == 33
+    assert !clock.advance(mut s,PERIOD)
+    for i in 0..4u64 {
+        assert s.sends[i].display.present == 1
+        assert (s.sends[i].display.rms[0] == -60.0) == (i < 2)
+        assert s.returns[i].display.rms[0] > -60.0
+    }
+    assert clock.advance(mut s,PERIOD*5+1) && clock.tick == 6
+    assert !clock.advance(mut s,PERIOD*5+1)
+    s.apply(.Pause)
+    assert !clock.advance(mut s,PERIOD*6+1) && clock.wait_ms(PERIOD*6+1) == 2000
+    assert s.sends[3].display.present == 0 && s.returns[2].display.present == 0
+    s.apply(.Gain(0,-1.0,0))
+    s.apply(.Mute(1,0))
+    s.apply(.Reset)
+    assert s.gain[0] == -60.0 && s.muted[1]
+    s.apply(.Pause)
+    assert clock.advance(mut s,PERIOD*7+1)
+    s.apply(.Reset)
+    assert s.gain[0] == -6.0 && s.muted[1]
+}
+
+test "the studio background covers both margins and all fractional strip boundaries" {
+    let bank = ui.key("console").child("bank")
+    let gutters = bank.child("gutters")
+    for width in [660.0f32,840.0,1001.0,1002.0,1280.0] {
+        let w = ui.Scene.new<Msg>(width,548.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(State {},mut shell,ui.OutlineText {},draw)
+        let left = w.rect_of(gutters.child("left")) ?? ui.Rect.zero()
+        let right = w.rect_of(gutters.child("right")) ?? ui.Rect.zero()
+        assert left.x == 0.0 && left.right() >= 18.0 && right.x <= width-18.0 && right.right() == width
+        for i in 0..4u64 {
+            let strip = w.rect_of(bank.child("channels").child("strip").index(i)) ?? ui.Rect.zero()
+            assert strip.w == (width-42.0)/4.0 && strip.x == 18.0+i.to_f32()*(strip.w+2.0)
+            assert strip.y == left.y && strip.bottom() == right.bottom() && strip.h == 410.0
+            if i < 3 {
+                let gap = w.rect_of(gutters.child("gap${i}")) ?? ui.Rect.zero()
+                assert gap.x <= strip.right() && gap.right() >= strip.right()+2.0
+                assert gap.w <= 4.0 && gap.y == strip.y && gap.h == strip.h
+            }
+        }
+    }
+}
+
+test "all four Plasma faders stay independent across themes, sizes and input modes" {
+    for light in [false,true] {
+        let s = State { light }
+        let width = if light { 660.0f32 } else { 840.0f32 }
+        let height = if light { 470.0f32 } else { 548.0f32 }
+        let w = ui.Scene.new<Msg>(width,height)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+        for i in 0..4u64 {
+            let id = fader_id(i)
+            let r = w.rect_of(id) ?? ui.Rect.zero()
+            assert r.w > 0.0 && r.h >= 144.0 && r.right() <= width && r.bottom() < height
+            let x = r.x+r.w/2.0
+            let y = r.y+r.h/2.0
+            input(mut w,mut s,mut shell,.Down { x,y })
+            assert w.drag_id() == id && s.gain[i] == -30.0
+            input(mut w,mut s,mut shell,.Move { x: r.right()+8.0,y: r.y-8.0 })
+            assert s.gain[i] == 0.0
+            input(mut w,mut s,mut shell,.Up { x,y: r.bottom()+8.0 })
+            assert s.gain[i] == -60.0 && !w.is_dragging()
+            input(mut w,mut s,mut shell,.Wheel { x,y,dy: -40.0 })
+            assert s.gain[i] == -59.0
+            input(mut w,mut s,mut shell,.Focus(id))
+            input(mut w,mut s,mut shell,.Key { key: .Up })
+            assert s.gain[i] == -58.0
+            // The stock SDK exposes a button. Plasma maps its stable label
+            // and separate formatted value to a slider in the reader build.
+            let .Some(gain) = w.a11y.node(id) else { assert false; return }
+            assert gain.role is .Button && gain.label_len > 0 && std.text.contains(w.a11y.speak(id),"-58 dB")
+            input(mut w,mut s,mut shell,.Key { key: .Home })
+            assert s.gain[i] == -60.0
+            let .Some(silent) = w.a11y.node(id) else { assert false; return }
+            assert silent.label == gain.label && silent.value != gain.value && std.text.contains(w.a11y.speak(id),"Silent")
+            input(mut w,mut s,mut shell,.Key { key: .End })
+            assert s.gain[i] == 0.0
+            let .Some(maximum) = w.a11y.node(id) else { assert false; return }
+            assert maximum.label == gain.label && maximum.value != silent.value && std.text.contains(w.a11y.speak(id),"0 dB")
+            input(mut w,mut s,mut shell,.Down { x,y })
+            input(mut w,mut s,mut shell,.Cancel)
+            input(mut w,mut s,mut shell,.Move { x,y: r.bottom() })
+            assert !w.is_dragging() && s.gain[i] == -30.0
+            for j in 0..4u64 {
+                assert s.gain[j] == (if j <= i { -30.0f32 } else { State {}.gain[j] })
+            }
+        }
+    }
+}
+
+test "pause disables sliders and mute, leaves scene idle and restores mix on resume" {
+    let w = ui.Scene.new<Msg>(840.0,548.0)
+    let shell = ui.FakeShell {}
+    let s = State {}
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    let mute = plasma.toggle_id(strip_id(2).child("mute"))
+    let pause = ui.key("console").child("header").child("pause")
+    input(mut w,mut s,mut shell,.Activate { id: mute })
+    assert s.muted[2] && !s.muted[0]
+    input(mut w,mut s,mut shell,.Activate { id: pause })
+    assert s.paused && w.control(fader_id(2)) is .None
+    input(mut w,mut s,mut shell,.Activate { id: mute })
+    input(mut w,mut s,mut shell,.Activate { id: fader_id(2) })
+    assert s.muted[2] && s.gain[2] == -9.0
+    let kind = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    assert kind is .Idle && !w.wants_frame()
+    input(mut w,mut s,mut shell,.Activate { id: pause })
+    assert !s.paused && w.control(fader_id(2)) is .Some(_) && s.muted[2]
+}
+
+// Inspect the actual passive bars in a committed scene. An empty rail has
+// only a track. Each marker and each filled threshold band adds one stroke.
+priv fn strokes(w: ui.Scene<Msg>, id: ui.Id) -> u32 {
+    let .Some(node) = w.slab.v.decl.find(id) else { return 0 }
+    for record in w.slab.v.decl.canvases.view_of() {
+        if record.node == node { return record.to-record.from }
+    }
+    0
+}
+
+test "Plasma level keeps silence, absent readings, held peaks and the two returns distinct" {
+    let s = State {}
+    let w = ui.Scene.new<Msg>(840.0,548.0)
+    let shell = ui.FakeShell {}
+    let pair = strip_id(0).child("mix").child("levels")
+    let left = pair.child("left")
+    let right = pair.child("right")
+    let bar = strip_id(0).child("return").child("bar")
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    assert strokes(w,left) == 1 && strokes(w,right) == 1 && strokes(w,bar) == 1
+    s.sends[0].display = meters.Display {
+        present: 1, rms: [-45.0,-60.0], peak: [-24.0,-60.0], hold: [-9.0,-15.0]
+    }
+    // Max RMS and peak are taken independently. Return hold is not drawn.
+    s.returns[0].display = meters.Display {
+        present: 1, rms: [-60.0,-12.0], peak: [-3.0,-9.0], hold: [0.0,0.0]
+    }
+    w.invalidate()
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    assert strokes(w,left) == 4 && strokes(w,right) == 2 && strokes(w,bar) == 4
+    s.sends[0].display = meters.Display {
+        present: 1, rms: [0.0,-60.0], peak: [0.0,-60.0], hold: [0.0,-60.0]
+    }
+    w.invalidate()
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    assert strokes(w,left) == 6 && strokes(w,right) == 1
+    input(mut w,mut s,mut shell,.Activate { id: ui.key("console").child("header").child("pause") })
+    assert strokes(w,left) == 1 && strokes(w,right) == 1 && strokes(w,bar) == 1
+}
+
+test "passive meters align with slider travel and never add controls or a frame deadline" {
+    for light in [false,true] {
+        let s = State { light }
+        let clock = Clock {}
+        assert clock.advance(mut s,1)
+        let w = ui.Scene.new<Msg>(660.0,470.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+        for i in 0..4u64 {
+            let pair = strip_id(i).child("mix").child("levels")
+            let bar = strip_id(i).child("return").child("bar")
+            let r = w.rect_of(fader_id(i)) ?? ui.Rect.zero()
+            let l = w.rect_of(pair.child("left")) ?? ui.Rect.zero()
+            let other = w.rect_of(pair.child("right")) ?? ui.Rect.zero()
+            let incoming = w.rect_of(bar) ?? ui.Rect.zero()
+            assert l.y == r.y+plasma.SLIDER_END_INSET && l.h == plasma.slider_travel(r.h)
+            assert other.y == l.y && other.h == l.h
+            let labels = strip_id(i).child("mix").child("labels")
+            for j in 0..6u64 {
+                let db = w.rect_of(labels.child("db${j}")) ?? ui.Rect.zero()
+                let center = db.y+db.h/2.0
+                assert (center-(l.y+l.h*j.to_f32()/5.0)).abs() < 0.01
+            }
+            assert l.right() < other.x && r.right() < l.x && other.right() <= 660.0
+            assert incoming.w > 0.0 && incoming.right() <= 660.0 && incoming.bottom() < 470.0
+            for id in [pair.child("left"),pair.child("right"),bar] {
+                assert w.a11y.node(id) is .None && w.control(id) is .None
+            }
+        }
+        assert !w.wants_frame() && w.next_deadline_ns() is .None
+    }
+}
+
+test "companion window buttons stay reachable at minimum width and separate from routing" {
+    for width in [660.0f32,740.0,788.0,840.0] {
+        let s = State {}
+        s.wait_for_view()
+        let b = example_view()
+        b[5] = 205; b[258] = 1
+        assert s.observe(b,1)
+        let w = ui.Scene.new<Msg>(width,470.0)
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+        for picker in [false,true] {
+            if picker {
+                s.window_action = .Idle
+                input(mut w,mut s,mut shell,.Key { key: .Char { ch: 'f' },mods: ui.Mods { cmd: true } })
+                assert s.picker.open
+            }
+            let root = if picker { ui.key("applications") } else { desktop_root() }
+            let header = root.child("header")
+            let bar = w.rect_of(header) ?? ui.Rect.zero()
+            assert bar.x == FRAME_BORDER && bar.y == FRAME_BORDER && bar.right() == width-FRAME_BORDER
+            let frame = header.child("window")
+            let min = frame.child("minimize").child("action")
+            let close = frame.child("close").child("action")
+            let a = w.rect_of(min) ?? ui.Rect.zero()
+            let c = w.rect_of(close) ?? ui.Rect.zero()
+            let drag = title_drag_extent(s,w)
+            assert drag.w > 110.0 && drag.w < a.x && drag.h >= 56.0
+            assert a.w == 30.0 && a.right() < c.x && c.w == 30.0 && c.right() <= width
+            input(mut w,mut s,mut shell,.Down { x: a.x+15.0,y: a.y+15.0 })
+            input(mut w,mut s,mut shell,.Up { x: a.x+15.0,y: a.y+15.0 })
+            assert s.window_action is .Minimize
+            input(mut w,mut s,mut shell,.Activate { id: close })
+            assert s.window_action is .Close
+            assert !s.paused && !s.map.open && s.picker.open == picker
+        }
+    }
+}
+
+test "window controls do not punch through the settings sheet or the map" {
+    let s = State {}
+    s.wait_for_view()
+    let w = ui.Scene.new<Msg>(840.0,548.0)
+    let shell = ui.FakeShell {}
+    s.apply(.MixerOptions)
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    assert title_drag_extent(s,w).w == 0.0
+    s.apply(.Window(.Close))
+    assert s.mixer_options && s.window_action is .Idle
+    s.apply(.MixerOptions)
+    s.map.open = true
+    s.apply(.Window(.Minimize))
+    assert s.window_action is .Idle
+}

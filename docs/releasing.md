@@ -9,7 +9,38 @@ the Windows streaming PC still uses BEACN App. List only features verified on
 the release build, plus the limits in the README. Do not bundle BEACN
 software, device firmware or proprietary fonts.
 
-## Before tagging
+## Opt-in Blood preview
+
+The [manual preview](../packaging/PREVIEW.md) uses a Linux x86_64 tarball
+and the tag `blood-preview-<version>`. Keep that prefix. The deployed 0.1.13
+updater considers tags beginning with `v` even on GitHub prereleases.
+Keep the preview off the stable package repositories and leave the regular
+GitHub Latest release in place.
+
+Run `packaging/preview.sh` from a clean commit on a Linux x86_64 host with
+Podman, Rust 1.100.1, Blood 0.0.25, Clang, the Wayland development tools,
+patchelf, desktop-file-utils and the [private KWin test dependencies](../experiments/blood-console/README.md).
+Set these paths in the environment.
+
+- `BLOOD_SOURCE` points to [Blood v0.0.25](https://github.com/anomalyco/blood/tree/v0.0.25).
+- `PLASMA_REPO` points to a [Plasma UI](https://github.com/zomlit/plasma-ui)
+  Git checkout with the package at `f2beeb2e` and the activation adapter at
+  `dfe7dbe9`. The script exports each pinned tree independently.
+- `WGPU_ROOT` points to the extracted [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1)
+  Linux x86_64 release zip. `WGPU_SOURCE` points to its source at
+  `6aed50955d934ac36049ba8d002034841633ae02`. Fetch the locked Cargo
+  dependencies for this source and app-gpui before collecting offline notices.
+- `KDE_FAKE_INPUT_XML` points to the Plasma fake-input protocol for testing.
+  Set `PLASMA_ACTIVATION_XML` and `LINX_TEXT_INPUT_XML` if the standard
+  wayland-protocols XML files are installed in a different directory.
+
+The builder compiles the Rust primary inside Debian 13, checks and builds
+the viewer, collects notices, then tests an extracted archive with a private
+home and KWin session. Verify the checksums, the corresponding source commit
+and the uploaded files before making a GitHub prerelease public. Document
+unverified hardware and login cases in the release notes.
+
+## Before tagging a regular release
 
 1. Build the exact commit with the pinned toolchain and locked dependencies,
    using the `studio` feature.

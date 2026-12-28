@@ -1,0 +1,284 @@
+namespace console
+
+priv fn peaks(a: f32, b: f32) -> meters.Reading {
+    meters.Reading { present: 1,peak: [a,b],rms: [0.0;2] }
+}
+
+priv fn near_flow(a: f32, b: f32) -> bool { (a-b).abs() < 0.00001 }
+
+test "Orbit lights follow stereo peaks, local playback and silence without phantom Studio activity" {
+    let m = SoundMap { open: true }
+    let mix = [peaks(0.1,1.0),peaks(0.2,0.0),peaks(0.0,0.0),peaks(0.0,0.0)]
+    m.follow(mix,3,1.0)
+    assert m.glow(1).blur == 38.0 && m.glow(1).spread == 6.0
+    assert m.glow(1).alpha > m.glow(2).alpha && m.glow(2).alpha > m.glow(3).alpha
+    assert m.glow(STUDIO).blur == 60.0 && m.glow(STUDIO).alpha == 0.5
+    m.routes.output = [101;4]
+    m.follow(mix,3,1.0)
+    assert m.glow(STUDIO).alpha == 0.0 && m.glow(1).blur == 8.0
+    assert m.glow(5).alpha == 0.1 && m.glow(5).spread == 0.0
+    let orb = m.glow(EVERYTHING).alpha
+    m.follow(mix,3,4.0)
+    assert m.glow(EVERYTHING).alpha > orb
+    m.follow(mix,0,1.0)
+    assert m.flow.orb_phase == 0.0 && near_flow(m.glow(EVERYTHING).alpha,0.33)
+    m.monitor.enabled = true
+    m.monitor.counts[2] = 1
+    assert m.glow(STUDIO).alpha == 0.15
+    m.monitor.local = true
+    assert m.glow(STUDIO).alpha == 0.0
+}
+
+test "Everything and drop highlights follow the same orbit centers without changing hit areas" {
+    let size = ui.Size { w: 3440.0,h: 980.0 }
+    let m = SoundMap { open: true }
+    let q = zone_center(5,size)
+    let r = port_radius(5,size)
+    let edge = q.translate(r*1.05,0.0)
+    let before = m.target_at(edge,size)
+    m.pointer(plasma.DragInput { kind: .Press,point: m.orb(size) },size)
+    m.pointer(plasma.DragInput { kind: .Motion,point: q },size)
+    assert m.glow(EVERYTHING).alpha == 0.7 && m.glow(EVERYTHING).blur == 60.0
+    assert m.glow(5).alpha == 0.55 && m.glow(5).spread == 8.0
+    assert m.target_at(edge,size) == before && m.glow(6).alpha == 0.1
+    m.reduced = true
+    assert m.glow(5).alpha == 0.55 && m.glow(EVERYTHING).alpha == 0.7
+    m.cancel()
+    m.flow.level[0] = 1.0
+    assert m.glow(5).alpha == 0.1 && m.glow(1).alpha == 0.1
+    assert near_flow(m.glow(EVERYTHING).alpha,0.33)
+}
+
+test "Orbit places the glow behind each face and removes it in Minimal view" {
+    let s = State { map: SoundMap { open: true } }
+    let shell = ui.FakeShell {}
+    let scene = ui.Scene.new<Msg>(3440.0,1440.0)
+    s.map.follow([peaks(1.0,1.0);4],15,1.0)
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    let plane = ui.key("map").child("plane")
+    let area = scene.rect_of(plane) ?? ui.Rect.zero()
+    for key in [1u64,2,3,4,5,6,STUDIO,EVERYTHING] {
+        let face = if key == STUDIO { plane.child("zone").index(key).child("panel") }
+            else if key == EVERYTHING { plane.child("all").child("bubble") }
+            else { plane.child("port").index(s.map.zone(key)).child("face") }
+        let b = scene.rect_of(face) ?? ui.Rect.zero()
+        assert b.w > 0.0
+        let layers = 0u64
+        for paint in scene.slab.v.decl.paints.view_of() {
+            let a = paint.mark.at
+            if center_of(a).translate(area.x,area.y).dist(center_of(b)) < 0.01 {
+                assert a.w > b.w && a.h > b.h && paint.mark.fill.a > 0.0
+                layers += 1
+            }
+        }
+        assert layers >= 6
+    }
+    s.apply(.Map(.Layout))
+    scene.invalidate()
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    assert scene.slab.v.decl.paints.len() == 0
+}
+
+test "raw stereo peaks drive independent Studio brightness and both bead speeds" {
+    let m = SoundMap {}
+    let mix = [peaks(0.2,0.8),peaks(1.7,0.3),peaks(-0.2,0.0),peaks(std.f32.NAN,0.5)]
+    mix[0].rms[1] = 0.4
+    mix[1].rms[0] = 0.5
+    m.follow(mix,15,1.0)
+    assert m.flow.level == [0.8f32,1.0,0.0,0.5]
+    assert near_flow(m.flow.opacity(0),0.87) && near_flow(m.flow.opacity(1),1.0)
+    assert near_flow(m.flow.studio[0],0.033*(0.6+0.8*1.6))
+    assert near_flow(m.flow.app[0],0.033*(0.8+0.8*1.5))
+    assert m.flow.studio[1] > m.flow.studio[0] && m.flow.app[0] > m.flow.app[2]
+    mix[0].present = 0
+    m.follow(mix,15,1.0)
+    assert near_flow(m.flow.level[0],0.72)
+    mix[0] = peaks(0.3,0.0)
+    m.follow(mix,15,2.0)
+    assert near_flow(m.flow.level[0],0.3+0.42*0.81)
+    mix[0] = peaks(0.1,0.95)
+    m.follow(mix,15,1.0)
+    assert m.flow.level[0] == 0.95
+}
+
+test "a changing RMS briefly accelerates the beads under a constant peak without changing the glow" {
+    let m = SoundMap { open: true }
+    let mix = [peaks(0.0,1.0);4]
+    mix[0].rms[1] = 0.125
+    m.follow(mix,3,1.0)
+    assert near_flow(m.flow.pulse[0],0.55) && near_flow(m.flow.pulse[1],0.4)
+    let halo = m.glow(1).blur
+    let speed = m.flow.speed(1)
+    mix[0].rms[1] = 0.5
+    m.follow(mix,3,1.0)
+    assert near_flow(m.flow.pulse[0],1.0) && near_flow(m.flow.pulse[1],0.4)
+    assert m.glow(1).blur == halo && m.flow.speed(1) > speed+4.0
+    assert m.flow.attack[1] == 0.0
+    mix[0] = peaks(0.0,0.0)
+    m.follow(mix,3,2.0)
+    assert near_flow(m.flow.pulse[0],0.65*0.65) && near_flow(m.flow.level[0],0.81)
+    mix[1].rms = [std.f32.NAN,-1.0]
+    m.follow(mix,2,1.0)
+    assert m.flow.pulse[0] == 0.0 && m.flow.attack[0] == 0.0 && near_flow(m.flow.pulse[1],0.4)
+}
+
+test "a quiet Link 2 accent advances both leads and settles without inventing a rhythm" {
+    let m = SoundMap { open: true }
+    let mix = [meters.Reading { present: 1,peak: [0.22,0.2],rms: [0.07,0.06] };4]
+    m.follow_live(mix,3,1)
+    assert m.flow.attack == [0.0f32;4]
+    mix[1] = meters.Reading { present: 1,peak: [0.31,0.27],rms: [0.11,0.1] }
+    m.follow_live(mix,3,1+PERIOD)
+    assert m.flow.attack[1] > 0.9 && m.flow.attack[0] == 0.0
+    assert m.flow.app[1] > m.flow.app[0]+0.13
+    assert m.flow.studio[1] > m.flow.studio[0]+0.13
+    assert m.flow.level[1] == 0.31 && m.flow.speed(m.devices[0]) == 1.25
+    for tick in 2..14u64 { m.follow_live(mix,3,1+tick*PERIOD) }
+    assert m.flow.attack[1] < 0.01 && m.flow.level[1] == 0.31
+    m.follow_live(mix,3,1+14*PERIOD+FEED_STALE_NS)
+    assert m.flow.attack[1] == 0.0 && m.flow.app[1] == 0.0
+    mix[1] = peaks(0.0,0.0)
+    m.follow(mix,3,30.0)
+    mix[1] = peaks(0.003,0.002)
+    m.follow(mix,3,1.0)
+    assert m.flow.attack[1] == 0.0
+}
+
+// Read the first path segment and dot from the committed bank. Their half
+// widths and premultiplied alphas must both respond, even at a fixed peak.
+priv fn cable_ink(scene: ui.Scene<Msg>, id: ui.Id) -> [f32;4] {
+    let result = [0.0f32;4]
+    let .Some(node) = scene.slab.v.decl.find(id) else { return result }
+    for bank in scene.slab.v.decl.canvases.view_of() {
+        if bank.node != node { continue }
+        assert bank.dropped == 0
+        for i in bank.from.to_u64()..bank.to.to_u64() {
+            let st = scene.slab.v.decl.strokes[i]
+            let dot = std.simd.u32x4.to_array(st.meta)[3] == ui.engine.STROKE_ARC
+            let at = if dot { 2u64 } else { 0u64 }
+            result[at] = std.simd.f32x4.to_array(st.end_w)[2]
+            result[at+1] = std.simd.f16x4.to_array(st.ink)[3].to_f32()
+            if dot { return result }
+        }
+    }
+    result
+}
+
+test "one monitor channel pulses the app and Studio strokes without adding a drawing pass" {
+    let s = State {}
+    s.wait_for_view()
+    s.apply(.Map(.Toggle))
+    let b = example_view()
+    let shell = ui.FakeShell {}
+    let scene = ui.Scene.new<Msg>(1280.0,800.0)
+    let plane = ui.key("map").child("plane")
+    let app = plane.child("apps")
+    let studio = plane.child("studio")
+    assert s.observe(b,1)
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    let quiet = cable_ink(scene,app)
+    let send = cable_ink(scene,studio)
+    let count = strokes(scene,app)+strokes(scene,studio)
+    b[67] = 62 // right RMS = 0.125, same 0.5 right peak and route revision
+    assert s.observe(b,1+PERIOD)
+    scene.invalidate()
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    let loud = cable_ink(scene,app)
+    let hot = cable_ink(scene,studio)
+    for i in 0..4u64 {
+        assert quiet[i] > 0.0 && loud[i] > quiet[i]
+        assert send[i] > 0.0 && hot[i] > send[i]
+    }
+    assert strokes(scene,app)+strokes(scene,studio) == count
+    b[48] = 0
+    assert s.observe(b,1+PERIOD*2)
+    assert s.map.flow.pulse[0] == 0.0 && s.map.flow.playing == 0
+}
+
+test "moving to a device, losing a source or muting removes phantom Studio pulses" {
+    let s = State { map: SoundMap { open: true } }
+    let clock = Clock {}
+    s.muted[1] = true
+    s.map.muted[2] = true
+    s.map.volume[3] = 0
+    assert clock.advance(mut s,1) && s.map.flow.active == 1
+    assert s.map.flow.level[0] > 0.0 && s.map.flow.level[1] == 0.0
+    s.map.routes.output[0] = s.map.devices[1]
+    assert clock.advance(mut s,1+PERIOD) && s.map.flow.active == 0
+    assert s.map.flow.level[0] == 0.0 && s.map.flow.pulse[0] == 0.0 && s.map.flow.opacity(0) == 0.08
+    assert s.map.flow.studio[0] == 0.0 && s.map.flow.app[0] > 0.0
+    assert s.map.flow.speed(s.map.devices[1]) == 1.25
+    s.map.inventory(14,[101,102])
+    assert clock.advance(mut s,1+2*PERIOD) && clock.due == 0
+    assert s.map.flow.playing == 0 && !clock.advance(mut s,1+3*PERIOD)
+}
+
+test "hover previews destination peaks while only the committed assignment feeds Studio" {
+    let m = SoundMap { open: true }
+    let size = ui.Size { w: 1280.0,h: 688.0 }
+    let mix = [peaks(0.2,0.3),peaks(0.9,0.1),peaks(0.2,0.1),peaks(0.0,0.0)]
+    m.pointer(plasma.DragInput { kind: .Press,point: m.puck(0,size) },size)
+    m.pointer(plasma.DragInput { kind: .Motion,point: zone_center(2,size) },size)
+    m.follow(mix,15,1.0)
+    assert m.preview(0) == 2 && m.routes.output[0] == 1
+    assert near_flow(m.flow.app[0],m.flow.app[1]) && m.flow.level[0] == 0.3
+    m.pointer(plasma.DragInput { kind: .Cancel,point: zone_center(2,size) },size)
+    assert m.preview(0) == 1 && m.undo is .None
+    m.pointer(plasma.DragInput { kind: .Press,point: m.orb(size) },size)
+    m.pointer(plasma.DragInput { kind: .Motion,point: zone_center(4,size) },size)
+    for i in 0..4u64 {
+        assert m.preview(i) == EVERYTHING && m.flow.speed(m.preview(i)) == 2.0
+    }
+    m.pointer(plasma.DragInput { kind: .Release,point: zone_center(4,size) },size)
+    m.follow(mix,15,1.0)
+    assert m.flow.active == 8 && m.flow.level[0] == 0.0
+}
+
+test "paused, unlinked and minimal views stop the animation deadline after clearing" {
+    let clock = Clock {}
+    let s = State { map: SoundMap { open: true } }
+    assert clock.advance(mut s,1) && clock.wait_ms(1) == 33
+    assert !clock.advance(mut s,PERIOD)
+    s.apply(.Map(.Layout))
+    assert clock.advance(mut s,PERIOD+1) && clock.due == 0
+    assert !clock.advance(mut s,2*PERIOD+1)
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    let start = s.map.puck(1,size)
+    s.map.pointer(plasma.DragInput { kind: .Press,point: start },size)
+    s.map.pointer(plasma.DragInput { kind: .Motion,point: start.translate(30.0,5.0) },size)
+    assert clock.advance(mut s,3*PERIOD+1) && s.map.flow.app[1] > 0.0
+    s.map.cancel()
+    assert clock.advance(mut s,4*PERIOD+1) && clock.due == 0
+    s.apply(.Map(.Layout))
+    s.map.routes.output = [0;4]
+    assert !clock.advance(mut s,5*PERIOD+1) && clock.due == 0
+    for i in 0..4u64 { s.map.routes.output[i] = s.map.routes.home[i].to_u64() }
+    assert clock.advance(mut s,6*PERIOD+1) && clock.due != 0
+    s.apply(.Pause)
+    assert clock.advance(mut s,7*PERIOD+1) && clock.due == 0
+    assert !clock.advance(mut s,8*PERIOD+1)
+}
+
+test "Orbit paths and bead banks fit the native canvas including four long drag leads" {
+    let a = ui.canvas.Pt.new(50.0,10.0)
+    let b = ui.canvas.Pt.new(150.0,210.0)
+    assert cable_point(a,b,0.0) == a && cable_point(a,b,1.0) == b
+    assert cable_point(a,b,0.5) == a.mid(b)
+    let s = State { map: SoundMap { open: true } }
+    let clock = Clock {}
+    let shell = ui.FakeShell {}
+    let scene = ui.Scene.new<Msg>(3840.0,2160.0)
+    let size = ui.Size { w: 3840.0,h: 2048.0 }
+    s.map.pointer(plasma.DragInput { kind: .Press,point: s.map.orb(size) },size)
+    s.map.pointer(plasma.DragInput { kind: .Motion,point: ui.canvas.Pt.new(10.0,16.0) },size)
+    assert clock.advance(mut s,1)
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    let plane = ui.key("map").child("plane")
+    assert strokes(scene,plane.child("studio")) > 20
+    assert strokes(scene,plane.child("apps")) > 120
+    for record in scene.slab.v.decl.canvases.view_of() { assert record.dropped == 0 }
+    s.apply(.Map(.Layout))
+    scene.invalidate()
+    let _ = scene.step_with(s,mut shell,ui.OutlineText {},draw)
+    assert strokes(scene,plane.child("studio")) == 0 && strokes(scene,plane.child("apps")) == 0
+}

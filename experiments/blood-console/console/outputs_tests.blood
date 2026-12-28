@@ -1,0 +1,260 @@
+namespace console
+
+priv fn output_trial(mut s: State) {
+    s.wait_for_view()
+    s.map.trial.enabled = true
+    s.apply(.Output(.Open))
+}
+
+priv fn output_view() -> [u8;1240] {
+    let b = example_view()
+    b[5] = 92 // extended, Studio present, current and ready
+    b
+}
+
+test "output change uses its original page and waits for the confirmed revision" {
+    let s = State {}
+    output_trial(mut s)
+    let b = output_view()
+    assert s.observe(b,1) && s.output.visible.len() == 3 && s.output.current == STUDIO
+    let v = s.output.version
+    assert !s.observe(b,2) && s.output.version == v
+    s.apply(.Output(.Choose(STUDIO,v)))
+    assert !s.map.trial.pending
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+8,v)))
+    let request = s.map.trial.request
+    assert request[4] == 13 && request[5] == 0 && request[6] == 1 && s.map.monitor.page == 0
+    assert std.bytes.load_u32_le(request,24) == 8 && std.bytes.load_u64_le(request,16) == 1
+    s.map.receive_receipt(receipt(1,2,0,1))
+    assert !s.map.finish_request(3) && !s.output_undo() && s.output.current == STUDIO
+    b[5] = 77; b[770] = 1; b[208] = 2
+    assert s.observe(b,4) && s.map.finish_request(4)
+    assert s.output.current == OUTPUT_DOMAIN+8 && s.output_undo()
+    s.apply(.Output(.Undo(s.output.version)))
+    assert s.map.trial.request[4] == 8 && std.bytes.load_u64_le(s.map.trial.request,16) == 1
+}
+
+test "visibility uses distinct commands and leaves a pinned app on the map" {
+    let s = State {}
+    output_trial(mut s)
+    let b = output_view()
+    b[312] = 5
+    assert s.observe(b,1)
+    s.apply(.Output(.Manage))
+    s.apply(.Output(.Choose(STUDIO,s.output.version)))
+    assert !s.map.trial.pending
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+7,s.output.version)))
+    assert s.map.trial.request[4] == 9 && !s.output.rows[1].hidden
+    s.map.receive_receipt(receipt(1,2,0,0))
+    b[258] = 2; b[208] = 2
+    assert s.observe(b,2) && s.map.finish_request(2)
+    assert s.map.zone(5) == OUTPUT_DOMAIN+7 && s.map.routes.output[0] == s.map.zone(5)
+    s.apply(.Output(.Manage))
+    assert s.output.visible.len() == 2
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+7,s.output.version)))
+    assert !s.map.trial.pending
+    s.apply(.Output(.Manage))
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+7,s.output.version)))
+    assert s.map.trial.request[4] == 10
+}
+
+test "Studio can be hidden shown or restored but must be ready for a switch" {
+    for tag in [11u8,12,14,0] {
+        let s = State {}
+        output_trial(mut s)
+        let b = output_view()
+        b[5] = if tag == 0 { 13u8 } else if tag == 12 { 109u8 } else { 77u8 }
+        b[258] = 1
+        assert s.observe(b,1) && s.output.current == OUTPUT_DOMAIN+7
+        if tag == 11 || tag == 12 { s.apply(.Output(.Manage)) }
+        s.apply(.Output(.Choose(STUDIO,s.output.version)))
+        assert s.map.trial.pending == (tag != 0) && s.map.trial.request[4] == tag
+        assert std.bytes.load_u32_le(s.map.trial.request,24) == 0
+    }
+}
+
+test "repeated outputs merge by identity while names and replacement instances remain distinct" {
+    let s = State {}
+    output_trial(mut s)
+    let b = output_view()
+    b[728] = 65; b[772] = 7
+    assert s.observe(b,1) && s.output.rows.len() == 2 && s.output.rows[1].page == 0
+    let v = s.output.version
+    b[208] = 2; b[772] = 8
+    assert s.observe(b,2) && s.output.visible.len() == 3
+    assert s.output.label(s.output.rows[1]) != s.output.label(s.output.rows[2])
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+7,v)))
+    assert !s.map.trial.pending
+    b[208] = 3; b[772] = 7; b[770] = 2
+    assert s.observe(b,3) && s.output.invalid && !s.output_enabled() && s.output.visible.len() == 0
+    b[208] = 4; b[772] = 0; b[770] = 0
+    assert s.observe(b,4) && !s.output.invalid && !s.output.actionable(s.output.rows[2])
+    s.wait_for_view()
+    assert s.output.rows.len() == 0 && !s.output_enabled()
+}
+
+test "read-only older incomplete and inconsistent feeds cannot change outputs" {
+    for flags in [0u8,92,94,76] {
+        let s = State {}
+        output_trial(mut s)
+        if flags == 92 { s.map.trial.enabled = false }
+        let b = output_view()
+        b[5] = flags
+        if flags == 76 { b[258] = 1; b[770] = 1 }
+        assert s.observe(b,1) && !s.output_enabled()
+        s.apply(.Output(.Choose(OUTPUT_DOMAIN+7,s.output.version)))
+        s.apply(.Output(.Manage))
+        s.apply(.Output(.Choose(OUTPUT_DOMAIN+8,s.output.version)))
+        assert !s.map.trial.pending
+    }
+    let b = output_view()
+    b[258] = 3
+    assert !view_valid(b)
+    b[258] = 1; b[260] = 0
+    assert !view_valid(b)
+    b[258] = 0; b[5] = 124
+    assert !view_valid(b)
+}
+
+test "only visible rows can act and scrolling preserves source page and device" {
+    let b = [0u8;1752]
+    let initial = output_view()
+    for i in 0..1240u64 { b[i] = initial[i] }
+    b[6] = 3
+    b[264] = 67; b[308] = 9
+    b[776] = 68; b[820] = 10
+    b[1240] = 69; b[1284] = 11
+    b[1288] = 70; b[1332] = 12
+    let s = State {}
+    output_trial(mut s)
+    assert s.observe(b,1) && s.output.visible.len() == 7
+    b[208] = 2; b[5] = 77; b[1330] = 1
+    assert s.observe(b,2) && s.output.first == 2 && s.output.current == OUTPUT_DOMAIN+12
+    s.apply(.Output(.Scroll(true,true)))
+    b[208] = 3; b[264] = 71
+    assert s.observe(b,3) && s.output.first == 0
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+11,s.output.version)))
+    assert !s.map.trial.pending
+    s.apply(.Output(.Scroll(false,true)))
+    assert s.output.first == 2
+    s.apply(.Output(.Choose(OUTPUT_DOMAIN+11,s.output.version)))
+    assert s.map.trial.request[6] == 2 && std.bytes.load_u32_le(s.map.trial.request,24) == 11
+}
+
+test "demo undo restores the default and individual routes independently of visibility" {
+    let s = State {}
+    s.apply(.Output(.Open))
+    s.apply(.Output(.Choose(101,s.output.version)))
+    assert s.map.routes.desktop == 101 && s.map.routes.output == [101u64;4]
+    s.apply(.Output(.Manage))
+    s.apply(.Output(.Choose(101,s.output.version)))
+    assert !s.map.hidden[0]
+    s.apply(.Output(.Choose(102,s.output.version)))
+    s.apply(.Output(.Manage))
+    assert s.map.zone(6) == ABSENT && s.output.visible.len() == 2
+    s.apply(.Output(.Undo(s.output.version)))
+    assert s.map.routes.desktop == STUDIO && s.map.routes.output == [1u64,2,3,4] && s.map.hidden[1]
+    s.apply(.Output(.Close))
+    s.map.inventory(15,[102,101])
+    assert s.map.zone(5) == ABSENT && s.map.zone(6) == 101
+    s.map.inventory(15,[103,101])
+    assert s.map.zone(5) == 103
+}
+
+test "switching back to Studio restores only remembered channels" {
+    let s = State {}
+    s.apply(.Apps(.Open))
+    s.apply(.Apps(.Choose(2,s.picker.version)))
+    s.apply(.Apps(.Assign(2,0,s.picker.version)))
+    s.apply(.Apps(.Close))
+    assert s.map.routes.home[1] == 0
+    s.apply(.Output(.Open))
+    s.apply(.Output(.Choose(101,s.output.version)))
+    s.apply(.Output(.Close))
+    let size = ui.Size { w: 840.0,h: 436.0 }
+    s.map.place(4,0,size)
+    assert s.map.routes.output[2] == 101 && s.map.routes.home[2] == 0
+    s.apply(.Output(.Open))
+    s.apply(.Output(.Choose(STUDIO,s.output.version)))
+    assert s.map.routes.output == [1u64,0,0,4]
+    s.apply(.Output(.Close))
+    s.map.place(2,STUDIO,size)
+    assert s.map.routes.output[1] == 1 && s.map.routes.home[1] == 1
+}
+
+test "sound output action and return focus in both themes at minimum size" {
+    for light in [false,true] {
+        let w = ui.Scene.new<Msg>(660.0,470.0)
+        let shell = ui.FakeShell {}
+        let s = State { light }
+        let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+        let trigger = ui.key("console").child("section").child("outputs")
+        let root = ui.key("outputs")
+        input(mut w,mut s,mut shell,.Activate { id: trigger })
+        assert s.output.open && w.focused() == root.child("header").child("manage")
+        input(mut w,mut s,mut shell,.Activate { id: root.child("list").child("output").index(101).child("action") })
+        assert s.output.current == 101
+        input(mut w,mut s,mut shell,.Key { key: .Escape })
+        let local = desktop_root().child("header").child("outputs").child("action")
+        assert !s.output.open && w.focused() == local
+    }
+}
+
+test "local Studio shortcut rechecks ownership, output identity, revision, hidden and ready flags" {
+    let s = State {}
+    s.wait_for_view()
+    let b = example_view()
+    b[5] = 205; b[258] = 1; b[35] = 1
+    assert s.observe(b,1)
+    let device = OUTPUT_DOMAIN+7
+    assert s.map.routes.desktop == device && !s.can_use_studio()
+    s.apply(.UseStudio(device,1))
+    assert !s.map.trial.pending
+    s.map.trial.guarded = true
+    assert s.can_use_studio()
+    s.apply(.UseStudio(device+1,1)); s.apply(.UseStudio(device,2))
+    assert !s.map.trial.pending
+    for flags in [237u8,141,207] {
+        b[5] = flags; b[208] += 1
+        assert s.observe(b,10) && !s.can_use_studio()
+        s.apply(.UseStudio(device,s.map.monitor.revision))
+        assert !s.map.trial.pending
+    }
+    b[5] = 205; b[208] += 1
+    assert s.observe(b,20) && s.can_use_studio()
+    s.apply(.UseStudio(device,s.map.monitor.revision))
+    assert s.map.trial.pending && !s.can_use_studio() && s.map.routes.desktop == device
+}
+
+test "desktop settings and output popover dismiss to their actual toolbar trigger" {
+    let s = State {}
+    s.wait_for_view()
+    let b = example_view()
+    b[5] = 205; b[258] = 1
+    assert s.observe(b,1)
+    let w = ui.Scene.new<Msg>(660.0,470.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    let sheet = ui.key("desktop").child("sheet").child("offset").child("panel")
+    let header = desktop_root().child("header")
+    let options = header.child("options").child("action")
+    input(mut w,mut s,mut shell,.Activate { id: options })
+    assert s.mixer_options && w.focused() == sheet.child("header").child("close")
+    let colors = sheet.child("columns").child("right").child("colors")
+    input(mut w,mut s,mut shell,.Activate { id: colors.child("themes").child("Light").child("tile").child("pick") })
+    input(mut w,mut s,mut shell,.Activate { id: colors.child("accents").child("choice").index(4).child("sample").child("swatch") })
+    assert s.light && s.map.accent == 4
+    s.apply(.SetAccent(255))
+    assert s.map.accent == 4
+    input(mut w,mut s,mut shell,.Key { key: .Escape })
+    assert !s.mixer_options && w.focused() == options
+    let outputs = header.child("outputs").child("action")
+    input(mut w,mut s,mut shell,.Activate { id: outputs })
+    assert s.output.open && w.focused() == sheet.child("header").child("manage")
+    assert s.observe(b,2) && s.output.visible.len() == 3
+    w.invalidate()
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    assert w.rect_of(sheet.child("list").child("output").index(STUDIO).child("action")) is .Some(_)
+    input(mut w,mut s,mut shell,.Key { key: .Escape })
+    assert !s.output.open && w.focused() == outputs
+}

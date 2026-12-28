@@ -1,0 +1,88 @@
+namespace console
+
+// Compact view keeps channel and device destinations side by side. Use color
+// for the key, the selected apps and the current drop, keeping idle rows quiet.
+fn map_rows(m: SoundMap, mut v: ui.View<Msg>, size: ui.Size, p: plasma.Palette, light: bool) {
+    let titles = ["Not linked","Link In 1","Link In 2","Link In 3","Link In 4",short_name(m.outputs[0],12),short_name(m.outputs[1],12),"BEACN Studio"]
+    let keys = ["0","1","2","3","4","5","6","S"]
+    let heading = plasma.type_style(mut v,14.0,ui.FACE_SEMIBOLD,p.text)
+    let name = plasma.type_style(mut v,13.0,ui.FACE_MEDIUM,p.text)
+    let muted = plasma.type_style(mut v,12.0,ui.FACE_REGULAR,p.muted)
+    let detail = plasma.type_style(mut v,11.0,ui.FACE_MEDIUM,p.muted)
+    let area = lane_area(size)
+    if m.overlay {
+        let panel = v.style(ui.Style { radius: 18.0,bg: .Some(ui.Color.from_rgb(p.background,0.94)),
+            border: .Some(plasma.ink(p.border)),border_w: 1.0,shadow_blur: 18.0,shadow_dy: 5.0,shadow_alpha: 0.22 })
+        v.row("back",ui.Box { h: .Fill,pad: ui.Insets { left: area.x,top: area.y } }) { mut v =>
+            v.rect("panel",ui.Box { style: panel,w: .Fixed(area.w),h: .Fixed(area.h) })
+        }
+    }
+    v.row("local",ui.Box { h: .Fill,pad: ui.Insets { left: size.w/2.0+22.0,top: area.y+10.0 } }) { mut v =>
+        v.row("line",ui.Box { h: .Fixed(40.0),align: .Center }) { mut v =>
+            v.text("title","This PC",heading)
+        }
+    }
+    for key in 0..8u64 {
+        let id = m.zone(key)
+        if id == ABSENT { continue }
+        let hot = m.drag.hover == .Some(id)
+        let color = if key == 0 || key > 4 { p.muted } else { tint(key,light,m.accent) }
+        let shortcut = plasma.type_style(mut v,12.0,ui.FACE_SEMIBOLD,color)
+        let cap = v.style(ui.Style { radius: 6.0,bg: .Some(ui.Color.from_rgb(color,if light { 0.09 } else { 0.07 })) })
+        let panel = v.style(ui.Style { radius: 12.0,
+            bg: .Some(if hot { plasma.ink(p.hover) } else if key == STUDIO { ui.Color.clear() } else { plasma.ink(p.surface) }),
+            border: .Some(plasma.ink(if hot { p.accent } else { p.border })),
+            border_w: if hot { 1.5 } else if key == STUDIO { 0.0 } else { 1.0 } })
+        let r = zone_rect(key,size,true)
+        v.row_at("zone",id,ui.Box { h: .Fill,pad: ui.Insets { left: r.x,top: r.y } }) { mut v =>
+            v.row("line",ui.Box { w: .Fixed(r.w),h: .Fixed(r.h),style: panel,align: .Center,gap: 10.0,
+                pad: ui.Insets.xy(13.0,0.0) }) { mut v =>
+                v.row("key",ui.Box { w: .Fixed(24.0),h: .Fixed(24.0),style: cap,justify: .Center,align: .Center }) { mut v =>
+                    v.text("shortcut",keys[key],shortcut)
+                }
+                v.text("name",titles[key],if key == STUDIO { heading } else { name })
+                v.space()
+                if key == STUDIO && !m.read_only() { v.text("restore","Restore channels",detail) }
+                else if key != STUDIO && m.count(id) == 0 {
+                    let elsewhere = m.monitor.enabled && key >= 1 && key <= 4 && m.monitor.counts[key-1] != 0
+                    v.text("empty",if elsewhere { "On another page" } else if hot { "Release here" } else if key == 0 { "Follows default" } else { "No apps" },muted)
+                }
+            }
+        }
+    }
+}
+
+fn map_chips(m: SoundMap, mut v: ui.View<Msg>, size: ui.Size, p: plasma.Palette) {
+    let name = plasma.type_style(mut v,13.0,ui.FACE_MEDIUM,p.text)
+    let detail = plasma.type_style(mut v,11.0,ui.FACE_MEDIUM,p.muted)
+    let muted_app = plasma.type_style(mut v,11.0,ui.FACE_MEDIUM,p.error)
+    let small = plasma.type_style(mut v,11.0,ui.FACE_MEDIUM,p.text)
+    for i in m.badge_order() {
+        if (m.live & APPS[i]) == 0 { continue }
+        let selected = (m.selected & APPS[i]) != 0
+        let r = m.chip(i,size)
+        let compact = r.w < 152.0 || r.h < 32.0
+        let icon = if compact { 20.0f32 } else { 28.0f32 }
+        let style = v.style(ui.Style { radius: 9.0,bg: .Some(plasma.ink(if selected { p.hover } else { p.control })),
+            border_w: if selected || m.focus == APPS[i] { 1.5 } else { 1.0 },
+            border: .Some(plasma.ink(if selected { p.accent } else if m.focus == APPS[i] { p.text } else { p.outline })) })
+        v.row_at("chip",m.row_ids[i],ui.Box { h: .Fill,pad: ui.Insets { left: r.x,top: r.y } }) { mut v =>
+            v.row("app",ui.Box { w: .Fixed(r.w),h: .Fixed(r.h),align: .Center,style,
+                gap: if compact { 3.0 } else { 7.0 },pad: ui.Insets.xy(if compact { 4.0 } else { 9.0 },0.0) }) { mut v =>
+                if !m.icons[i].is_none() {
+                    v.image("icon",ui.Size { w: icon,h: icon },m.icons[i])
+                    v.decorative()
+                }
+                v.text("name",short_name(m.names[i],if compact { 8 } else { 13 }),if compact { small } else { name })
+                m.describe_app(mut v,i)
+                v.space()
+                if r.w >= 118.0 {
+                    v.text("gain",m.app_detail(i),if m.muted[i] { muted_app } else { detail })
+                } else if m.muted[i] {
+                    let dot = v.style(ui.Style { radius: 3.0,bg: .Some(plasma.ink(p.error)) })
+                    v.rect("mute",ui.Box { w: .Fixed(6.0),h: .Fixed(6.0),style: dot })
+                }
+            }
+        }
+    }
+}

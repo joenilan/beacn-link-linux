@@ -1,0 +1,551 @@
+namespace console
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.WaylandHost, std.sys.Host, MonitorHost } {
+        let mode = MonitorHost.mode()
+        if mode < 0 { return 3 }
+        let fd = MonitorHost.activation_open()
+        if fd < -1 { return 3 }
+        defer { let _ = MonitorHost.desktop_close(fd) }
+        let prefs = MonitorHost.appearance_open(fd)
+        if prefs < -1 { return 3 }
+        defer { let _ = MonitorHost.desktop_close(prefs) }
+        let prefs_fd = MonitorHost.settings_open(fd,prefs)
+        if prefs_fd < -1 { return 3 }
+        defer { let _ = MonitorHost.desktop_close(prefs_fd) }
+        let state = State {}
+        let reader = Reader { settings_fd: prefs_fd,last: std.perf.now_ns(),focus: Activation { fd: fd },style: StyleSync { fd: prefs } }
+        if mode > 0 { state.wait_for_view() }
+        state.map.trial.enabled = mode == 2
+        state.map.trial.guarded = mode == 3
+        if prefs >= 0 && !reader.style.seed(mut state) { return 3 }
+        defer { reader.style.flush(mut state) }
+        let light = state.light
+        let title = if mode == 1 { "LinX · Read-only monitor" } else if mode == 2 { "LinX · Synthetic routing" } else if mode == 3 { "LinX · Guarded routing" } else { "LinX · Offline console" }
+        let width = if mode > 0 { 788.0f32 } else { 840.0f32 }
+        let height = if mode > 0 { 568.0f32 } else { 548.0f32 }
+        let window = ui.Window.open(width,height,title,window_theme(light),ui.SurfaceMode.Standard { unified_toolbar: mode > 0 })
+        if !window.is_open() { return 2 }
+        defer window.close()
+        let access = WindowAccess.open(window,title)
+        defer access.close()
+        let _ = window.set_min_size(660.0,470.0)
+        let scene = ui.Scene.new<Msg>(width,height)
+        let clock = Clock {}
+        let watch = window.watch_fd(if mode > 0 { 0i32 } else { -1i32 })
+        defer unwatch(move watch)
+        let events = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+        let active = false
+        let drag = ui.Size { w: 0.0,h: 0.0 }
+        scene.invalidate()
+        loop {
+            access.pump()
+            let now = std.perf.now_ns()
+            if state.map.monitor.enabled {
+                if reader.pump(mut state,now) { scene.invalidate() }
+                if reader.closed { break }
+            } else if clock.advance(mut state,now) { scene.invalidate() }
+            if light != state.light {
+                light = state.light
+                let _ = window.set_theme(window_theme(light))
+                scene.invalidate()
+            }
+            state.advance_panel(mut scene,now)
+            // UI input and shortcut presses both enter the same overlay.
+            // Never paint the map into the console while opening the layer.
+            if state.map.open {
+                clock.due = 0
+                reader.focus.cancel()
+                let result = show_map(mut window,mut access,mut scene,mut state,mut clock,mut reader)
+                reader.focus.cancel()
+                state.map.open = false
+                if result is .Stop { break }
+                // show_map's deferred window.close has run before ownership returns.
+                if reader.announced {
+                    if !reader.report(if result is .Failed { MAP_FAILED } else { MAP_CLOSED }) { break }
+                } else { state.map_failed = result is .Failed }
+                clock.due = 0
+                scene.invalidate()
+                continue
+            }
+            if fd >= 0 {
+                let latest = reader.focus.latest
+                let _ = reader.focus.receive(window,FOCUS_SHOW,latest,reader.turn)
+                if reader.focus.feedback(mut state.map) { scene.invalidate() }
+                if reader.focus.reveal {
+                    reader.focus.reveal = false
+                    window.set_visible(true)
+                    scene.invalidate()
+                }
+            }
+            // Input can relayout synchronously before local_button forwards
+            // the request. The parent always renders the mixer, even then.
+            let kind = scene.step_host_with(state,mut window,mixer)
+            if mode > 0 && !(kind is .Idle) {
+                let extent = title_drag_extent(state,scene)
+                if extent.w != drag.w || extent.h != drag.h {
+                    MonitorHost.title_drag(window.host_handle(),extent.w,extent.h)
+                    drag = extent
+                }
+            }
+            let next = scene.wants_frame()
+            if !(kind is .Idle) || window.has_pending_submit() || active != next || reader.focus.wanted {
+                let _ = window.present(mut scene,kind,next)
+                // The return value is elapsed time, not a focus result.
+                if fd >= 0 && !window.has_pending_submit() && !reader.focus.ready {
+                    if !can_activate(window) || !reader.focus.signal(FOCUS_ORDERED_SHOW,FOCUS_SHOW,0) ||
+                        !reader.focus.signal(FOCUS_HELLO,FOCUS_SHOW,0) { return 4 }
+                    reader.focus.ready = true
+                }
+                if reader.focus.wanted && !window.has_pending_submit() {
+                    reader.focus.wanted = false
+                    let id = reader.focus.latest
+                    if !can_activate(window) { reader.focus.refused = true }
+                    else if !reader.focus.signal(FOCUS_PULL,FOCUS_SHOW,id) { return 4 }
+                }
+            }
+            access.publish(window,scene,!(kind is .Idle))
+            active = next
+            let pending = next || window.has_pending_submit() || scene.next_deadline_ns() is .Some(_)
+            let wait = clock.mixer_wait_ms(std.perf.now_ns(),state,pending)
+            if state.map.monitor.enabled {
+                let armed = if watch is .Some(wake) { wake.rearm() } else { false }
+                wait = if armed { 250 } else { 33 }
+            }
+            wait = state.panel.wait(std.perf.now_ns(),wait)
+            if !access.poll(mut window,wait,mut events,mut scene,mut state,mixer,on) { break }
+            // Follow exactly the native window-close teardown. The companion
+            // never sends Pause, Quit, or a routing request to the Link owner.
+            if state.window_action is .Close { break }
+            if state.window_action is .Minimize {
+                state.window_action = .Idle
+                MonitorHost.minimize(window.host_handle())
+            }
+            if reader.local_button(mut state) && !reader.report(MAP_BUTTON) { break }
+        }
+    }
+    0
+}
+
+// The panel owns its own scene and textures. Keep servicing the console's
+// connection while it is covered, without dispatching background actions.
+priv fn ignore(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    move cmds
+}
+
+@derive(Copy)
+enum OverlayEnd { Closed, Failed, Stop }
+
+// A positioned X11 panel and a Wayland layer have different placement
+// contracts. Detect the parent's actual backend, including X11 fallback.
+priv fn x11_frame(parent: ui.Window) -> ui.Rect needs { ui.WindowHost } {
+    if parent.display_at_pointer() is .Some(display) {
+        let frame = display.frame_rect()
+        if frame.w > 0.0 && frame.h > 0.0 { return frame }
+    }
+    if parent.window_display() is .Some(display) { return display.frame_rect() }
+    ui.Rect.zero()
+}
+
+priv fn fullscreen_window(light: bool) -> ui.Window needs { ui.WindowHost } {
+    // Blood 0.0.25 rejects toggle_fullscreen for every floating panel.
+    ui.Window.open(840.0,548.0,"LinX · Sound Map",window_theme(light),ui.SurfaceMode.Standard {})
+}
+
+priv fn open_map_window(parent: ui.Window, light: bool, mut panel_frame: ui.Rect) -> ui.Window
+    needs { ui.WindowHost, ui.WaylandHost } {
+    if parent.has_cap(ui.CAP_PANEL_ORIGIN) {
+        let frame = x11_frame(parent)
+        if frame.w > 0.0 && frame.h > 0.0 {
+            let mode = ui.SurfaceMode.FloatingPanel { start_hidden: true,focus: .Activating }
+            let panel = ui.Window.open(frame.w,frame.h,"LinX · Sound Map",window_theme(light),mode)
+            if panel.is_open() && panel.set_panel_origin(frame.x,frame.y) {
+                panel_frame = frame
+                panel.set_visible(true)
+                return move panel
+            }
+            panel.close()
+        }
+    } else {
+        let options = ui.WaylandOptions {
+            layer: .Some(.Overlay),keyboard: .Exclusive,exclusive_zone: -1,
+            left: .Some(0),right: .Some(0),top: .Some(0),bottom: .Some(0)
+        }
+        // "utility" avoids KWin's extra scale animation.
+        let mode = ui.SurfaceMode.FloatingPanel { focus: .Activating }
+        let layer = ui.Window.open_layer(840.0,548.0,"utility",window_theme(light),mode,options)
+        if layer.uses_layer_shell() { return move layer }
+        layer.close()
+    }
+    fullscreen_window(light)
+}
+
+@derive(Copy)
+enum MapSetup { Ready, Canceled, Refused }
+
+// Xwayland may first report the requested bounds, then apply WM rules
+// after the first buffer. Require stable bounds over two frame intervals.
+@derive(Copy)
+struct MapBounds {
+    since: u64 = 0
+}
+
+fn MapBounds.stable(mut b: MapBounds, matched: bool, now: u64) -> bool {
+    if !matched { b.since = 0; return false }
+    if b.since == 0 { b.since = now }
+    now.saturating_sub(b.since) >= 34_000_000
+}
+
+priv fn map_placeholder(s: State, mut v: ui.View<Msg>) {}
+
+// Never let a click on a still-moving panel send a route command.
+fn opening_input(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Map(.Escape) || msg is .Map(.Toggle) { s.apply(move msg) }
+    move cmds
+}
+
+// Keep resize and close events flowing while a window manager handles the
+// request. A successful toggle alone cannot authorize MAP_ACTIVE or a token.
+priv fn await_map(mut window: ui.Window, mut access: WindowAccess, frame: ui.Rect, panel: bool, mut scene: ui.Scene<Msg>,
+    mut state: State, mut events: [ui.engine.HostEvent]) -> MapSetup
+    needs { ui.WindowHost, ui.WaylandHost, MonitorHost } {
+    let layer = window.uses_layer_shell()
+    let x11 = window.has_cap(ui.CAP_PANEL_ORIGIN)
+    let bounds = MapBounds {}
+    let primed = false
+    let until = std.perf.now_ns()+350_000_000
+    let delay = 0u64
+    loop {
+        if !access.poll(mut window,delay,mut events,mut scene,mut state,draw,opening_input) { return .Canceled }
+        if !state.map.open { return .Canceled }
+        if layer { return .Ready }
+        if !primed {
+            // Some compositors wait for a mapped buffer before processing
+            // fullscreen. Withhold the interactive controls until confirmed.
+            scene.invalidate()
+            let kind = scene.step_host_with(state,mut window,map_placeholder)
+            let _ = window.present(mut scene,kind,false)
+            if !panel && ui.WindowHost.toggle_fullscreen(window.host_handle()) == 0 { return .Refused }
+            primed = true
+        }
+        let status = MonitorHost.map_ready(window.host_handle(),frame.x,frame.y,frame.w,frame.h)
+        let now = std.perf.now_ns()
+        let ready = if x11 { bounds.stable(status == 1,now) } else { status == 1 }
+        if ready { return .Ready }
+        if status < 0 || now >= until { return .Refused }
+        delay = 12
+    }
+}
+
+priv fn show_map(mut parent: ui.Window, mut parent_access: WindowAccess,
+    mut console_scene: ui.Scene<Msg>, mut state: State, mut clock: Clock, mut reader: Reader) -> OverlayEnd
+    needs { ui.WindowHost, ui.WaylandHost, std.sys.Fs, MonitorHost } {
+    let light = state.light
+    let frame = ui.Rect.zero()
+    let window = open_map_window(parent,light,mut frame)
+    if !window.is_open() { return .Failed }
+    let scene = ui.Scene.new<Msg>(if frame.w > 0.0 { frame.w } else { 840.0 },if frame.h > 0.0 { frame.h } else { 548.0 })
+    let events = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+    let panel = frame.w > 0.0
+    if !panel && window.has_cap(ui.CAP_PANEL_ORIGIN) { frame = x11_frame(window) }
+    let access = WindowAccess.open(window,"LinX · Sound Map")
+    let setup = await_map(mut window,mut access,frame,panel,mut scene,mut state,mut events)
+    if panel && setup is .Refused {
+        // A tiling WM can override explicit panel placement. Retire it
+        // before trying the normal fullscreen path on the same display.
+        access.close()
+        window.close()
+        window = fullscreen_window(light)
+        if !window.is_open() { return .Failed }
+        access = WindowAccess.open(window,"LinX · Sound Map")
+        scene = ui.Scene.new<Msg>(840.0,548.0)
+        setup = await_map(mut window,mut access,frame,false,mut scene,mut state,mut events)
+    }
+    defer window.close()
+    defer access.close()
+    if setup is .Canceled { return .Closed }
+    if setup is .Refused { return .Failed }
+    let watch = window.watch_fd(if state.map.monitor.enabled { 0i32 } else { -1i32 })
+    defer unwatch(move watch)
+    let loaded = ["","","",""]
+    sync_icons(mut window,mut state.map,mut loaded)
+    state.map.overlay = true
+    state.map.shown = 0.0
+    defer {
+        for i in 0..4u64 { window.release_image(state.map.icons[i]) }
+        state.map.icons = [ui.ImageId { raw: 0 };4]
+        state.map.finish_overlay()
+    }
+    let opening = reader.turn
+    let first = true
+    if reader.focus.fd < 0 && reader.announced && !reader.report(MAP_ACTIVE) { return .Stop }
+    let fade = Fade { start: std.perf.now_ns(),reduced: state.map.reduced }
+    let frames = OpeningFrames {}
+    scene.invalidate()
+    loop {
+        access.pump()
+        let now = std.perf.now_ns()
+        if state.map.monitor.enabled {
+            let revision = state.map.monitor.revision
+            let page = state.map.monitor.page
+            if reader.pump(mut state,now) { scene.invalidate() }
+            if reader.closed { return .Stop }
+            if state.map.open && clock.advance(mut state,now) { scene.invalidate() }
+            if revision != state.map.monitor.revision || page != state.map.monitor.page {
+                sync_icons(mut window,mut state.map,mut loaded)
+            }
+        } else if state.map.open && clock.advance(mut state,now) { scene.invalidate() }
+        if light != state.light {
+            light = state.light
+            let _ = window.set_theme(window_theme(light))
+            scene.invalidate()
+        }
+        if reader.focus.fd >= 0 {
+            if !state.map.open || opening != reader.turn { reader.focus.cancel() }
+            if reader.focus.receive(window,FOCUS_MAP,opening,reader.turn) && state.map.open {
+                state.apply(.Map(.Toggle))
+            }
+            if reader.focus.feedback(mut state.map) { scene.invalidate() }
+        }
+        if !state.map.open { fade.dismiss(now,state.map.shown) }
+        else if fade.exiting { fade.reopen(now,state.map.shown) }
+        let amount = fade.amount(now)
+        if fade.exiting && amount == 0.0 { break }
+        if state.map.shown != amount {
+            state.map.shown = amount
+            scene.invalidate()
+        }
+        let kind = scene.step_host_with(state,mut window,draw)
+        let next = scene.wants_frame()
+        if !(kind is .Idle) || window.has_pending_submit() {
+            let _ = window.present(mut scene,kind,next)
+            if first && reader.focus.fd >= 0 && !window.has_pending_submit() {
+                first = false
+                if !can_activate(window) { return .Failed }
+                if !reader.report(MAP_ACTIVE) { return .Stop }
+                if !fade.exiting && opening == reader.turn && !reader.focus.signal(FOCUS_PULL,FOCUS_MAP,opening) { return .Stop }
+            }
+            if !fade.exiting && !state.map.reduced && frames.observe(now,amount == 1.0) {
+                state.map.reduced = true
+                state.map.flow = Flow {}
+                fade.reduced = true
+                scene.invalidate()
+            }
+        }
+        access.publish(window,scene,!(kind is .Idle))
+        access.speak_map(window,scene,state.map)
+        if !parent_access.poll(mut parent,0,mut events,mut console_scene,mut state,mixer,ignore) { return .Stop }
+        let delay = if next { 16u64 } else { fade.wait_ms(now) }
+        let wait = if fade.exiting { delay } else { std.num.min<u64>(delay,clock.wait_ms(std.perf.now_ns())) }
+        if state.map.monitor.enabled && !fade.exiting {
+            let armed = if watch is .Some(wake) { wake.rearm() } else { false }
+            wait = std.num.min<u64>(if armed { 250u64 } else { 33u64 },wait)
+        }
+        if fade.exiting {
+            if !access.poll(mut window,wait,mut events,mut scene,mut state,draw,ignore) { break }
+        } else if !access.poll(mut window,wait,mut events,mut scene,mut state,draw,on) { break }
+    }
+    .Closed
+}
+
+// Native Linux IconKind.File is a monochrome placeholder on Blood 0.0.25.
+// Use the installed desktop artwork locally. No icon data is redistributed.
+priv fn app_icon(mut window: ui.Window, name: str) -> ui.ImageId needs { ui.WindowHost, std.sys.Fs } {
+    if !safe_icon(name) { return ui.ImageId.none() }
+    let path = "/usr/share/icons/Papirus/48x48/apps/${name}.svg"
+    let doc: Vec<u8> = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return ui.ImageId.none() }
+    let icon = try { svg.render(doc.view_of(),48,48)? } catch { svg.Error.CanvasTooLarge { .. } | svg.Error.InvalidDimension | svg.Error.LimitExceeded => return ui.ImageId.none() }
+    window.upload_image(icon.pixels.view_of(),48,48)
+}
+
+priv fn sync_icons(mut window: ui.Window, mut m: SoundMap, mut loaded: [str;4])
+    needs { ui.WindowHost, std.sys.Fs } {
+    for i in 0..4u64 {
+        if loaded[i] == m.icon_names[i] { continue }
+        if !m.icons[i].is_none() { window.release_image(m.icons[i]) }
+        loaded[i] = m.icon_names[i].clone()
+        m.icons[i] = app_icon(mut window,loaded[i])
+    }
+}
+
+pub extern service MonitorHost {
+    fn title_drag(handle: u64,w: f32,h: f32) = "linx_monitor_title_drag"
+    fn minimize(handle: u64) = "linx_monitor_minimize"
+    fn map_ready(handle: u64,x: f32,y: f32,w: f32,h: f32) -> i32 = "linx_monitor_map_ready"
+    fn mode() -> i32 = "linx_monitor_mode"
+    fn activation_open() -> i32 = "linx_monitor_activation_open"
+    fn settings_open(activation: i32, appearance: i32) -> i32 = "linx_monitor_settings_open"
+    fn settings_send(fd: i32, bytes: [u8]) -> i32 = "linx_monitor_settings_send"
+    fn settings_receive(fd: i32, mut bytes: [u8]) -> i32 = "linx_monitor_settings_receive"
+    fn appearance_open(activation: i32) -> i32 = "linx_monitor_appearance_open"
+    fn appearance_send(fd: i32, bytes: [u8]) -> i32 = "linx_monitor_appearance_send"
+    fn appearance_receive(fd: i32, mut bytes: [u8]) -> i32 = "linx_monitor_appearance_receive"
+    fn desktop_close(fd: i32) -> i32 = "linx_monitor_desktop_close"
+    fn activation_signal(fd: i32, bytes: [u8]) -> i32 = "linx_monitor_activation_signal"
+    fn activation_receive(fd: i32, mut bytes: [u8]) -> i32 = "linx_monitor_activation_receive"
+    fn window_event(kind: i32, parity: i32) -> i32 = "linx_monitor_window_event"
+    fn receive(mut bytes: [u8]) -> i32 = "linx_monitor_receive"
+    fn request(bytes: [u8]) -> i32 = "linx_monitor_request"
+    fn reply(mut bytes: [u8]) -> i32 = "linx_monitor_reply"
+}
+
+priv fn unwatch(move watch: Option<ui.FdWake>) needs { ui.WindowHost } {
+    if move watch is .Some(w) { w.close() }
+}
+
+// LXK2. Only the guarded primary has authority to open a second window.
+const MAP_READY: i32 = 0
+const MAP_BUTTON: i32 = 1
+const MAP_ACTIVE: i32 = 2
+const MAP_CLOSED: i32 = 3
+const MAP_FAILED: i32 = 4
+
+struct Reader {
+    settings_fd: i32 = -1
+    last: u64
+    closed: bool = false
+    announced: bool = false
+    queued_button: bool = false
+    parity: u8 = 0
+    turn: u64 = 0
+    focus: Activation = Activation {}
+    style: StyleSync = StyleSync {}
+    bytes: [u8;32984] = [0;32984]
+}
+
+// The console button must also go through the primary. It may have a
+// native window already open or still being created. Older readers keep
+// the local-only button behavior after receiving their first inventory.
+fn Reader.local_button(mut r: Reader, mut s: State) -> bool {
+    if !s.map.open || !s.map.trial.guarded { return false }
+    if !r.announced && s.map.monitor.revision != 0 && r.bytes[42] != 2 { return false }
+    s.map.open = false
+    if !r.announced { r.queued_button = !r.queued_button }
+    r.announced
+}
+
+priv fn Reader.report(mut r: Reader, kind: i32) -> bool needs { MonitorHost } {
+    if MonitorHost.window_event(kind,r.parity.to_i32()) == 1 { return true }
+    // An undeliverable lifecycle report leaves ownership uncertain. Retire
+    // this companion rather than letting a second overlay open beside it.
+    r.closed = true
+    false
+}
+
+// Read this even on a meter-only packet. The sender repeats the current
+// parity, so a coalesced frame cannot replay or lose an odd press.
+fn Reader.shortcut(mut r: Reader, mut s: State, parity: u8) -> bool {
+    if !r.announced || !s.map.trial.guarded || parity > 1 || parity == r.parity { return false }
+    r.parity = parity
+    r.turn += 1
+    if !s.map.open && s.map.monitor.phase != 2 { return false }
+    s.apply(.Map(.Toggle))
+    true
+}
+
+fn Reader.pump(mut r: Reader, mut s: State, now: u64) -> bool needs { MonitorHost } {
+    let n = MonitorHost.receive(mut r.bytes)
+    if n < 0 || n.to_u64() > VIEW_MAX { r.closed = true; return false }
+    let changed = r.style.sync(mut s)
+    if r.sync_settings(mut s,now) && s.mixer_options { changed = true }
+    if n > 0 {
+        let packet = r.bytes[0..n.to_u64()]
+        let .Some(redraw) = s.receive_view(packet,now) else { r.closed = true; return false }
+        r.last = now
+        if redraw { changed = true }
+        if s.map.trial.guarded && packet[42] != 2 && r.queued_button {
+            r.queued_button = false
+            s.apply(.Map(.Toggle))
+            changed = true
+        }
+        if s.map.trial.guarded && packet[42] == 2 && packet[43] <= 1 {
+            let parity = packet[43]
+            if !r.announced {
+                r.parity = parity
+                let sent = MonitorHost.window_event(MAP_READY,r.parity.to_i32())
+                if sent < 0 { r.closed = true; return false }
+                r.announced = sent == 1
+                if r.announced && r.queued_button {
+                    r.queued_button = false
+                    if !r.report(MAP_BUTTON) { return false }
+                }
+            } else if r.parity != parity {
+                if r.shortcut(mut s,parity) { changed = true }
+                // A new window acknowledges only after the initial configure.
+                // During dismissal it remains the active owner until close.
+                if s.map.overlay {
+                    if !r.report(MAP_ACTIVE) { return false }
+                } else if !s.map.open && !r.report(MAP_CLOSED) { return false }
+            }
+        }
+    }
+    if now > r.last+3_000_000_000 { r.closed = true; return false }
+    if now > r.last+FEED_STALE_NS && s.map.monitor.revision != 0 {
+        s.wait_for_view()
+        if s.map.trial.guarded { r.closed = true }
+        return true
+    }
+    // Reuse the last complete packet on first open, even while the sender
+    // is idle. Never extend the feed timeout by reading the same data.
+    if n == 0 && s.picker.open && s.picker.seen == 0 && s.map.monitor.revision != 0 {
+        let end = VIEW_HEADER+s.map.monitor.pages*VIEW_PAGE
+        s.picker.read(r.bytes[0..end],s.map.monitor.revision)
+        changed = true
+    }
+    if n == 0 && s.output.open && s.output.seen == 0 && s.map.monitor.revision != 0 {
+        let end = VIEW_HEADER+s.map.monitor.pages*VIEW_PAGE
+        s.output.read(r.bytes[0..end],s.map.monitor.revision)
+        changed = true
+    }
+    if !s.map.trial.routing() || !s.map.trial.pending { return changed }
+    if s.map.trial.sent != 0 {
+        let reply = [0u8;32]
+        let received = MonitorHost.reply(mut reply)
+        if received < 0 {
+            if s.map.trial.guarded { r.closed = true }
+            s.map.trial_failed("Worker disconnected")
+            return true
+        }
+        if received == 1 { s.map.receive_receipt(reply) }
+        if s.map.finish_request(now) { changed = true }
+    }
+    // A confirmed level may have released the next pending edit. Send it
+    // before sleeping, without waiting for an extra meter update.
+    if s.map.trial.pending && s.map.trial.sent == 0 {
+        if MonitorHost.request(s.map.trial.request) != 1 {
+            if s.map.trial.guarded { r.closed = true }
+            s.map.trial_failed("Could not send the request")
+            return true
+        }
+        s.map.trial.sent = now
+    }
+    changed
+}
+
+fn Reader.sync_settings(mut r: Reader, mut s: State, now: u64) -> bool needs { MonitorHost } {
+    if r.settings_fd < 0 { return false }
+    let changed = false
+    // A newer snapshot cancels an unsent action. Never replay it.
+    let b = [0u8;16]
+    for _ in 0..8u64 {
+        let got = MonitorHost.settings_receive(r.settings_fd,mut b)
+        if got == 0 { break }
+        if got < 0 || !s.settings.accept(b,s.map.trial.guarded && r.style.fd >= 3) {
+            s.settings = Settings { failed: true }
+            r.settings_fd = -1
+            return true
+        }
+        changed = true
+    }
+    if s.settings.action != 0 {
+        if s.settings.sent == 0 && MonitorHost.settings_send(r.settings_fd,s.settings.packet()) == 1 {
+            s.settings.sent = now
+        } else if s.settings.sent == 0 || now >= s.settings.sent+3_000_000_000 {
+            s.settings.action = 0
+            s.settings.sent = 0
+            s.settings.failed = true
+            changed = true
+        }
+    }
+    changed
+}

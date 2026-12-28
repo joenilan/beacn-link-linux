@@ -6,6 +6,7 @@
 use gpui_kit::test::TestWindowExt;
 use beacn_linx_core::{
     icon::Status,
+    preferences::AppearanceSettings,
     link::{LinkApp, LinkCommand, LinkView, LinkWorker, OutputChoice, Phase},
 };
 use gpui_kit::prelude::FluentBuilder;
@@ -19,6 +20,9 @@ use gpui_kit::{
     *,
 };
 use std::time::{Duration, Instant};
+
+#[cfg(feature = "blood-monitor")]
+mod settings;
 
 /// How quickly an open panel and its dimmed backdrop fade in.
 const OVERLAY_FADE: Duration = Duration::from_millis(160);
@@ -51,6 +55,8 @@ pub(crate) struct LinkCore {
     /// Started hidden and no window shown yet.
     hidden_since: Option<std::time::Instant>,
     autostart: bool,
+    #[cfg(feature = "blood-monitor")]
+    settings: Option<settings::Panel>,
     #[cfg(all(feature = "status-tray", target_os = "linux"))]
     tray: Option<beacn_linx_core::tray::Tray>,
     /// Single-instance guard; later launches ask through it to show.
@@ -64,18 +70,28 @@ pub(crate) struct LinkCore {
     pub(crate) console_window: Option<AnyWindowHandle>,
     /// The console window is being opened (window creation is asynchronous).
     pub(crate) console_opening: bool,
+    console_activation: Option<String>,
+    #[cfg(feature = "blood-control")]
+    blood_desktop: bool,
+    #[cfg(feature = "blood-control")]
+    blood_console: bool,
     /// Show the console minimized once it opens (no tray at login).
     console_minimize_on_open: bool,
     /// The Sound map overlay, while open.
     pub(crate) map_window: Option<AnyWindowHandle>,
     /// The Sound map window is being opened (window creation is asynchronous).
-    pub(crate) map_opening: bool,
-    /// The Sound map shows lanes instead of orbits.
-    pub(crate) map_minimal: bool,
+    pub(crate) map_opening: Option<crate::sound_map::MapLaunch>,
+    /// One graphical primary owns the theme, accents and Sound Map layout.
+    pub(crate) appearance: AppearanceSettings,
     /// The Sound map draws light (flat backdrop, no shadows or flowing
     /// cables): the software renderer, or slow frames measured when it last
     /// opened.
     pub(crate) map_light: bool,
+    /// Keep a fixed animation workload in the private four-app comparison.
+    #[cfg(feature = "perf-harness")]
+    pub(crate) benchmark_full_map: bool,
+    #[cfg(feature = "perf-harness")]
+    benchmark_mixer_start: Option<Instant>,
     /// The open Sound map should fade out and close.
     pub(crate) map_close_requested: bool,
     /// Opening/rendering timings for the private UI benchmark only.
@@ -92,9 +108,74 @@ pub(crate) struct LinkCore {
 }
 impl Global for LinkCore {}
 impl LinkCore {
+    fn set_login(&mut self, enabled: bool, background: bool) -> Result<(), String> {
+        let mut args = self.login_args.clone();
+        if background {
+            args.push("--headless".into());
+        }
+        beacn_linx_core::autostart::set(enabled, &args)?;
+        self.autostart = enabled;
+        #[cfg(feature = "blood-monitor")]
+        if let Some(panel) = &mut self.settings {
+            panel.background = enabled && background;
+        }
+        Ok(())
+    }
+
+    fn has_pending_or_external_window(&self) -> bool {
+        #[cfg(feature = "blood-control")]
+        if self.blood_console {
+            return true;
+        }
+        self.console_opening || self.map_opening.is_some()
+    }
+
+    pub(crate) fn map_active(&self) -> bool {
+        #[cfg(feature = "blood-control")]
+        if self.worker.blood_map_active() {
+            return true;
+        }
+        self.map_window.is_some() || self.map_opening.is_some()
+    }
+
+    #[cfg(feature = "blood-control")]
+    pub(crate) fn toggle_blood_map(&mut self, token: &mut Option<String>) -> bool {
+        if !self.worker.toggle_blood_map(token) {
+            return false;
+        }
+        // HELLO can arrive between primary ticks. A shortcut accepted
+        // now takes precedence over the original, still deferred Show.
+        if self.blood_console && self.console_opening {
+            self.console_activation = None;
+        }
+        true
+    }
+
+    pub(crate) fn toggle_output_visibility(&mut self, name: &str) {
+        let view = self.worker.view_arc();
+        let hide = !self.hidden_outputs.contains(name);
+        if (hide && view.default_output.as_deref() == Some(name))
+            || view.outputs.iter().filter(|o| o.name == name).count() != 1
+        {
+            return;
+        }
+        let store = beacn_linx_core::link::HiddenOutputs::user();
+        if let Err(error) = store.set_hidden(&mut self.hidden_outputs, name, hide) {
+            eprintln!("LinX could not save output visibility: {error}");
+            return;
+        }
+        #[cfg(feature = "blood-monitor")]
+        self.worker.publish_hidden_outputs(&self.hidden_outputs);
+    }
+
     pub(crate) fn stop(cx: &mut App) {
         if cx.has_global::<LinkCore>() {
-            cx.global_mut::<LinkCore>().worker.stop();
+            let core = cx.global_mut::<LinkCore>();
+            core.worker.stop();
+            #[cfg(feature = "blood-control")]
+            core.appearance.detach();
+            #[cfg(feature = "blood-monitor")]
+            { core.settings = None; }
         }
     }
 }
@@ -131,6 +212,8 @@ pub struct LinkInterface {
     picker_for: Option<u8>,
     #[cfg(feature = "perf-harness")]
     pub(crate) benchmark_scroll: ScrollHandle,
+    #[cfg(feature = "perf-harness")]
+    benchmark_offsets: Option<Vec<f32>>,
     pub(crate) appearance: crate::appearance::Appearance,
     pub(crate) feedback: Option<String>,
     meters: [ChannelMeter; 4],
@@ -192,6 +275,7 @@ impl LinkInterface {
                 });
             }
         });
+        let saved = cx.global::<LinkCore>().appearance.current();
         Self {
             view: cx.global::<LinkCore>().worker.view(),
             native_icon: None,
@@ -209,7 +293,9 @@ impl LinkInterface {
             picker_for: None,
             #[cfg(feature = "perf-harness")]
             benchmark_scroll: ScrollHandle::new(),
-            appearance: Default::default(),
+            #[cfg(feature = "perf-harness")]
+            benchmark_offsets: None,
+            appearance: crate::appearance::Appearance { light: saved.light, accent: saved.accent },
             feedback: None,
             meters: Default::default(),
             out_meters: Default::default(),
@@ -238,6 +324,11 @@ impl LinkInterface {
             || next.local_output != self.view.local_output
             || next.output_volume != self.view.output_volume
             || next.output_mute != self.view.output_mute;
+        let style = cx.global::<LinkCore>().appearance.current();
+        if style.light != self.appearance.light || style.accent != self.appearance.accent {
+            self.appearance = crate::appearance::Appearance { light: style.light, accent: style.accent };
+            changed = true;
+        }
         for pending in &mut self.pending_levels {
             if pending.is_some_and(|(_, at)| at.elapsed() > Duration::from_millis(1500)) {
                 *pending = None;
@@ -249,6 +340,18 @@ impl LinkInterface {
             changed = true;
         }
         let now = Instant::now();
+        #[cfg(feature = "perf-harness")]
+        let fixture = cx.global::<LinkCore>().benchmark_mixer_start.map(|start| {
+            let tick = now.duration_since(start).as_millis() as u64 / 33 + 1;
+            crate::perf_harness::mixer_readings(tick, &next)
+        });
+        #[cfg(feature = "perf-harness")]
+        if let Some(offsets) = self.benchmark_offsets.as_mut() {
+            let y = f32::from(self.benchmark_scroll.offset().y);
+            if offsets.last() != Some(&y) {
+                offsets.push(y);
+            }
+        }
         for (index, meter) in self.meters.iter_mut().enumerate() {
             let slot = next.meters[index].as_ref();
             let key = slot.map(|s| std::sync::Arc::as_ptr(s) as usize);
@@ -261,6 +364,8 @@ impl LinkInterface {
             // Only meter channels that carry an application.
             let used = next.apps.iter().any(|a| a.channel as usize == index + 1);
             let reading = slot.filter(|_| used).and_then(|s| s.read());
+            #[cfg(feature = "perf-harness")]
+            let reading = fixture.as_ref().map(|bank| bank[index]).or(reading);
             let sample = meter.freshness.accept(reading, now);
             let display = meter
                 .ballistics
@@ -278,6 +383,8 @@ impl LinkInterface {
                 };
             }
             let reading = slot.and_then(|s| s.read());
+            #[cfg(feature = "perf-harness")]
+            let reading = fixture.as_ref().map(|bank| bank[index + 4]).or(reading);
             let sample = meter.freshness.accept(reading, now);
             let display = meter
                 .ballistics
@@ -737,17 +844,8 @@ impl LinkInterface {
                     .checked(autostart)
                     .accessibility_label("Launch at login")
                     .on_change(cx.listener(|this, enabled: &bool, _, cx| {
-                        let mut args = cx.global::<LinkCore>().login_args.clone();
-                        if beacn_linx_core::autostart::headless() {
-                            args.push("--headless".into());
-                        }
-                        match beacn_linx_core::autostart::set(*enabled, &args) {
-                            Ok(()) => {
-                                cx.global_mut::<LinkCore>().autostart = *enabled;
-                                this.feedback = None;
-                            }
-                            Err(error) => this.feedback = Some(error),
-                        }
+                        this.feedback = cx.global_mut::<LinkCore>()
+                            .set_login(*enabled, beacn_linx_core::autostart::headless()).err();
                         cx.notify();
                     })),
             ))
@@ -764,11 +862,7 @@ impl LinkInterface {
                     .disabled(!autostart)
                     .accessibility_label("Background at login")
                     .on_change(cx.listener(|this, headless: &bool, _, cx| {
-                        let mut args = cx.global::<LinkCore>().login_args.clone();
-                        if *headless {
-                            args.push("--headless".into());
-                        }
-                        this.feedback = beacn_linx_core::autostart::set(true, &args).err();
+                        this.feedback = cx.global_mut::<LinkCore>().set_login(true, *headless).err();
                         cx.notify();
                     })),
             ));
@@ -883,6 +977,7 @@ impl LinkInterface {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.appearance.light = !dark_mode;
+                        cx.global_mut::<LinkCore>().appearance.set_light(!dark_mode);
                         Theme::change(mode, Some(window), cx);
                         Theme::update(cx, |theme| theme.window_radius = px(FRAME_RADIUS));
                         cx.notify();
@@ -964,6 +1059,7 @@ impl LinkInterface {
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.appearance.accent = option;
+                        cx.global_mut::<LinkCore>().appearance.set_accent(option);
                         cx.notify();
                     }))
                     .test_support()
@@ -1002,7 +1098,10 @@ impl LinkInterface {
                 .gap(px(8.))
                 .child(theme_tiles)
                 .child(div().h(px(1.)).w_full().bg(tint(p.line, 0.55)))
-                .child(swatches),
+                .child(swatches)
+                .when(cx.global::<LinkCore>().appearance.unsaved(), |card| {
+                    card.child(div().text_color(rgb(p.muted)).child("Appearance changes apply to this session only."))
+                }),
         );
 
         let updates = settings_card(p)
@@ -1382,10 +1481,7 @@ impl LinkInterface {
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.stop_propagation();
                             let core = cx.global_mut::<LinkCore>();
-                            if !core.hidden_outputs.remove(&key) {
-                                core.hidden_outputs.insert(key.clone());
-                            }
-                            let _ = beacn_linx_core::link::HiddenOutputs::user().save(&core.hidden_outputs);
+                            core.toggle_output_visibility(&key);
                             cx.notify();
                         })),
                 );
@@ -2338,20 +2434,70 @@ impl Render for LinkInterface {
     }
 }
 
+// GPUI consumes a pending token synchronously in Window::activate_window.
+// Scope it to this handle so another asynchronous window cannot claim it.
+pub(crate) fn activate_window(window: &Window, token: Option<String>) {
+    if let Some(token) = token {
+        crate::platform_patch::set_pending_activation_token(token);
+        window.activate_window();
+        // Clear the slot on backends that did not consume it (including X11).
+        crate::platform_patch::set_pending_activation_token(String::new());
+    } else {
+        window.activate_window();
+    }
+}
+
 pub(crate) fn open_console(cx: &mut App) {
+    open_console_with(None, cx);
+}
+
+fn open_console_with(token: Option<String>, cx: &mut App) {
+    // A user Show supersedes the no-tray login timeout, including while
+    // the first Blood frame or native window is still pending.
+    cx.global_mut::<LinkCore>().hidden_since = None;
+    let token = token.filter(|t| crate::single_instance::valid_token(t));
     if let Some(window) = cx.global::<LinkCore>().console_window {
         if cx.windows().contains(&window) {
             cx.global_mut::<LinkCore>().console_minimize_on_open = false;
             cx.activate(true);
-            let _ = window.update(cx, |_, window, _| window.activate_window());
+            let _ = window.update(cx, |_, window, _| activate_window(window, token));
             return;
         }
         cx.global_mut::<LinkCore>().console_window = None;
     }
-    if cx.global::<LinkCore>().console_opening {
+    let core = cx.global_mut::<LinkCore>();
+    #[cfg(feature = "blood-control")]
+    if core.blood_desktop
+        && !core.console_minimize_on_open
+        && (core.blood_console || !core.console_opening)
+    {
+        let mut token = token;
+        if !core.blood_console {
+            let (panel, peer) = settings::Panel::pair(true);
+            core.blood_console = core.worker.start_blood_console(
+                &core.hidden_outputs, Some(&mut core.appearance), peer,
+            );
+            if core.blood_console { core.settings = panel; }
+            core.console_opening = core.blood_console;
+        }
+        if core.blood_console {
+            if core.console_opening || !core.worker.show_blood_console(&mut token) {
+                // Retain only the latest Show until the new owner has a
+                // configured, presented console or has fully gone away.
+                core.console_activation = token;
+                core.console_opening = true;
+            }
+            return;
+        }
+        core.blood_desktop = false;
+        return open_console_with(token, cx);
+    }
+    core.console_activation = token;
+    if core.console_opening {
+        core.console_minimize_on_open = false;
         return;
     }
-    cx.global_mut::<LinkCore>().console_opening = true;
+    core.console_opening = true;
     let options = WindowOptions {
         // The console is designed at 788x568; the window adds the
         // client-side shadow margin around it so nothing scrolls.
@@ -2385,17 +2531,21 @@ pub(crate) fn open_console(cx: &mut App) {
             })
             .await;
         cx.update(|cx| {
-            cx.global_mut::<LinkCore>().console_opening = false;
+            let core = cx.global_mut::<LinkCore>();
+            core.console_opening = false;
+            let token = core.console_activation.take();
+            let minimize = std::mem::take(&mut core.console_minimize_on_open);
             match opened {
                 Ok(handle) => {
-                    let minimize =
-                        std::mem::take(&mut cx.global_mut::<LinkCore>().console_minimize_on_open);
                     let handle: AnyWindowHandle = handle.into();
                     cx.global_mut::<LinkCore>().console_window = Some(handle);
                     if minimize {
                         let _ = handle.update(cx, |_, window, _| window.minimize_window());
                     } else {
                         cx.activate(true);
+                        if token.is_some() {
+                            let _ = handle.update(cx, |_, window, _| activate_window(window, token));
+                        }
                     }
                 }
                 Err(error) => eprintln!("LinX console unavailable: {error}"),
@@ -2465,6 +2615,15 @@ pub(crate) fn console_height(window: &Window) -> Pixels {
     window.viewport_size().height - inset * 2.
 }
 
+/// Resolve window ownership before GPUI can consume the launch token.
+pub fn use_blood_desktop(instance: Option<&crate::single_instance::Instance>) -> bool {
+    cfg!(feature = "blood-control")
+        && instance.is_some()
+        && std::env::var_os("LINX_BLOOD_CONTROL").is_some()
+        && std::env::var_os("LINX_BLOOD_MONITOR").is_none()
+        && std::env::var("LINX_WAYLAND_ACTIVATION").as_deref() == Ok("1")
+}
+
 /// Tray-resident app: closing the window keeps LinX routing in the tray.
 /// Without a tray host, closing the window quits so LinX never runs hidden.
 pub fn run(
@@ -2472,31 +2631,88 @@ pub fn run(
     start_map: bool,
     login_args: Vec<String>,
     instance: Option<crate::single_instance::Instance>,
+    blood_desktop: bool,
+    startup: Option<String>,
+) {
+    run_primary(start_hidden, start_map, login_args, instance, blood_desktop, startup, |_| {
+        (LinkWorker::spawn(), crate::updates::Updates::load())
+    });
+}
+
+#[cfg(all(test, feature = "perf-harness", feature = "blood-control", feature = "status-tray"))]
+mod private_desktop;
+
+#[cfg(all(feature = "perf-harness", feature = "blood-control"))]
+mod worker_benchmark;
+
+fn run_primary(
+    start_hidden: bool,
+    start_map: bool,
+    login_args: Vec<String>,
+    instance: Option<crate::single_instance::Instance>,
+    blood_desktop: bool,
+    startup: Option<String>,
+    services: impl FnOnce(&mut App) -> (LinkWorker, crate::updates::Updates) + 'static,
 ) {
     crate::shutdown::install();
     application().with_assets(crate::ui::Assets).run(move |cx| {
         init(cx);
-        Theme::change(ThemeMode::Dark, None, cx);
+        let appearance = if instance.is_some() {
+            AppearanceSettings::user()
+        } else {
+            AppearanceSettings::default()
+        };
+        let mode = if appearance.current().light { ThemeMode::Light } else { ThemeMode::Dark };
+        Theme::change(mode, None, cx);
         Theme::update(cx, |theme| theme.window_radius = px(FRAME_RADIUS));
         cx.set_quit_mode(QuitMode::Explicit);
+        let (worker, updates) = services(cx);
+        let hidden_outputs = beacn_linx_core::link::HiddenOutputs::user().load();
+        #[cfg(feature = "blood-control")]
+        let worker = {
+            let mut worker = worker;
+            if instance.is_some() && !blood_desktop {
+                worker.start_blood_control(&hidden_outputs, None);
+            }
+            worker
+        };
+        #[cfg(not(feature = "blood-control"))]
+        let _ = blood_desktop;
+        #[cfg(feature = "blood-monitor")]
+        let (worker, settings) = {
+            let mut worker = worker;
+            let panel = settings::Panel::start_monitor(&mut worker, &hidden_outputs);
+            (worker, panel)
+        };
         cx.set_global(LinkCore {
-            worker: LinkWorker::spawn(),
+            worker,
             login_args,
             hidden_since: start_hidden.then(std::time::Instant::now),
             autostart: beacn_linx_core::autostart::enabled(),
+            #[cfg(feature = "blood-monitor")]
+            settings,
             #[cfg(all(feature = "status-tray", target_os = "linux"))]
             tray: Some(beacn_linx_core::tray::Tray::spawn()),
             instance,
-            updates: crate::updates::Updates::load(),
+            updates,
             update_unseen: false,
-            hidden_outputs: beacn_linx_core::link::HiddenOutputs::user().load(),
+            hidden_outputs,
             console_window: None,
             console_opening: false,
+            console_activation: None,
+            #[cfg(feature = "blood-control")]
+            blood_desktop,
+            #[cfg(feature = "blood-control")]
+            blood_console: false,
             console_minimize_on_open: false,
             map_window: None,
-            map_opening: false,
-            map_minimal: false,
+            map_opening: None,
+            appearance,
             map_light: std::env::var("VK_DRIVER_FILES").is_ok_and(|f| f.contains("lvp_icd")),
+            #[cfg(feature = "perf-harness")]
+            benchmark_full_map: false,
+            #[cfg(feature = "perf-harness")]
+            benchmark_mixer_start: None,
             map_close_requested: false,
             #[cfg(feature = "perf-harness")]
             map_open_started: None,
@@ -2527,7 +2743,8 @@ pub fn run(
                         if let Some(hotkey) = cx.global::<LinkCore>().hotkey.as_ref() {
                             let _ = hotkey.take();
                         }
-                        if cx.global::<LinkCore>().worker.view_arc().phase == Phase::Running {
+                        let core = cx.global::<LinkCore>();
+                        if core.map_active() || core.worker.view_arc().phase == Phase::Running {
                             crate::sound_map::toggle(None, cx);
                         }
                     });
@@ -2542,7 +2759,7 @@ pub fn run(
                 if core.map_window.is_some_and(|w| !open.contains(&w)) {
                     core.map_window = None;
                 }
-                core.console_opening || core.map_opening
+                core.has_pending_or_external_window()
             };
             if cx.windows().is_empty() && !opening && !tray_available(cx) {
                 LinkCore::stop(cx);
@@ -2551,9 +2768,9 @@ pub fn run(
         })
         .detach();
         if start_map {
-            crate::sound_map::toggle(None, cx);
+            crate::sound_map::toggle(startup, cx);
         } else if !start_hidden {
-            open_console(cx);
+            open_console_with(startup, cx);
         }
         cx.spawn(async move |cx| {
             loop {
@@ -2566,6 +2783,10 @@ pub fn run(
                     }
                     let core = cx.global_mut::<LinkCore>();
                     let changed = core.updates.poll();
+                    #[cfg(feature = "blood-control")]
+                    let changed = core.worker.poll_blood_outputs(&mut core.hidden_outputs) || changed;
+                    #[cfg(feature = "blood-monitor")]
+                    if core.poll_settings() { return true; }
                     if core.updates.take_announcement().is_some() {
                         core.update_unseen = true;
                     }
@@ -2591,14 +2812,37 @@ pub fn run(
 #[cfg(feature = "perf-harness")]
 pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<(), String> {
     crate::perf_harness::require_private_session()?;
-    if !["map-idle", "map-active", "list-scroll", "drag", "repeated-open-close", "memory-cycle"].contains(&scene.as_str()) {
+    #[cfg(feature = "blood-control")]
+    if matches!(scene.as_str(), "worker-active" | "worker-idle") {
+        return worker_benchmark::run(scene == "worker-active", seconds, app_count);
+    }
+    // A private pointer opens and dismisses the actual layer over a live
+    // four-strip console. The legacy repeated-open-close timer stays separate.
+    let reopen = scene == "map-reopen";
+    let mixer = reopen || matches!(scene.as_str(), "mixer-active" | "mixer-idle");
+    let paired_picker = scene == "picker-scroll";
+    if !mixer && !paired_picker && !["map-idle", "map-active", "map-minimal", "list-scroll", "drag", "repeated-open-close", "memory-cycle"].contains(&scene.as_str()) {
         return Err(format!("unknown benchmark scene: {scene}"));
     }
     if !(5..=600).contains(&seconds) {
         return Err("benchmark duration must be 5..600 seconds".into());
     }
-    let active = scene != "map-idle";
+    if !(16..=64).contains(&app_count) && !(app_count == 4 && scene != "list-scroll") {
+        return Err("use 16..64 apps for scrolling, or 4 or 16..64 for other scenes".into());
+    }
+    if (mixer || scene == "map-minimal") && app_count != 4 {
+        return Err(format!("{scene} requires the 4-app fixture"));
+    }
+    if paired_picker && app_count != 32 {
+        return Err("picker-scroll requires the 32-app fixture".into());
+    }
+    let active = !matches!(scene.as_str(), "map-idle" | "mixer-idle");
+    let benchmark_full_map = reopen || (app_count == 4
+        && matches!(scene.as_str(), "map-active" | "map-idle" | "map-minimal" | "drag"));
     let mut initial = beacn_linx_core::link::synthetic_fixture(app_count, active);
+    if mixer {
+        crate::perf_harness::configure_mixer(&mut initial);
+    }
     if scene == "memory-cycle" {
         if let Ok(level) = std::env::var("LINX_MEMORY_APP_VOLUME") {
             let level = level.parse::<u16>().unwrap_or(1000).min(1000);
@@ -2616,6 +2860,8 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
             login_args: Vec::new(),
             hidden_since: None,
             autostart: false,
+            #[cfg(feature = "blood-monitor")]
+            settings: None,
             #[cfg(all(feature = "status-tray", target_os = "linux"))]
             tray: None,
             instance: None,
@@ -2624,11 +2870,18 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
             hidden_outputs: Default::default(),
             console_window: None,
             console_opening: false,
+            console_activation: None,
+            #[cfg(feature = "blood-control")]
+            blood_desktop: false,
+            #[cfg(feature = "blood-control")]
+            blood_console: false,
             console_minimize_on_open: false,
             map_window: None,
-            map_opening: false,
-            map_minimal: false,
-            map_light: std::env::var("VK_DRIVER_FILES").is_ok_and(|f| f.contains("lvp_icd")),
+            map_opening: None,
+            appearance: AppearanceSettings::default(),
+            benchmark_full_map,
+            benchmark_mixer_start: (mixer && active).then(Instant::now),
+            map_light: !benchmark_full_map && std::env::var("VK_DRIVER_FILES").is_ok_and(|f| f.contains("lvp_icd")),
             map_close_requested: false,
             #[cfg(feature = "perf-harness")]
             map_open_started: None,
@@ -2648,8 +2901,11 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
             crate::path_memory_probe::start(cx);
             return;
         }
-        crate::app_icons::warm();
-        {
+        if scene == "map-minimal" {
+            cx.global_mut::<LinkCore>().appearance.set_minimal(true);
+        }
+        if !benchmark_full_map && !mixer && !paired_picker {
+            crate::app_icons::warm();
             let view = cx.global::<LinkCore>().worker.view_arc();
             crate::app_icons::prefetch(
                 view.apps
@@ -2658,8 +2914,9 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
             );
         }
         match scene.as_str() {
-            "map-idle" | "map-active" | "drag" => crate::sound_map::toggle(None, cx),
-            "list-scroll" | "repeated-open-close" => open_console(cx),
+            "map-idle" | "map-active" | "map-minimal" | "drag" => crate::sound_map::toggle(None, cx),
+            "list-scroll" | "picker-scroll" | "mixer-active" | "mixer-idle" | "map-reopen"
+            | "repeated-open-close" => open_console(cx),
             _ => unreachable!(),
         }
         cx.spawn(async move |cx| {
@@ -2675,10 +2932,34 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
             let mut scroll_forward = 0u64;
             let mut scroll_backward = 0u64;
             let mut max_scroll_px = 0.0f32;
-            let mut picker_prepared = scene != "list-scroll";
+            let mut picker_prepared = scene != "list-scroll" && !paired_picker;
+            // The overlay handle can outlive its window until the next toggle.
+            // Sample the same persistent mixer for both reopen boundaries.
+            let measured_window = |cx: &App| {
+                let core = cx.global::<LinkCore>();
+                if reopen {
+                    core.console_window
+                } else {
+                    core.map_window.filter(|h| cx.windows().contains(h)).or(core.console_window)
+                }
+            };
+            if mixer {
+                eprintln!("BENCH_METERS {}", serde_json::json!(crate::perf_harness::mixer_checkpoints()));
+            }
+            if benchmark_full_map {
+                eprintln!("BENCH_PULSES {}", serde_json::json!(crate::perf_harness::pulse_checkpoints()));
+            }
             eprintln!("BENCH_READY scene={scene} pid={}", std::process::id());
             loop {
-                cx.background_executor().timer(Duration::from_millis(80)).await;
+                // Paired scenes use the UI clock or a private pointer.
+                // The sampler only needs the two boundaries after setup.
+                let wait = if (benchmark_full_map && scene != "drag") || mixer || (paired_picker && picker_prepared) {
+                    let deadline = Duration::from_secs(if sampled { seconds + 3 } else { 3 });
+                    deadline.saturating_sub(start.elapsed())
+                } else {
+                    Duration::from_millis(80)
+                };
+                cx.background_executor().timer(wait).await;
                 let elapsed = start.elapsed();
                 let finish = elapsed >= Duration::from_secs(seconds + 3)
                     && (scene != "list-scroll" || scroll_step % 16 == 0);
@@ -2687,7 +2968,14 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
                         if let Some(handle) = cx.global::<LinkCore>().console_window.and_then(|h| h.downcast::<base::Root>()) {
                             if let Ok(view) = handle.update(cx, |root, _, _| root.view().clone().downcast::<LinkInterface>().ok()) {
                                 if let Some(view) = view {
-                                    view.update(cx, |ui, cx| { ui.catalog_open = true; ui.channel = 1; cx.notify(); });
+                                    view.update(cx, |ui, cx| {
+                                        ui.catalog_open = true;
+                                        ui.channel = if paired_picker { 0 } else { 1 };
+                                        if paired_picker {
+                                            ui.benchmark_offsets = Some(Vec::with_capacity(32));
+                                        }
+                                        cx.notify();
+                                    });
                                     picker_prepared = true;
                                 }
                             }
@@ -2695,7 +2983,7 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
                     }
                     if !sampled && elapsed >= Duration::from_secs(3) {
                         (ui_start, map_start) = crate::perf_harness::counter_snapshot();
-                        let handle = cx.global::<LinkCore>().map_window.or(cx.global::<LinkCore>().console_window);
+                        let handle = measured_window(cx);
                         if let Some(handle) = handle {
                             let _ = handle.update(cx, |_, window, _| {
                                 frame_before = Some(window.frame_duration_snapshot());
@@ -2758,6 +3046,8 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
                         let mut result = serde_json::json!({
                             "scene": scene,
                             "light": cx.global::<LinkCore>().map_light,
+                            "fixed_full_map": benchmark_full_map,
+                            "minimal": cx.global::<LinkCore>().appearance.current().minimal,
                             "elapsed_s": elapsed.as_secs_f64(),
                             "sample_s": seconds,
                             "apps": view.apps.len(),
@@ -2780,7 +3070,7 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
                                 "fade_done_ms": core.map_fade_done_ms,
                             });
                         }
-                        let handle = cx.global::<LinkCore>().map_window.or(cx.global::<LinkCore>().console_window);
+                        let handle = measured_window(cx);
                         if let Some(handle) = handle {
                             if let Ok(frame) = handle.update(cx, |_, window, _| {
                                 let mut end = window.frame_duration_snapshot();
@@ -2820,6 +3110,18 @@ pub fn run_benchmark(scene: String, seconds: u64, app_count: usize) -> Result<()
                                 { value }
                             }) {
                                 result["render_stats"] = frame;
+                            }
+                        }
+                        if paired_picker {
+                            if let Some(handle) = cx.global::<LinkCore>().console_window.and_then(|h| h.downcast::<base::Root>()) {
+                                let _ = handle.update(cx, |root, _, cx| {
+                                    if let Ok(ui) = root.view().clone().downcast::<LinkInterface>() {
+                                        let ui = ui.read(cx);
+                                        result["offsets"] = serde_json::json!(ui.benchmark_offsets);
+                                        result["rows"] = serde_json::json!(ui.picker.iter()
+                                            .map(|a| (&a.name, a.channel, a.running)).collect::<Vec<_>>());
+                                    }
+                                });
                             }
                         }
                         eprintln!("BENCH_RESULT {result}");
@@ -2886,9 +3188,66 @@ fn reveal_if_no_tray(cx: &mut App) {
     open_console(cx);
 }
 
+/// Only the opt-in desktop delegates the console. A hidden login creates
+/// no companion until Show. Closing it leaves the primary and tray intact.
+#[cfg(feature = "blood-control")]
+fn poll_blood_console(cx: &mut App) -> bool {
+    let core = cx.global_mut::<LinkCore>();
+    if !core.blood_console {
+        return false;
+    }
+    let ready = core.worker.blood_console_ready();
+    let light = core.appearance.current().light;
+    if ready.is_none() {
+        core.appearance.detach();
+        core.settings = None;
+    } else {
+        core.appearance.poll_appearance();
+    }
+    let next = core.appearance.current().light;
+    if light != next {
+        Theme::change(if next { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
+        Theme::update(cx, |theme| theme.window_radius = px(FRAME_RADIUS));
+    }
+    let core = cx.global_mut::<LinkCore>();
+    match ready {
+        Some(true) if core.console_opening => {
+            if core.console_activation.is_none()
+                || core.worker.show_blood_console(&mut core.console_activation)
+            {
+                core.console_opening = false;
+            }
+        }
+        Some(_) => {}
+        None => {
+            core.blood_console = false;
+            let opening = std::mem::take(&mut core.console_opening);
+            let token = core.console_activation.take();
+            if opening && !core.worker.blood_console_was_presented() {
+                // Unavailable staged host, failed spawn or missing handshake.
+                // The guard is gone only after Companion reaps its child.
+                core.blood_desktop = false;
+                open_console_with(token, cx);
+            } else {
+                return cx.windows().is_empty() && cx.global::<LinkCore>().map_opening.is_none()
+                    && !tray_available(cx);
+            }
+        }
+    }
+    false
+}
+
 /// Mirror status into the tray and handle its menu. True requests Quit.
 fn tray_tick(cx: &mut App) -> bool {
     reveal_if_no_tray(cx);
+    #[cfg(feature = "blood-control")]
+    if poll_blood_console(cx) {
+        return true;
+    }
+    #[cfg(feature = "blood-control")]
+    if let Some(token) = cx.global::<LinkCore>().worker.take_blood_map_request() {
+        crate::sound_map::toggle(token, cx);
+    }
     // Another launch of LinX: show this window instead (a hidden login
     // launch only confirms LinX is running).
     let requests = cx
@@ -2897,9 +3256,12 @@ fn tray_tick(cx: &mut App) -> bool {
         .as_ref()
         .map(|i| i.requests())
         .unwrap_or_default();
-    for request in &requests {
-        if let crate::single_instance::Request::Map(token) = request {
-            crate::sound_map::toggle(token.clone(), cx);
+    let mut show = None;
+    for request in requests {
+        match request {
+            crate::single_instance::Request::Map(token) => crate::sound_map::toggle(token, cx),
+            crate::single_instance::Request::Show(token) => show = Some(token),
+            crate::single_instance::Request::Hidden => {}
         }
     }
     {
@@ -2910,14 +3272,8 @@ fn tray_tick(cx: &mut App) -> bool {
                 .map(|a| (a.icon.as_str(), a.binary.as_str(), a.name.as_str())),
         );
     }
-    if let Some(token) = requests.iter().find_map(|r| match r {
-        crate::single_instance::Request::Show(token) => Some(token.clone()),
-        _ => None,
-    }) {
-        if let Some(token) = token {
-            crate::platform_patch::set_pending_activation_token(token);
-        }
-        open_console(cx);
+    if let Some(token) = show {
+        open_console_with(token, cx);
     }
     #[cfg(all(feature = "status-tray", target_os = "linux"))]
     {
@@ -2926,6 +3282,8 @@ fn tray_tick(cx: &mut App) -> bool {
         let view = core.worker.view_arc();
         let Some(tray) = core.tray.as_ref() else { return false };
         tray.update(status_of(&view), view.phase == Phase::Running);
+        #[cfg(feature = "blood-monitor")]
+        tray.set_reopen_monitor(core.worker.can_reopen_blood_monitor());
         tray.set_outputs(
             view.outputs
                 .iter()
@@ -2937,38 +3295,33 @@ fn tray_tick(cx: &mut App) -> bool {
                 .collect(),
             view.default_output.clone(),
         );
-        let actions = tray.actions();
-        if actions & tray::STOP != 0 {
+        let actions = tray.take_actions();
+        if actions.flags & tray::STOP != 0 {
             let _ = core.worker.send(LinkCommand::Pause);
         }
-        if actions & tray::OUTPUT != 0 {
+        if actions.flags & tray::OUTPUT != 0 {
             if let Some(name) = tray.take_output() {
                 let _ = core.worker.send(LinkCommand::DefaultOutput(name));
             }
         }
-        if actions & tray::QUIT != 0 {
+        if actions.flags & tray::QUIT != 0 {
             return true;
         }
-        if actions & tray::MAP != 0 {
-            let token = cx
-                .global::<LinkCore>()
-                .tray
-                .as_ref()
-                .and_then(|t| t.take_activation_token());
-            crate::sound_map::toggle(token, cx);
+        #[cfg(feature = "blood-monitor")]
+        if actions.flags & tray::REOPEN_MONITOR != 0 && core.worker.can_reopen_blood_monitor() {
+            let core = cx.global_mut::<LinkCore>();
+            core.settings = settings::Panel::start_monitor(&mut core.worker, &core.hidden_outputs);
         }
-        if actions & tray::SHOW != 0 {
-            // Wayland: raise with the click's activation token, not just
-            // request attention.
-            if let Some(token) = cx.global::<LinkCore>().tray.as_ref().and_then(|t| t.take_activation_token()) {
-                crate::platform_patch::set_pending_activation_token(token);
-            }
-            open_console(cx);
+        if actions.flags & tray::MAP != 0 {
+            crate::sound_map::toggle(actions.map_token, cx);
+        }
+        if actions.flags & tray::SHOW != 0 {
+            open_console_with(actions.show_token, cx);
         }
         // The tray host went away while the window was closed: quit rather
         // than keep running invisibly. A window being opened asynchronously
         // is not closed.
-        let opening = cx.global::<LinkCore>().console_opening || cx.global::<LinkCore>().map_opening;
+        let opening = cx.global::<LinkCore>().has_pending_or_external_window();
         if cx.windows().is_empty() && !opening
             && cx.global::<LinkCore>().tray.as_ref().and_then(|t| t.available()) == Some(false)
         {

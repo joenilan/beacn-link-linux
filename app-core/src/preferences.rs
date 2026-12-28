@@ -1,4 +1,6 @@
-//! A single LinX preference. Never reads or writes BEACN/desktop settings.
+//! LinX settings only. Auto-connect and window appearance have independent owners.
+mod appearance;
+pub use appearance::{Accent, AppearanceSettings, WindowStyle};
 use std::{
     fs,
     io::{Read, Write},
@@ -31,12 +33,14 @@ impl Preferences {
         Ok((Self { path, previous }, enabled))
     }
     pub fn save(&mut self, enabled: bool) -> Result<(), String> {
+        self.replace(format!("linx-preferences=1\nauto-connect={enabled}\n").into_bytes())
+    }
+    fn replace(&mut self, data: Vec<u8>) -> Result<(), String> {
         if read(&self.path)? != self.previous {
             return Err("LinX preferences changed elsewhere; reopen LinX before saving.".into());
         }
         let parent = self.path.parent().ok_or("No LinX settings directory.")?;
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        let data = format!("linx-preferences=1\nauto-connect={enabled}\n").into_bytes();
         let temp = parent.join(format!(
             ".preferences-{}-{}",
             std::process::id(),

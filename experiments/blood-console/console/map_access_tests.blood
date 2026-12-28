@@ -1,0 +1,29 @@
+namespace console
+
+test "map app graphics keep full labels, routes and selection in both layouts" {
+    for lanes in [false,true] {
+        let w = ui.Scene.new<Msg>(840.0,548.0)
+        let shell = ui.FakeShell {}
+        let s = State { map: SoundMap { open: true,lanes,selected: 1 } }
+        s.map.names[0] = "Long application title"
+        s.map.row_ids[0] = 901
+        let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+        let plane = ui.key("map").child("plane")
+        let item = if lanes { plane.child("chip").index(901).child("app").child("name") }
+            else { plane.child("icon").index(901).child("badge").child("initial") }
+        let .Some(node) = w.a11y.node(item) else { assert false; return }
+        assert node.role is .Image && (node.flags & ui.SELECTED) != 0
+        assert std.text.contains(w.a11y.speak(item),"Long application title")
+        assert std.text.contains(w.a11y.speak(item),"Link In 1")
+        s.map.selected = 0
+        s.map.routes.output[0] = 102
+        w.invalidate()
+        let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+        assert std.text.contains(w.a11y.speak(item),"Headset")
+        assert !std.text.contains(w.a11y.speak(item),"selected")
+        s.map.inventory(14,[101,102])
+        w.invalidate()
+        let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+        assert w.a11y.node(item) is .None
+    }
+}

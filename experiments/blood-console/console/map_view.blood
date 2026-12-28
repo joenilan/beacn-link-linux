@@ -1,0 +1,466 @@
+namespace console
+
+// Mint keeps the original Blood palette. Each alternative follows the
+// Rust console's channel order and has its own dark and light swatches.
+fn tint(key: u64, light: bool, accent: u8) -> u32 {
+    if key == 0 { return if light { 0x556173u32 } else { 0xaeb7c1u32 } }
+    if key == 5 { return if light { 0xa52e60u32 } else { 0xf49abdu32 } }
+    if key == 6 { return if light { 0x106993u32 } else { 0x69d1f5u32 } }
+    let colors = if light {
+        if accent == 1 { [0x345f9au32,0x32728b,0x5c63a4,0x35776d] }
+        else if accent == 2 { [0x7551a5u32,0x62669f,0x985b9d,0x4e7495] }
+        else if accent == 3 { [0x8e612au32,0x80702d,0x95614d,0x727033] }
+        else if accent == 4 { [0x9b4b67u32,0x815a94,0x956573,0x8c6549] }
+        else { [0x007965u32,0x2562ab,0x7950ab,0xa75014] }
+    } else {
+        if accent == 1 { [0x9dc3efu32,0x8bc1da,0xabb9e8,0x95d2cc] }
+        else if accent == 2 { [0xbea9e3u32,0xb1b8e8,0xd1afd6,0xa9bfd5] }
+        else if accent == 3 { [0xddb98fu32,0xd8ca9c,0xcca89b,0xc2be9c] }
+        else if accent == 4 { [0xdca8b6u32,0xc2a9ce,0xd3b9bd,0xd1b3a0] }
+        else { [0x63dfc2u32,0x8bbcff,0xc6a0fa,0xf3b879] }
+    }
+    colors[if key <= 4 { key-1 } else { 0u64 }]
+}
+
+priv fn pen(color: u32, width: f32, alpha: f32 = 1.0) -> ui.canvas.StrokeStyle {
+    ui.canvas.StrokeStyle { width, ink: ui.Color.from_rgb(color,alpha), caps: ui.CAP_ROUND }
+}
+
+priv fn ring(mut c: ui.canvas.Ctx, center: ui.canvas.Pt, r: f32, style: ui.canvas.StrokeStyle) {
+    c.arc(center,r,0.0,6.283185,style)
+}
+
+priv fn frame(mut c: ui.canvas.Ctx, r: ui.Rect, style: ui.canvas.StrokeStyle) {
+    let a = ui.canvas.Pt.new(r.x,r.y)
+    let b = a.translate(r.w,0.0)
+    let d = b.translate(0.0,r.h)
+    let e = a.translate(0.0,r.h)
+    c.line(a,b,style)
+    c.line(b,d,style)
+    c.line(d,e,style)
+    c.line(e,a,style)
+}
+
+priv fn port_rings(m: SoundMap, mut c: ui.canvas.Ctx, size: ui.Size, p: plasma.Palette, light: bool) {
+    let r = radius(size)
+    for key in 1..7u64 {
+        if m.zone(key) == ABSENT { continue }
+        let q = zone_center(key,size)
+        let wide = wide_orbit(size)
+        let face = face_radius(m,key,size)
+        let color = port_ink(key,light,m.accent)
+        let over = m.drag.hover == .Some(m.zone(key))
+        let count = m.count(m.zone(key))
+        // Leave room for the labels on the occupied side of a ring.
+        let orbit = pen(p.muted,1.0,if light { 0.18 } else { 0.08 })
+        if !wide && count == 0 { ring(mut c,q,r,orbit) }
+        else if !wide && count <= 2 {
+            let a = if key == 2 || key == 4 { 0.0f32 } else { 3.14159f32 }
+            let gap = if count == 1 { 1.04f32 } else { 1.32f32 }
+            c.arc(q,r,a+gap,a+6.283185-gap,orbit)
+        }
+        ring(mut c,q,face,pen(color,if over { 4.0 } else if wide { 2.8*orbit_scale(size) } else { 1.5 }))
+        if key >= 5 && m.covered(q,size) { continue }
+        if key >= 5 && wide {
+            let k = orbit_scale(size)*2.5
+            for sign in [-1.0f32,1.0] {
+                c.line(q.translate(-6.0*k,sign*2.0*k),q.translate(-3.0*k,sign*2.0*k),pen(color,3.0))
+                c.line(q.translate(-3.0*k,sign*2.0*k),q.translate(0.0,sign*5.0*k),pen(color,3.0))
+            }
+            c.line(q.translate(-6.0*k,-2.0*k),q.translate(-6.0*k,2.0*k),pen(color,3.0))
+            c.line(q.translate(0.0,-5.0*k),q.translate(0.0,5.0*k),pen(color,3.0))
+            for arm in [4.0f32,7.0] { c.arc(q,k*arm,-0.75,0.75,pen(color,3.0)) }
+            continue
+        }
+        if key == 5 {
+            let ink = pen(p.text,1.6)
+            frame(mut c,ui.Rect.new(q.x-8.0,q.y-11.0,16.0,22.0),ink)
+            ring(mut c,q.translate(0.0,4.0),4.0,ink)
+            ring(mut c,q.translate(0.0,-5.0),1.3,ink)
+        }
+        if key == 6 {
+            c.arc(q,10.0,3.14159,6.283185,pen(p.text,1.8))
+            for dx in [-9.0f32,9.0] {
+                c.line(q.translate(dx,0.0),q.translate(dx,7.0),pen(p.text,4.0))
+            }
+        }
+    }
+}
+
+priv fn wiring(m: SoundMap, mut c: ui.canvas.Ctx, size: ui.Size, p: plasma.Palette, light: bool) {
+    let dragging = m.drag.moved && m.drag.source is .Some(_)
+    for i in m.badge_order() {
+        let id = APPS[i]
+        if m.lanes || (m.live & id) == 0 { continue }
+        let q = m.puck(i,size)
+        volume_ring(m,mut c,i,q,size,light)
+        let r = bubble_radius(size)
+        let color = port_ink(m.zone_key(m.routes.output[i]),light,m.accent)
+        ring(mut c,q,r,pen(color,if wide_orbit(size) { 3.0 } else { 1.8 }))
+        if (m.selected & id) != 0 || m.focus == id {
+            ring(mut c,q,r+2.0,pen(if (m.selected & id) != 0 { p.accent } else { p.text },2.0))
+        }
+        if m.muted[i] { c.line(q.translate(-11.0,11.0),q.translate(11.0,-11.0),pen(p.text,2.0)) }
+    }
+    if m.drag.moved {
+        if !dragging { frame(mut c,m.drag.bounds(),pen(p.accent,1.5)) }
+        else if m.drag.hover is .None { ring(mut c,m.drag.at,7.0,pen(p.text,2.0)) }
+    }
+}
+
+// Text and panels share the canvas coordinate space. Only the parent stack
+// captures input so a title cannot swallow the release of a dragged group.
+priv fn at(mut v: ui.View<Msg>, id: u64, q: ui.canvas.Pt, w: f32, h: f32, text: str, style: ui.StyleId) {
+    let pad = ui.Insets { left: q.x-w/2.0, top: q.y-h/2.0 }
+    v.row_at("tag",id,ui.Box { h: .Fill,pad }) { mut v =>
+        v.text_box("text",text,.Fixed(w),.Fixed(h),style)
+    }
+    v.decorative()
+}
+
+priv fn caption(mut v: ui.View<Msg>, color: u32, font: f32) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.aligned(font,ui.FACE_MEDIUM,.Center),color: .Some(plasma.ink(color)) })
+}
+
+priv fn compact_zones(m: SoundMap, mut v: ui.View<Msg>, size: ui.Size, p: plasma.Palette, light: bool) {
+    let titles = ["Not linked","1","2","3","4","","","BEACN Studio"]
+    let name = caption(mut v,p.text,12.0)
+    let detail = caption(mut v,p.muted,11.0)
+    for key in 0..8u64 {
+        let id = m.zone(key)
+        if id == ABSENT { continue }
+        let color = tint(key,light,m.accent)
+        if key == 0 || key == STUDIO {
+            let r = zone_rect(key,size,m.lanes)
+            let hover = m.drag.hover == .Some(id)
+            let peak = 0.0f32
+            if key == STUDIO {
+                for level in m.flow.level { peak = peak.max(level) }
+            }
+            let edge = if hover { plasma.ink(p.accent) } else if peak > 0.0 {
+                ui.Color.from_rgb(p.accent,0.35+peak*0.65)
+            } else { plasma.ink(p.outline) }
+            let panel = v.style(ui.Style { bg: .Some(plasma.ink(if hover { p.hover } else { p.surface })),
+                border: .Some(edge),border_w: if hover { 2.0 } else { 1.0+peak*2.0 },radius: 12.0 })
+            v.row_at("zone",key,ui.Box { h: .Fill,pad: ui.Insets { left: r.x,top: r.y } }) { mut v =>
+                v.rect("panel",ui.Box { style: panel,w: .Fixed(r.w),h: .Fixed(r.h) })
+            }
+            let x = r.x+r.w/2.0
+            let y = if key == STUDIO { r.y+r.h/2.0 } else { r.y+19.0 }
+            at(mut v,key,ui.canvas.Pt.new(x,y),if key == STUDIO { 122.0 } else { 80.0 },20.0,titles[key],name)
+        } else {
+            let center = zone_center(key,size)
+            let r = face_radius(m,key,size)
+            let face = v.style(ui.Style { radius: r,bg: .Some(plasma.ink(if m.drag.hover == .Some(id) { p.hover } else { p.surface })) })
+            v.row_at("port",id,ui.Box { h: .Fill,pad: ui.Insets { left: center.x-r,top: center.y-r } }) { mut v =>
+                v.rect("face",ui.Box { style: face,w: .Fixed(r*2.0),h: .Fixed(r*2.0) })
+            }
+            if key <= 4 {
+                if m.covered(center,size) { continue }
+                let number = caption(mut v,color,21.0)
+                at(mut v,key,center.translate(0.0,-6.0),44.0,26.0,titles[key],number)
+                at(mut v,key+10,center.translate(0.0,13.0),48.0,16.0,"Link In",detail)
+            } else {
+                // A device name inside the 66pt hub rarely distinguishes
+                // outputs with a shared prefix. Keep it outside the orbit.
+                let edge = (size.h*0.25-radius(size)-28.0).max(13.0)
+                let y = if key == 5 { edge } else { size.h-edge }
+                let w = (size.w*0.25).min(188.0)
+                let title = short_name(m.outputs[key-5],if w >= 160.0 { 20 } else { 14 })
+                let hot = m.drag.hover == .Some(id)
+                let cap = v.style(ui.Style { radius: 7.0,bg: .Some(plasma.ink(p.surface)),
+                    font: ui.Font.aligned(12.0,ui.FACE_MEDIUM,.Center),color: .Some(plasma.ink(if hot { p.accent } else { p.text })) })
+                at(mut v,key,ui.canvas.Pt.new(center.x,y),w,24.0,"${key}   ·   ${title}",cap)
+            }
+        }
+    }
+}
+
+priv fn orbit_labels(m: SoundMap, mut v: ui.View<Msg>, size: ui.Size, p: plasma.Palette, light: bool) {
+    let wide = wide_orbit(size)
+    if wide { wide_zones(m,mut v,size,p,light) } else { compact_zones(m,mut v,size,p,light) }
+    let k = if wide { orbit_scale(size) } else { 1.0f32 }
+    let name = caption(mut v,p.text,12.0*k)
+    let detail = caption(mut v,p.muted,11.0)
+    let r = bubble_radius(size)
+    // Destination rings and halos belong behind the dragged artwork
+    // and the Everything pill. Volume and selection rings stay on top.
+    v.canvas_static("port-rings",size) { mut c => port_rings(m,mut c,size,p,light) }
+    v.decorative()
+    for i in m.badge_order() {
+        if (m.live & APPS[i]) == 0 { continue }
+        let q = m.puck(i,size)
+        let dense = m.routes.output[i] != 0 && m.count(m.routes.output[i]) > 1
+        // Put group labels outside the pair so they clear the neighboring
+        // app. Below 400pt the central Studio target also needs that space.
+        let base = m.rest(i,size)
+        let above = !wide && dense && (base.y < size.h*0.25 || (base.y > size.h*0.5 && base.y < size.h*0.75))
+        let center = q.translate(0.0,if above { -30.0 } else { r+11.0*k })
+        let shadow = !m.reduced && (m.selected & APPS[i]) == 0 && m.focus != APPS[i]
+        let bg = v.style(ui.Style { bg: .Some(plasma.ink(p.surface)),radius: r,
+            shadow_blur: 7.0*k,shadow_dy: 5.0*k,shadow_alpha: if shadow { 0.45 } else { 0.0 } })
+        v.row_at("icon",m.row_ids[i],ui.Box { h: .Fill,pad: ui.Insets { left: q.x-r,top: q.y-r } }) { mut v =>
+            v.row("badge",ui.Box { style: bg,w: .Fixed(r*2.0),h: .Fixed(r*2.0),align: .Center,justify: .Center }) { mut v =>
+                if m.icons[i].is_none() {
+                    let initial = initial_of(m.names[i])
+                    v.text("initial",initial,name)
+                } else {
+                    v.image("image",ui.Size { w: 30.0*k,h: 30.0*k },m.icons[i])
+                }
+                // Orbit captions are decorative. Give the artwork or fallback
+                // initial the full app name, even when the caption is shortened.
+                m.describe_app(mut v,i)
+            }
+        }
+        if m.drag.moved && m.held(i) && m.drag.hover is .Some(_) { continue }
+        let info = m.app_detail(i)
+        let show_info = m.routes.output[i] != 0 && (!dense || size.h >= 430.0)
+        if wide {
+            let cap = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(p.surface,0.9)),radius: 6.0,
+                font: ui.Font.aligned(12.0*k,ui.FACE_MEDIUM,.Center),color: .Some(plasma.ink(p.text)) })
+            let label = short_name(m.names[i],11)
+            let width = (label.len().to_f32()*6.5+12.0).clamp(36.0,88.0)*k
+            v.row_at("caption",m.row_ids[i],ui.Box { h: .Fill,pad: ui.Insets { left: center.x-width/2.0,top: center.y-10.0*k } }) { mut v =>
+                v.row("plate",ui.Box { style: cap,w: .Fixed(width),h: .Fixed(20.0*k),align: .Center,justify: .Center }) { mut v =>
+                    v.text_box("name",label,.Fill,.Hug,name)
+                }
+            }
+            v.decorative()
+            continue
+        }
+        if m.overlay && m.routes.output[i] != 0 {
+            let backing = v.style(ui.Style { bg: .Some(plasma.ink(p.surface)),radius: 8.0 })
+            let y = if above && show_info { center.y-25.0 } else { center.y-11.0 }
+            v.row_at("caption",m.row_ids[i],ui.Box { h: .Fill,pad: ui.Insets { left: center.x-32.0,top: y } }) { mut v =>
+                v.rect("plate",ui.Box { style: backing,w: .Fixed(64.0),h: .Fixed(if show_info { 36.0 } else { 22.0 }) })
+            }
+        }
+        at(mut v,20+2*m.row_ids[i],center,68.0,16.0,short_name(m.names[i],9),name)
+        if show_info {
+            at(mut v,21+2*m.row_ids[i],center.translate(0.0,if above { -14.0 } else { 14.0 }),56.0,14.0,info,detail)
+        }
+    }
+}
+
+priv fn all_apps(m: SoundMap, mut v: ui.View<Msg>, size: ui.Size, p: plasma.Palette) {
+    let name = caption(mut v,p.text,12.0)
+    if !m.lanes { orbit_handle(m,mut v,size,p); return }
+    let all = v.style(ui.Style { bg: .Some(plasma.ink(p.control)),radius: 16.0,border_w: 1.0,
+        border: .Some(plasma.ink(if m.drag.source == .Some(EVERYTHING) { p.accent } else { p.outline })) })
+    let orb = m.orb(size)
+    v.row("all",ui.Box { h: .Fill,pad: ui.Insets { left: orb.x-47.0,top: orb.y-17.0 } }) { mut v =>
+        v.row("pill",ui.Box { style: all,w: .Fixed(94.0),h: .Fixed(34.0),align: .Center,justify: .Center }) { mut v =>
+            v.text("text","Everything",name)
+        }
+    }
+}
+
+// Local to the focused trial window. Leave the installed app's portal binding alone.
+fn map_shortcut(mut v: ui.View<Msg>) {
+    v.key(.Char { ch: 'm' },ui.Mods { cmd: true,opt: true },.Map(.Toggle))
+    v.key(.Char { ch: 'm' },ui.Mods { ctrl: true,opt: true },.Map(.Toggle))
+}
+
+priv fn shortcuts(mut v: ui.View<Msg>, size: ui.Size) {
+    map_shortcut(mut v)
+    let plain = ui.Mods {}
+    let shift = ui.Mods { shift: true }
+    v.key(.Escape,plain,.Map(.Escape))
+    v.key(.Char { ch: 'z' },ui.Mods { cmd: true },.Map(.Undo(size)))
+    v.key(.Char { ch: 'z' },ui.Mods { ctrl: true },.Map(.Undo(size)))
+    v.key(.Char { ch: 'a' },plain,.Map(.SelectAll))
+    v.key(.Char { ch: 'd' },plain,.Map(.Speakers(false)))
+    v.key(.Char { ch: 'r' },plain,.Map(.Speakers(true)))
+    for key in [ui.KeyIn.Up,.Left,.Down,.Right] {
+        v.key(key,plain,.Map(.Step(key is .Up || key is .Left)))
+    }
+    let digits: [u32;10] = ['0','1','2','3','4','5','6','s','n','b']
+    let shifted: [u32;10] = [')','!','@','#','$','%','^','S','N','B']
+    for i in 0..10u64 {
+        let dest = if i == 8 { 0u64 } else if i == 9 { STUDIO } else { i }
+        v.key(.Char { ch: digits[i] },plain,.Map(.Send(dest,false,size)))
+        v.key(.Char { ch: shifted[i] },shift,.Map(.Send(dest,true,size)))
+        v.key(.Char { ch: digits[i] },shift,.Map(.Send(dest,true,size)))
+    }
+}
+
+// Keep Tab local to the focused plane and let the toolkit traverse the
+// toolbar at either end. Arrow navigation can still wrap through all apps.
+fn SoundMap.can_tab(m: SoundMap, reverse: bool) -> bool {
+    for id in APPS {
+        if (m.live & id) == 0 { continue }
+        if m.focus == 0 || (reverse && id < m.focus) || (!reverse && id > m.focus) { return true }
+    }
+    false
+}
+
+// The fullscreen surface lets the desktop show through. The embedded
+// fallback is opaque because it has no compositor layer behind it.
+fn map_backdrop(m: SoundMap, light: bool) -> ui.Gradient {
+    let top = if light { 0xfafcfeu32 } else { 0x181b1eu32 }
+    let bottom = if light { 0xf4f5f7u32 } else { 0x16191eu32 }
+    ui.Gradient {
+        from: ui.Color.from_rgb(top,if !m.overlay { 1.0 } else if light { 0.84 } else { 0.72 }),
+        to: ui.Color.from_rgb(bottom,if !m.overlay { 1.0 } else if light { 0.82 } else { 0.66 }),vertical: true
+    }
+}
+
+fn sound_map(m: SoundMap, mut v: ui.View<Msg>, theme: plasma.Palette, light: bool) {
+    let size = ui.Size { w: v.width(), h: v.height()-112.0 }
+    let wide = wide_orbit(size)
+    let k = if wide { (size.w/1280.0).min((v.height()-48.0)/800.0).min(1.4) } else { 1.0f32 }
+    if wide { size.h = 700.0*k }
+    let margin = if wide { size.w/2.0-608.0*k } else { 18.0f32 }
+    let top = if wide { (v.height()-800.0*k-48.0)*0.5 } else { 0.0f32 }
+    let p = if light { theme.clone() } else { plasma.Palette { background: 0x181a1d, surface: 0x1d2024, control: 0x272b30,
+        border: 0x45494e, outline: 0x485159, text: 0xf1f4f8, muted: 0xa0acbf, hover: 0x273c42,
+        tokens: theme.tokens.clone(), ..theme } }
+    let base = v.style(ui.Style { opacity: m.shown,gradient: .Some(map_backdrop(m,light)) })
+    let title = plasma.type_style(mut v,20.0,ui.FACE_SEMIBOLD,p.text)
+    let note = plasma.type_style(mut v,12.0,ui.FACE_REGULAR,p.muted)
+    let status = plasma.type_style(mut v,12.0,ui.FACE_MEDIUM,p.accent)
+    let chrome = if m.overlay && !wide { v.style(ui.Style { bg: .Some(ui.Color.from_rgb(p.background,0.86)) }) } else { ui.StyleId.none() }
+    if m.read_only() {
+        map_shortcut(mut v)
+        v.key(.Escape,ui.Mods {},.Map(.Escape))
+        v.key(.Left,ui.Mods {},.Map(.Page(true)))
+        v.key(.Right,ui.Mods {},.Map(.Page(false)))
+    } else {
+        shortcuts(mut v,size)
+        if m.trial.routing() {
+            v.key(.PageUp,ui.Mods {},.Map(.Page(true)))
+            v.key(.PageDown,ui.Mods {},.Map(.Page(false)))
+        }
+    }
+    v.col("map",ui.Box { h: .Fill,style: base }) { mut v =>
+        if wide { v.spacer("above",.Fill,.Fixed(top)) }
+        v.row("header",ui.Box { h: .Fixed(if wide { 51.0*k } else { 62.0 }),gap: 9.0,align: .Center,pad: ui.Insets.xy(margin,0.0),style: chrome }) { mut v =>
+            if !wide { logo(mut v,p) }
+            let large = plasma.type_style(mut v,25.0*k,ui.FACE_MEDIUM,p.text)
+            v.text("title",if wide { "Sound map" } else { "Sound Map" },if wide { large } else { title })
+            v.describe_heading()
+            v.space()
+            if wide {
+                let free = m.count(0)
+                let pc = m.count(m.zone(5))+m.count(m.zone(6))
+                let studio = m.count(1)+m.count(2)+m.count(3)+m.count(4)
+                let stats = plasma.type_style(mut v,12.0*k,ui.FACE_MEDIUM,p.muted)
+                v.text("counts","${studio} on BEACN · ${pc} on this PC · ${free} not linked",stats)
+            }
+            if m.monitor.enabled {
+                if m.monitor.pages > 1 {
+                    plasma.button(mut v,"prev","‹",.Normal,p,.Map(.Page(true)))
+                    v.text("pages","${m.monitor.page+1} / ${m.monitor.pages}",note)
+                    plasma.button(mut v,"next","›",.Normal,p,.Map(.Page(false)))
+                }
+            }
+            if m.trial.routing() {
+                plasma.button_with(mut v,"undo","Undo",plasma.ButtonSpec { disabled: m.trial.undo == 0 || m.trial.pending },p,.Map(.Undo(size)))
+            } else if !m.monitor.enabled {
+                plasma.button_with(mut v,"undo","Undo",plasma.ButtonSpec { disabled: m.undo is .None },p,.Map(.Undo(size)))
+            }
+            if wide { plasma.button(mut v,"devices",if m.show_devices { "Done" } else { "Devices" },.Normal,p,.Map(.Devices)) }
+            plasma.button(mut v,"view",if m.lanes { "Orbit view" } else { "Minimal view" },.Normal,p,.Map(.Layout))
+            if !wide { plasma.button(mut v,"theme",if light { "Dark mode" } else { "Light mode" },.Normal,p,.Theme) }
+            if wide {
+                plasma.button_with(mut v,"back","×",plasma.ButtonSpec { width: .Fixed(36.0),height: 36.0 },p,.Map(.Toggle))
+                v.describe_click_label("Close Sound Map")
+            } else { plasma.button(mut v,"back","Console",.Primary,p,.Map(.Toggle)) }
+        }
+        if wide && m.show_devices {
+            v.row("devices",ui.Box { h: .Fixed(49.0*k),pad: ui.Insets.xy(margin,0.0),gap: 12.0,align: .Center }) { mut v =>
+                if m.devices == [ABSENT;2] { v.text("none","No local devices on this page",note) }
+                for j in 0..2u64 {
+                    let id = m.devices[j]
+                    if id == ABSENT { continue }
+                    let name = short_name(m.outputs[j],26)
+                    let active = m.count(id) > 0 || id == m.routes.desktop
+                    let action = if active { "In use" } else if m.output_read_only() {
+                        if m.hidden[j] { "Hidden" } else { "Shown" }
+                    } else if m.hidden[j] { "Show" } else { "Hide" }
+                    plasma.button_with(mut v,"device${j}","${name}   ·   ${action}",plasma.ButtonSpec { disabled: !m.editable_device(id) },p,
+                        .Map(.Visibility(id,!m.hidden[j],m.monitor.revision,m.monitor.page)))
+                }
+                if m.output_read_only() { v.text("hint","Read only · All devices on this page are shown.",note) }
+            }
+        } else if wide {
+            let guide = plasma.type_style(mut v,13.0*k,ui.FACE_MEDIUM,p.muted)
+            v.col("guide",ui.Box { h: .Fixed(49.0*k),pad: ui.Insets.xy(margin,0.0) }) { mut v =>
+                v.text("drag",if m.read_only() { "Drag an app or the Everything bubble onto a channel or device to preview a move." }
+                    else { "Drag an app onto a channel or a device, or pick one with the arrow keys and press a target’s key. Shift moves everything." },guide)
+                v.text("keys",if m.read_only() { "Read-only preview · Bubbles return to their current routes. Esc cancels or closes." }
+                    else if !m.monitor.enabled || m.can_mix() { "Scroll an app for volume, middle-click to mute. Ctrl+Z undoes, Esc closes." }
+                    else { "Ctrl+Z undoes, Esc closes." },guide)
+            }
+        } else { plasma.rule(mut v,"top",p) }
+        v.stack("plane",ui.Box.fixed(size.w,size.h)) { mut v =>
+            if m.lanes { map_rows(m,mut v,size,p,light) }
+            else {
+                // Paint marks must precede the plane's first child.
+                orbit_glows(m,mut v,size,light)
+                v.canvas_static("studio",size) { mut c => studio_wires(m,mut c,size,light) }
+                v.decorative()
+            }
+            if !m.lanes || (m.drag.moved && m.grabbed != 0) {
+                v.canvas_static("apps",size) { mut c => app_wires(m,mut c,size,p,light) }
+                v.decorative()
+            }
+            if m.lanes { map_chips(m,mut v,size,p) }
+            else { orbit_labels(m,mut v,size,p,light) }
+            if !m.all_covered(size) { all_apps(m,mut v,size,p) }
+            v.canvas_static("wires",size) { mut c => wiring(m,mut c,size,p,light) }
+            v.decorative()
+        }
+        v.describe_image(if m.read_only() { "Read-only Sound Map. Drag apps or Everything to preview. Left and right arrows change pages." }
+            else { "Sound Map. Arrows focus an app, Space selects, 1 to 4 move to Link In, 5 or 6 to devices, 0 unlinks, S restores." })
+        if !m.read_only() {
+            v.on_key(.Space,ui.Mods {},.Map(.Select))
+            if m.can_tab(false) { v.on_key(.Tab,ui.Mods {},.Map(.Step(false))) }
+            if m.can_tab(true) { v.on_key(.Tab,ui.Mods { shift: true },.Map(.Step(true))) }
+        }
+        v.on_input(|move ev| {
+            let r = ev.rect
+            // Blood's Linux hosts encode a wheel notch as 24 points. LinX
+            // uses 40 points per 5% step. Preserve fine scrolling before
+            // Plasma drops the device precision flag from the gesture.
+            let fine = match ev.kind { .Wheel { precise, .. } => precise, _ => false }
+            if plasma.drag_input(move ev,m.drag.active) is .Some(event) {
+                let input = event
+                input.point = input.point.translate(-r.x,-r.y)
+                if !fine && input.kind is .Wheel(dy) {
+                    let ticks = dy/24.0
+                    if ticks == ticks.round() { input.kind = .Wheel(ticks*40.0) }
+                }
+                if input.kind is .Middle || input.kind is .Wheel(_) {
+                    return .Send(Msg.MapLevel(input,size,m.monitor.revision,m.monitor.page))
+                }
+                return .Send(Msg.Map(.Pointer(input,size)))
+            }
+            .Pass
+        })
+        if !wide { plasma.rule(mut v,"bottom",p) }
+        v.row("footer",ui.Box { h: .Fixed(48.0),pad: ui.Insets.xy(margin,0.0),align: .Center,gap: 8.0,style: chrome }) { mut v =>
+            let hint = if m.trial.routing() {
+                    if m.monitor.limited { "Inventory truncated" }
+                    else if m.trial.pending { "Waiting for confirmation…" }
+                    else if m.can_mix() { "Scroll for volume   ·   Middle-click to mute   ·   Ctrl+Z   Undo" }
+                    else { "Drag to move   ·   PgUp / PgDn   Pages   ·   Ctrl+Z   Undo" }
+                } else if m.monitor.enabled {
+                    if m.monitor.limited { "Inventory truncated" }
+                    else if m.monitor.pages > 1 { "Left / Right   Change page     ·     Esc   Close" }
+                    else { "Drag to preview   ·   Esc   Close" }
+                } else if m.drag.hover is .Some(_) { "Release to move   ·   Esc cancels" }
+                else if m.drag.moved { "Esc cancels" }
+                else if m.selected != 0 || m.focus != 0 { "1–4  Link In     5–6  Devices     0  Unlink     S  Studio     Shift  All" }
+                else { "Drag apps or draw a box   ·   Scroll for volume   ·   Middle-click to mute" }
+            if m.drag.moved && m.drag.hover is .Some(dest) && m.valid(dest) {
+                v.text("drop",m.drop_hints[m.zone_key(dest)],status)
+            } else if !m.drag.active && m.notice.text != "" {
+                v.text("notice",m.notice.text,status)
+                v.describe_live_polite()
+            } else { v.text("hint",hint,note) }
+            v.space()
+            v.text("demo",if m.unsaved { "Appearance is session-only" } else if m.trial.guarded { "Guarded routing" } else if m.trial.enabled { "Synthetic routing" } else if m.monitor.enabled { "Read only  ·  ${m.monitor.status()}" } else { "Offline demo" },status)
+        }
+    }
+}

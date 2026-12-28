@@ -12,7 +12,10 @@ enum Next {
     Quit,
     /// The full LinX, with its window (or the Sound map), raised with the
     /// launcher's xdg-activation token when there is one.
-    Interface { map: bool, token: Option<String> },
+    Interface {
+        map: bool,
+        token: Option<String>,
+    },
 }
 
 pub fn run(instance: Option<crate::single_instance::Instance>, gui_args: Vec<String>) {
@@ -31,44 +34,63 @@ pub fn run(instance: Option<crate::single_instance::Instance>, gui_args: Vec<Str
         let requests = instance.as_ref().map(|i| i.requests()).unwrap_or_default();
         for request in requests {
             match request {
-                crate::single_instance::Request::Show(token) => break 'run Next::Interface { map: false, token },
-                crate::single_instance::Request::Map(token) => break 'run Next::Interface { map: true, token },
+                crate::single_instance::Request::Show(token) => {
+                    break 'run Next::Interface { map: false, token };
+                }
+                crate::single_instance::Request::Map(token) => {
+                    break 'run Next::Interface { map: true, token };
+                }
                 crate::single_instance::Request::Hidden => {}
             }
         }
         if hotkey.take() && worker.view().phase == Phase::Running {
-            break Next::Interface { map: true, token: None };
+            break Next::Interface {
+                map: true,
+                token: None,
+            };
         }
         #[cfg(feature = "status-tray")]
         {
             use beacn_linx_core::tray;
             let view = worker.view();
-            tray.update(crate::link_ui::status_of(&view), view.phase == Phase::Running);
+            tray.update(
+                crate::link_ui::status_of(&view),
+                view.phase == Phase::Running,
+            );
             tray.set_outputs(
                 view.outputs
                     .iter()
-                    .filter(|o| !hidden.contains(&o.name) || view.default_output.as_deref() == Some(o.name.as_str()))
+                    .filter(|o| {
+                        !hidden.contains(&o.name)
+                            || view.default_output.as_deref() == Some(o.name.as_str())
+                    })
                     .map(|o| (o.name.clone(), o.description.clone()))
                     .collect(),
                 view.default_output.clone(),
             );
-            let actions = tray.actions();
-            if actions & tray::STOP != 0 {
+            let actions = tray.take_actions();
+            if actions.flags & tray::STOP != 0 {
                 let _ = worker.send(LinkCommand::Pause);
             }
-            if actions & tray::OUTPUT != 0 {
+            if actions.flags & tray::OUTPUT != 0 {
                 if let Some(name) = tray.take_output() {
                     let _ = worker.send(LinkCommand::DefaultOutput(name));
                 }
             }
-            if actions & tray::QUIT != 0 {
+            if actions.flags & tray::QUIT != 0 {
                 break Next::Quit;
             }
-            if actions & tray::SHOW != 0 {
-                break Next::Interface { map: false, token: tray.take_activation_token() };
+            if actions.flags & tray::SHOW != 0 {
+                break Next::Interface {
+                    map: false,
+                    token: actions.show_token,
+                };
             }
-            if actions & tray::MAP != 0 {
-                break Next::Interface { map: true, token: tray.take_activation_token() };
+            if actions.flags & tray::MAP != 0 {
+                break Next::Interface {
+                    map: true,
+                    token: actions.map_token,
+                };
             }
             // The tray host went away: nothing could show LinX any more.
             if tray.available() == Some(false) {
@@ -91,7 +113,7 @@ pub fn run(instance: Option<crate::single_instance::Instance>, gui_args: Vec<Str
         std::process::exit(1)
     };
     let mut command = std::process::Command::new(exe);
-    command.args(&gui_args);
+    command.args(&gui_args).env_remove("XDG_ACTIVATION_TOKEN");
     if map {
         command.arg("--map");
     }

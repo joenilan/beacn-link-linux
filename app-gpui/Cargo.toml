@@ -1,6 +1,6 @@
 [package]
 name = "beacn-linx-gpui"
-version = "0.1.13"
+version = "0.2.0-beta.1"
 edition = "2024"
 rust-version = "1.99"
 publish = false
@@ -9,10 +9,12 @@ license = "GPL-3.0-only"
 [features]
 fast-memory-review = ["gpui-fast"]
 gpui-fast = ["gpui-kit/gpui-fast", "dep:linx-fast-linux", "dep:linx-fast"]
-perf-harness = ["link", "native-control", "gpui-kit/profiler", "beacn-linx-core/perf-harness", "linx-fast?/linx-path-probe"]
+perf-harness = ["link", "native-control", "gpui-kit/profiler", "beacn-linx-core/perf-harness", "beacn-link-protocol/synthetic-meter", "linx-fast?/linx-path-probe"]
 default = ["native-catalog", "status-tray"]
 studio = ["native-catalog", "beacn-linx-core/desktop-session-test", "link"]
 link = ["native-catalog", "beacn-linx-core/link"]
+blood-monitor = ["link", "beacn-linx-core/blood-monitor"]
+blood-control = ["blood-monitor", "beacn-linx-core/blood-control"]
 native-catalog = ["beacn-linx-core/native-catalog"]
 status-tray = ["beacn-linx-core/status-tray"]
 native-control = ["gpui-kit/test-support"]

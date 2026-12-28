@@ -1,0 +1,82 @@
+namespace console
+
+priv fn style_snapshot(flags: u8, sequence: u64) -> [u8;16] {
+    let b = [0u8;16]
+    std.bytes.store_u32_le_slice(mut b,0,0x3150584c)
+    b[4] = 128
+    b[5] = flags
+    std.bytes.store_u64_le_slice(mut b,8,sequence)
+    b
+}
+
+test "theme accent and layout survive a new inventory and a disconnected feed" {
+    let s = State {}
+    let r = StyleSync {}
+    s.wait_for_view()
+    assert r.restore(mut s,style_snapshot(19,0))
+    assert s.light && s.map.lanes && s.map.accent == 4 && !s.map.reduced
+    let b = example_view()
+    assert s.observe(b,1) && s.style_bits() == 19
+    s.wait_for_view()
+    assert s.style_bits() == 19 && !s.map.reduced && !s.map.open
+    assert r.edit(s.style_bits())[4] == 0
+}
+
+test "an edit records only changed fields and a stale reply cannot reverse it" {
+    let s = State {}
+    let r = StyleSync {}
+    s.apply(.Theme)
+    let packet = r.edit(s.style_bits())
+    assert packet[4] == 1 && packet[5] == 1 && std.bytes.load_u64_le(packet,8) == 1
+    assert !r.restore(mut s,style_snapshot(0,0)) && s.light
+    r.shadow = 1; r.sent = 1
+    s.apply(.Map(.Toggle)); s.apply(.Map(.Layout)); s.apply(.Accent)
+    assert r.edit(s.style_bits())[4] == 6
+    r.shadow = s.style_bits(); r.sent = 2
+    assert !r.restore(mut s,style_snapshot(1,1))
+    assert s.light && s.map.lanes && s.map.accent == 1
+    assert r.restore(mut s,style_snapshot(5,2))
+    assert !s.map.lanes && s.light && s.map.accent == 1
+}
+
+test "layout changes cancel a drag without disturbing an audio request or reduced rendering" {
+    let s = State {}
+    let r = StyleSync {}
+    s.map.trial.guarded = true
+    s.map.trial.pending = true
+    s.map.trial.sequence = 21
+    s.map.reduced = true
+    s.map.grabbed = 2
+    assert r.restore(mut s,style_snapshot(2,0))
+    assert s.map.lanes && s.map.grabbed == 0 && s.map.reduced
+    assert s.map.trial.pending && s.map.trial.sequence == 21
+}
+
+test "invalid or unknown styles are refused and a storage failure is visible" {
+    let s = State {}
+    let r = StyleSync {}
+    let b = style_snapshot(20,0)
+    assert !r.restore(mut s,b)
+    b[5] = 3; b[6] = 1
+    assert !r.restore(mut s,b)
+    b[6] = 0; b[4] = 7
+    assert !r.restore(mut s,b) && !s.light && !s.map.lanes
+    b[4] = 129
+    assert r.restore(mut s,b) && s.map.unsaved && s.light && s.map.lanes
+    s.wait_for_view()
+    assert s.map.unsaved
+}
+
+test "the accent cycle preserves fixed device keys and uses the first channel for Studio" {
+    let s = State {}
+    for i in 0..5u64 {
+        assert s.map.accent.to_u64() == i
+        for light in [true,false] {
+            assert tint(1,light,s.map.accent) == tint(STUDIO,light,s.map.accent)
+            assert tint(5,light,s.map.accent) == tint(5,light,0)
+            assert tint(6,light,s.map.accent) == tint(6,light,0)
+        }
+        s.apply(.Accent)
+    }
+    assert s.map.accent == 0 && !s.light && !s.map.lanes
+}

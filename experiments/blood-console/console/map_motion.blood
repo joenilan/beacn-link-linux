@@ -1,0 +1,155 @@
+namespace console
+
+// Four badges followed by the Everything pill. Offsets are relative to the
+// current layout, so a resize cannot strand a settled badge in old coordinates.
+struct MapMotion {
+    offset: [ui.canvas.Pt;5] = [ui.canvas.Pt { x: 0.0,y: 0.0 };5]
+    start: [ui.canvas.Pt;5] = [ui.canvas.Pt { x: 0.0,y: 0.0 };5]
+    plane: ui.Size = ui.Size { w: 0.0,h: 0.0 }
+    last: u64 = 0
+    due: u64 = 0
+}
+
+fn SoundMap.held(m: SoundMap, i: u64) -> bool {
+    if m.drag.source == .Some(EVERYTHING) { return i == 4 }
+    if m.monitor.enabled && i < 4 {
+        for j in 0..4u64 {
+            if (m.grabbed & APPS[j]) != 0 && m.grab_rows[j] == m.row_ids[i] { return true }
+        }
+        return false
+    }
+    i < 4 && (m.grabbed & APPS[i]) != 0
+}
+
+fn SoundMap.badge_order(m: SoundMap) -> [u64;4] {
+    let order = [0u64,1,2,3]
+    if m.grabbed == 0 || m.drag.source == .Some(EVERYTHING) { return order }
+    let at = 0u64
+    for raised in [false,true] {
+        for i in 0..4u64 {
+            if m.held(i) == raised { order[at] = i; at += 1 }
+        }
+    }
+    order
+}
+
+fn SoundMap.rest(m: SoundMap, i: u64, size: ui.Size) -> ui.canvas.Pt {
+    if i == 4 { m.orb_slot(size) } else { center_of(m.slot(i,size)) }
+}
+
+fn SoundMap.lift(mut m: SoundMap, size: ui.Size) {
+    m.motion.plane = size
+    for i in 0..5u64 {
+        if !m.held(i) { continue }
+        let offset = m.motion.offset[i]
+        let start = m.rest(i,size).translate(offset.x,offset.y)
+        m.motion.start[i] = start
+    }
+}
+
+// Format each visited target once per grab. A refreshed inventory gets a
+// fresh map and recomputes the current hint even for a stationary pointer.
+fn SoundMap.prepare_drop_hint(mut m: SoundMap) {
+    let .Some(dest) = m.drag.hover else { return }
+    if !m.valid(dest) { return }
+    let key = m.zone_key(dest)
+    if m.drop_hints[key] != "" { return }
+    let label = m.move_label(m.release_group(),dest,m.drag.source == .Some(EVERYTHING))
+    m.drop_hints[key] = if m.read_only() { "Preview · ${label}   ·   Routing locked" }
+        else { "Release to move ${label}   ·   Esc cancels" }
+}
+
+// Always start from the captured geometry. Repeated motion events at the
+// same point must not compound the magnetic pull or change drop hit tests.
+fn SoundMap.pull(mut m: SoundMap, size: ui.Size) {
+    m.prepare_drop_hint()
+    m.motion.plane = size
+    let dx = m.drag.at.x-m.drag.origin.x
+    let dy = m.drag.at.y-m.drag.origin.y
+    for i in 0..5u64 {
+        if !m.held(i) { continue }
+        let p = m.motion.start[i].translate(dx,dy)
+        if m.drag.hover is .Some(dest) {
+            let target = m.destination(dest,size)
+            p = p.translate((target.x-p.x)*0.18,(target.y-p.y)*0.18)
+        }
+        let slot = m.rest(i,size)
+        m.motion.offset[i] = ui.canvas.Pt.new(p.x-slot.x,p.y-slot.y)
+    }
+}
+
+// Rebase every visible app, including neighbors whose grid slot changes.
+// A second move or Undo can arrive before the first one finishes settling.
+fn SoundMap.arrange(mut m: SoundMap, next: Placement, size: ui.Size) {
+    let before = [ui.canvas.Pt { x: 0.0,y: 0.0 };4]
+    for i in 0..4u64 {
+        if (m.live & APPS[i]) != 0 { before[i] = m.puck(i,size) }
+    }
+    m.routes = next
+    for i in 0..4u64 {
+        if (m.live & APPS[i]) == 0 { continue }
+        let slot = m.rest(i,size)
+        m.motion.offset[i] = ui.canvas.Pt.new(before[i].x-slot.x,before[i].y-slot.y)
+    }
+    m.motion.due = 0
+}
+
+// Use elapsed time, independent of the mixer's 33 ms cadence. A held
+// badge follows input only. Stop requesting frames at half a logical pixel.
+fn SoundMap.settle(mut m: SoundMap, now: u64) -> bool {
+    if now < m.motion.due { return false }
+    let started = m.motion.due != 0
+    let elapsed = if started { now-m.motion.last } else { 0u64 }
+    let decay = if started { (-13.4f32*(elapsed.to_f32()/1_000_000_000.0)).exp() } else { 1.0f32 }
+    let moving = false
+    let changed = false
+    for i in 0..5u64 {
+        if m.held(i) { continue }
+        let old = m.motion.offset[i]
+        if old.x == 0.0 && old.y == 0.0 { continue }
+        let p = ui.canvas.Pt.new(old.x*decay,old.y*decay)
+        if p.x*p.x+p.y*p.y <= 0.25 {
+            m.motion.offset[i] = ui.canvas.Pt.new(0.0,0.0)
+            changed = true
+        } else {
+            m.motion.offset[i] = p
+            moving = true
+            if started { changed = true }
+        }
+    }
+    m.motion.last = now
+    m.motion.due = if moving { now+(if m.reduced { PERIOD } else { 16_000_000u64 }) } else { 0 }
+    changed
+}
+
+struct MapNotice {
+    text: str = ""
+    undo: bool = false
+    until_ns: u64 = 0
+}
+
+fn MapNotice.advance(mut n: MapNotice, now: u64) -> bool {
+    if n.text == "" { return false }
+    if n.until_ns == 0 { n.until_ns = now+(if n.undo { 5_000_000_000u64 } else { 2_600_000_000u64 }) }
+    if now < n.until_ns { return false }
+    n = MapNotice {}
+    true
+}
+
+fn SoundMap.move_label(m: SoundMap, group: u64, target: u64, all: bool) -> str {
+    let who = if all { "Everything" } else { "Selected apps" }
+    if !all {
+        for i in 0..4u64 {
+            if group == APPS[i] { who = short_name(m.names[i],20) }
+        }
+    }
+    let key = m.zone_key(target)
+    let where_to = if key == 0 { "Not linked" } else if key == STUDIO { "BEACN Studio" }
+        else if key <= 4 { "Link In ${key}" } else { short_name(m.outputs[key-5],20) }
+    "${who} to ${where_to}"
+}
+
+fn SoundMap.move_notice(m: SoundMap, group: u64, target: u64, all: bool) -> MapNotice {
+    let label = m.move_label(group,target,all)
+    MapNotice { text: "${label}    ·    Ctrl+Z to undo",undo: true }
+}

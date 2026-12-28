@@ -1,0 +1,234 @@
+namespace console
+
+priv fn open_trial(mut s: State) {
+    s.wait_for_view()
+    s.map.trial.enabled = true
+    s.apply(.Apps(.Open))
+}
+
+test "application search spans map pages and never borrows a visual slot for a move" {
+    let s = State {}
+    open_trial(mut s)
+    let b = example_view()
+    assert s.observe(b,1)
+    assert s.picker.rows.len() == 2 && s.picker.rows[1].page == 1 && s.picker.rows[1].output == "B"
+    s.picker.editor.set("  y ")
+    s.picker.filter(true)
+    assert s.picker.results.len() == 1
+    let id = s.picker.rows[s.picker.results[0]].id
+    assert id == 18
+    let v = s.picker.version
+    s.apply(.Apps(.Choose(id,v)))
+    assert s.picker.selected == 18 && !s.map.trial.pending
+    s.apply(.Apps(.Assign(id,4,v)))
+    let packet = s.map.trial.request
+    assert s.map.trial.pending && packet[4] == 4 && packet[5] == 1 && packet[6] == 1
+    assert std.bytes.load_u64_le(packet,16) == 1 && std.bytes.load_u32_le(packet,28) == 18
+    assert s.map.monitor.page == 0 && s.map.monitor.wanted == 0 && s.picker.rows[1].route == 5
+    s.apply(.Apps(.Assign(id,3,v)))
+    assert packet == s.map.trial.request
+    s.map.receive_receipt(receipt(1,2,0,1))
+    assert !s.map.finish_request(2) && !s.can_restore()
+    b[208] = 2; b[824] = 4
+    assert s.observe(b,3) && s.map.finish_request(3)
+    assert s.picker.rows[1].route == 4 && s.picker.selected == 18 && s.can_restore()
+    s.apply(.Apps(.Undo(s.picker.version)))
+    assert s.map.trial.request[4] == 8 && std.bytes.load_u64_le(s.map.trial.request,16) == 1
+}
+
+test "an app keeps its identity across filtering, reorder and rename but never across replacement" {
+    let s = State {}
+    open_trial(mut s)
+    let b = example_view()
+    b[832] = 88
+    assert s.observe(b,1)
+    let start = s.picker.version
+    s.apply(.Apps(.Choose(18,start)))
+    s.picker.editor.set("no matches")
+    s.picker.filter(true)
+    assert s.picker.selected == 18 && s.picker.results.len() == 0
+    s.apply(.Apps(.Assign(18,2,s.picker.version)))
+    assert !s.map.trial.pending
+    s.apply(.Apps(.Clear))
+    assert s.picker.selected == 18 && s.picker.results.len() == 2
+    b[208] = 2; b[316] = 18; b[828] = 17; b[320] = 65
+    assert s.observe(b,2)
+    assert s.picker.rows[0].id == 17 && s.picker.rows[1].id == 18 && s.picker.rows[1].page == 0
+    assert s.picker.selected == 18 && s.picker.rows[1].name == "A"
+    s.apply(.Apps(.Assign(18,3,start)))
+    assert !s.map.trial.pending
+    let v = s.picker.version
+    b[208] = 3; b[316] = 19
+    assert s.observe(b,3)
+    assert s.picker.selected == 0 && s.picker.rows[1].name == "A"
+    s.apply(.Apps(.Choose(18,v)))
+    s.apply(.Apps(.Assign(18,3,v)))
+    assert !s.map.trial.pending && s.picker.selected == 0
+}
+
+test "picker rejects ambiguous, truncated, paused and disconnected inventories" {
+    let s = State {}
+    open_trial(mut s)
+    let b = example_view()
+    b[828] = 17
+    assert s.observe(b,1) && s.picker.ambiguous && !s.can_assign()
+    assert s.picker.rows.len() == 0
+    b[828] = 18; b[208] = 2; b[5] = 2
+    assert s.observe(b,2)
+    s.apply(.Apps(.Choose(17,s.picker.version)))
+    s.apply(.Apps(.Assign(17,2,s.picker.version)))
+    assert s.picker.selected == 17 && !s.map.trial.pending && !s.can_assign()
+    b[208] = 3; b[4] = 3; b[5] = 0
+    assert s.observe(b,3) && s.picker.rows.len() == 0 && s.picker.selected == 0
+    b[208] = 4; b[4] = 2
+    assert s.observe(b,4) && s.can_assign()
+    s.apply(.Apps(.Choose(18,s.picker.version)))
+    let v = s.picker.version
+    s.wait_for_view()
+    assert s.picker.open && s.picker.rows.len() == 0 && s.picker.selected == 0
+    assert s.observe(b,5)
+    s.apply(.Apps(.Choose(18,v)))
+    assert s.picker.selected == 0 && !s.map.trial.pending
+}
+
+test "read only picker is searchable and meter updates leave the editor and selection alone" {
+    let s = State {}
+    s.wait_for_view()
+    let b = example_view()
+    assert s.observe(b,1)
+    s.apply(.Apps(.Open))
+    assert s.observe(b,2)
+    s.picker.editor.set("X")
+    s.picker.filter(true)
+    let v = s.picker.version
+    s.apply(.Apps(.Choose(17,v)))
+    b[59] = 62
+    assert !s.observe(b,PERIOD)
+    assert s.picker.version == v && s.picker.editor.value == "X" && s.picker.selected == 17
+    s.apply(.Apps(.Assign(17,2,v)))
+    s.apply(.Apps(.Undo(v)))
+    assert !s.can_assign() && !s.map.trial.pending && s.map.routes.output[0] == 1
+}
+
+test "offline picker shares one route and undo history with Sound Map" {
+    let s = State {}
+    s.apply(.Apps(.Open))
+    let clock = Clock {}
+    assert !clock.advance(mut s,1) && clock.due == 0
+    s.apply(.Apps(.Choose(2,s.picker.version)))
+    s.apply(.Apps(.Assign(2,4,s.picker.version)))
+    assert s.map.routes.output == [1u64,4,3,4] && s.map.routes.home[1] == 4 && s.can_restore()
+    assert s.map.motion.due == 0
+    s.apply(.Apps(.Undo(s.picker.version)))
+    assert s.map.routes.output == [1u64,2,3,4] && !s.can_restore()
+    s.apply(.Apps(.Assign(2,0,s.picker.version)))
+    assert s.map.routes.output[1] == 0
+    let v = s.picker.version
+    s.apply(.Apps(.Close))
+    assert clock.advance(mut s,2)
+    s.apply(.Map(.Toggle))
+    s.apply(.Map(.Undo(ui.Size { w: 840.0,h: 436.0 })))
+    assert s.map.routes.output[1] == 2
+    s.apply(.Map(.Toggle))
+    s.apply(.Pause)
+    s.apply(.Apps(.Open))
+    s.apply(.Apps(.Choose(2,v)))
+    assert s.picker.selected == 0
+    s.apply(.Apps(.Choose(2,s.picker.version)))
+    s.apply(.Apps(.Assign(2,1,s.picker.version)))
+    assert s.map.routes.output[1] == 2 && !s.can_assign()
+}
+
+test "search routes by ID with keyboard and restores mixer focus at minimum size" {
+    for light in [false,true] {
+        let w = ui.Scene.new<Msg>(660.0,470.0)
+        let shell = ui.FakeShell {}
+        let s = State { light }
+        s.map.names[2] = "Mécanique"
+        let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+        let trigger = ui.key("console").child("section").child("apps")
+        input(mut w,mut s,mut shell,.Activate { id: trigger })
+        assert s.picker.open && w.focused() == app_search_id()
+        input(mut w,mut s,mut shell,.Commit { text: "MÉCANIQUE" })
+        assert s.picker.results.len() == 1
+        input(mut w,mut s,mut shell,.Key { key: .Down })
+        assert w.focused() == app_row_id(4) && s.picker.selected == 0
+        input(mut w,mut s,mut shell,.Key { key: .Enter })
+        assert s.picker.selected == 4 && s.map.routes.output[2] == 3
+        input(mut w,mut s,mut shell,.Key { key: .Char { ch: '4' } })
+        assert s.map.routes.output[2] == 4
+        input(mut w,mut s,mut shell,.Key { key: .Char { ch: 'z' },mods: ui.Mods { cmd: true } })
+        assert s.map.routes.output[2] == 3
+        let side = ui.key("applications").child("body").child("assignment")
+        for id in [app_row_id(4),side.child("link1"),side.child("unlink")] {
+            let rect = w.rect_of(id) ?? ui.Rect.zero()
+            assert rect.h >= 24.0 && rect.right() <= 660.0 && rect.bottom() <= 470.0
+        }
+        input(mut w,mut s,mut shell,.Activate { id: side.child("link1") })
+        assert s.map.routes.output[2] == 1
+        input(mut w,mut s,mut shell,.Activate { id: side.child("unlink") })
+        assert s.map.routes.output == [1u64,2,0,4] && s.picker.selected == 4
+        input(mut w,mut s,mut shell,.Key { key: .Char { ch: 'z' },mods: ui.Mods { cmd: true } })
+        assert s.map.routes.output == [1u64,2,1,4]
+        input(mut w,mut s,mut shell,.Key { key: .Escape })
+        assert !s.picker.open && w.focused() == trigger
+    }
+}
+
+test "long app list scrolls six keyed rows without changing selection or map page" {
+    let s = State {}
+    open_trial(mut s)
+    let b = example_view()
+    for i in 0..8u64 {
+        let at = VIEW_HEADER+(i/4)*VIEW_PAGE+96+(i%4)*104
+        b[at] = 1
+        b[at+1] = 3
+        b[at+4] = (17+i).to_u8()
+        b[at+8] = (65+i).to_u8()
+    }
+    assert s.observe(b,1) && s.picker.results.len() == 8
+    let w = ui.Scene.new<Msg>(660.0,470.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    let r = w.rect_of(app_row_id(17)) ?? ui.Rect.zero()
+    assert r.h >= 32.0 && w.a11y.node(app_row_id(23)) is .None
+    input(mut w,mut s,mut shell,.Wheel { x: r.x+18.0,y: r.y+12.0,dy: 36.0 })
+    assert s.picker.first == 1 && w.focused() == app_row_id(23) && s.picker.selected == 0
+    input(mut w,mut s,mut shell,.Key { key: .End })
+    assert s.picker.first == 2 && w.focused() == app_row_id(24)
+    input(mut w,mut s,mut shell,.Key { key: .Enter })
+    assert s.picker.selected == 24 && !s.map.trial.pending
+    b[208] = 2; b[314] = 26; b[368] = 97
+    assert s.observe(b,2) && s.picker.first == 2 && s.picker.selected == 24
+    w.invalidate()
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    input(mut w,mut s,mut shell,.Key { key: .PageUp })
+    assert w.focused() == app_row_id(18) && s.picker.first == 1 && s.picker.selected == 24
+    assert s.map.monitor.page == 0 && s.map.monitor.wanted == 0
+    input(mut w,mut s,mut shell,.Key { key: .Char { ch: 'm' },mods: ui.Mods { cmd: true,opt: true } })
+    assert s.map.open && !s.picker.open
+}
+
+test "desktop app buttons open the requested channel and return to that strip" {
+    let s = State {}
+    s.wait_for_view()
+    let b = example_view()
+    b[8] = 1
+    assert s.observe(b,1)
+    let w = ui.Scene.new<Msg>(660.0,470.0)
+    let shell = ui.FakeShell {}
+    let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+    let bank = desktop_root().child("bank")
+    for i in 0..4u64 {
+        let body = bank.child("strip").index(i).child("body")
+        let apps = body.child("application").child("apps")
+        let button = w.rect_of(apps) ?? ui.Rect.zero()
+        assert button.w > 110.0 && button.x >= 0.0 && button.right() <= 660.0 && button.bottom() <= 428.0
+        input(mut w,mut s,mut shell,.Activate { id: apps })
+        assert s.picker.open && s.picker.channel == i+1 && w.focused() == app_search_id()
+        assert s.observe(b,2)
+        assert s.picker.selected == (if i == 0 { 17u64 } else { 0u64 }) && !s.map.trial.pending
+        input(mut w,mut s,mut shell,.Key { key: .Escape })
+        assert !s.picker.open && w.focused() == apps
+    }
+}

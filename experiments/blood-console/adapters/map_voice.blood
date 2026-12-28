@@ -1,0 +1,60 @@
+namespace console
+
+// The accessible cursor follows the row identity, never the current badge
+// order. Meter ticks, animation and icon loads must not repeat speech.
+@derive(Copy)
+struct MapVoice {
+    row: u64 = 0
+    target: u64 = 0
+    selected: bool = false
+}
+
+fn MapVoice.update(mut voice: MapVoice, m: SoundMap, focused: bool) -> str {
+    if !focused || !m.open || m.read_only() || (m.focus & m.live) == 0 {
+        voice = MapVoice {}
+        return ""
+    }
+    if m.drag.active { return "" }
+    let i = 0u64
+    let pos = 0u64
+    let count = 0u64
+    for j in 0..4u64 {
+        if (m.live & APPS[j]) == 0 { continue }
+        count += 1
+        if m.focus == APPS[j] { i = j; pos = count }
+    }
+    if pos == 0 { return "" }
+    let selected = (m.selected & APPS[i]) != 0
+    let target = m.routes.output[i]
+    if voice.row == m.row_ids[i] && voice.target == target && voice.selected == selected { return "" }
+    voice = MapVoice { row: m.row_ids[i],target,selected }
+    let mark = if selected { "selected" } else { "not selected" }
+    let detail = if m.volume[i] < 0 && !m.muted[i] { "Volume unavailable" } else { m.app_detail(i) }
+    "${m.names[i]}, ${m.item_route(i)}, ${detail}, ${pos} of ${count}, ${mark}"
+}
+
+test "map speech follows live row identity and ignores redraws and meter ticks" {
+    let voice = MapVoice {}
+    let m = SoundMap { open: true,focus: 2,live: 14 }
+    assert voice.update(m,false) == ""
+    assert voice.update(m,true) == "Spotify, Link In 2, 65%, 1 of 3, not selected"
+    m.shown = 0.8
+    m.lanes = true
+    m.flow.playing = 2
+    assert voice.update(m,true) == ""
+    m.selected = 2
+    assert voice.update(m,true) == "Spotify, Link In 2, 65%, 1 of 3, selected"
+    m.routes.output[1] = 101
+    assert voice.update(m,true) == "Spotify, Speakers, 65%, 1 of 3, selected"
+    m.row_ids[1] = 302
+    assert voice.update(m,true) != ""
+    assert voice.update(m,true) == ""
+    m.inventory(12,[101,102])
+    assert voice.update(m,true) == ""
+    m.focus = 4
+    m.muted[2] = true
+    m.routes.output[2] = 0
+    assert voice.update(m,true) == "Discord, Not linked, Muted, 1 of 2, not selected"
+    m.monitor.enabled = true
+    assert voice.update(m,true) == ""
+}

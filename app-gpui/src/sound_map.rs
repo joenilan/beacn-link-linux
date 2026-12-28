@@ -136,6 +136,7 @@ pub struct SoundMap {
     #[cfg(feature = "native-control")]
     rendered_frames: u64,
     minimal: bool,
+    accent: crate::appearance::Accent,
     /// Every device is shown, with Hide/Show.
     edit: bool,
     /// The puck under the pointer (its name shows in crowded orbits).
@@ -164,6 +165,8 @@ pub struct SoundMap {
     /// Mute just toggled (middle click), shown until PipeWire echoes it.
     mute_edit: Option<(String, bool, Instant)>,
     levels: [f32; 4],
+    #[cfg(feature = "perf-harness")]
+    fixture_tick: u64,
     started: Instant,
     /// Fading out; the window closes when done.
     closing: Option<Instant>,
@@ -274,6 +277,7 @@ impl SoundMap {
             #[cfg(feature = "native-control")]
             rendered_frames: 0,
             minimal,
+            accent: cx.global::<LinkCore>().appearance.current().accent,
             edit: false,
             hovered: None,
             shown: BTreeMap::new(),
@@ -291,6 +295,8 @@ impl SoundMap {
             volume_edit: None,
             mute_edit: None,
             levels: [0.; 4],
+            #[cfg(feature = "perf-harness")]
+            fixture_tick: 0,
             started: Instant::now(),
             closing: None,
             tick: None,
@@ -313,7 +319,8 @@ impl SoundMap {
     }
 
     fn channels(&self) -> [u32; 4] {
-        crate::appearance::Appearance::default().colors().channels
+        // The native overlay has a dark backdrop in both console themes.
+        crate::appearance::Appearance { light: false, accent: self.accent }.colors().channels
     }
 
     /// Window position to plane position.
@@ -590,6 +597,11 @@ impl SoundMap {
         }
         let mut icons = BTreeMap::new();
         for app in &self.view.apps {
+            #[cfg(feature = "perf-harness")]
+            if cx.global::<LinkCore>().benchmark_full_map {
+                // Never depend on the installed icon theme for a paired run.
+                continue;
+            }
             icons.insert(
                 app.key.clone(),
                 crate::app_icons::find(&app.icon, &app.binary, &app.name),
@@ -647,10 +659,7 @@ impl SoundMap {
                 pill.cursor_pointer().hover(|b| b.bg(rgb(0x363a40))).on_click(cx.listener(move |this, _, _, cx| {
                     this.layout_dirty = true;
                     let core = cx.global_mut::<LinkCore>();
-                    if !core.hidden_outputs.remove(&name) {
-                        core.hidden_outputs.insert(name.clone());
-                    }
-                    let _ = beacn_linx_core::link::HiddenOutputs::user().save(&core.hidden_outputs);
+                    core.toggle_output_visibility(&name);
                     // Device visibility can change which zones exist.
                     cx.notify();
                 }))
@@ -861,6 +870,9 @@ impl SoundMap {
     /// While the map fades in, time its frames. A machine that cannot keep
     /// up (weak graphics) gets light drawing, now and for later opens.
     fn judge_frames(&mut self, fade: f32, cx: &mut Context<Self>) {
+        // A slow renderer must still execute every requested benchmark effect.
+        #[cfg(feature = "perf-harness")]
+        if cx.global::<LinkCore>().benchmark_full_map { return; }
         let now = Instant::now();
         let interval = now - std::mem::replace(&mut self.last_frame, now);
         let Some(frames) = self.opening_frames.as_mut() else { return };
@@ -1160,9 +1172,9 @@ impl SoundMap {
         if self.light { return false; }
         let view = cx.global::<LinkCore>().worker.view_arc();
         self.levels.iter().enumerate().any(|(i, old)| {
-            let used = view.apps.iter().any(|a| a.channel as usize == i + 1);
+            let used = view.apps.iter().any(|a| a.playing_on(i as u8 + 1));
             let peak = view.meters[i].as_ref()
-                .filter(|_| used && !view.local_output)
+                .filter(|_| used)
                 .and_then(|m| m.read())
                 .map_or(0., |r| r.peak[0].max(r.peak[1]).clamp(0., 1.));
             (peak - old).abs() > 0.001
@@ -1175,6 +1187,11 @@ impl SoundMap {
     }
 
     fn refresh(&mut self, cx: &App) {
+        let accent = cx.global::<LinkCore>().appearance.current().accent;
+        if self.accent != accent {
+            self.accent = accent;
+            self.layout_dirty = true;
+        }
         if self.viewed.elapsed() >= Duration::from_millis(100) {
             let view = cx.global::<LinkCore>().worker.view_arc();
             let apps_changed = view.apps != self.view.apps;
@@ -1202,11 +1219,27 @@ impl SoundMap {
             self.levels = [0.; 4];
             return;
         }
+        #[cfg(feature = "perf-harness")]
+        if cx.global::<LinkCore>().benchmark_full_map {
+            // Only the private four-app fixture lacks native meter mailboxes.
+            // The Minimal view has no animated leads in the absence of a drag.
+            if self.minimal || !self.view.apps.iter().any(|app| app.running) {
+                self.levels = [0.; 4];
+                return;
+            }
+            let tick = 1 + self.started.elapsed().as_millis() as u64 / 33;
+            if tick > self.fixture_tick {
+                let peaks = crate::perf_harness::map_peaks(tick, &self.view.apps);
+                crate::perf_harness::follow(&mut self.levels, peaks, tick - self.fixture_tick);
+                self.fixture_tick = tick;
+            }
+            return;
+        }
         for (i, level) in self.levels.iter_mut().enumerate() {
-            let used = self.view.apps.iter().any(|a| a.channel as usize == i + 1);
+            let used = self.view.apps.iter().any(|a| a.playing_on(i as u8 + 1));
             let peak = self.view.meters[i]
                 .as_ref()
-                .filter(|_| used && !self.view.local_output)
+                .filter(|_| used)
                 .and_then(|m| m.read())
                 .map_or(0., |r| r.peak[0].max(r.peak[1]).clamp(0., 1.));
             *level = if peak > *level { peak } else { *level * 0.9 + peak * 0.1 };
@@ -1393,8 +1426,7 @@ impl Render for SoundMap {
             for (c, port) in PORTS.iter().enumerate() {
                 // Remembered assignments remain on the map after an app closes.
                 // They must not keep the Studio cable animating while idle.
-                let live = !self.view.local_output && self.view.apps.iter().any(|app|
-                    app.running && spot_of.get(&app.key) == Some(&Spot::Port(c as u8 + 1)));
+                let live = self.view.apps.iter().any(|app| app.playing_on(c as u8 + 1));
                 let level = self.levels[c];
                 cables.push((*port, HUB, colors[c], if live { 0.35 + level * 0.65 } else { 0.08 }, if live { 0.6 + level * 1.6 } else { 0. }));
             }
@@ -1510,19 +1542,24 @@ impl Render for SoundMap {
                 .w(d(1216.))
                 .flex()
                 .items_start()
-                .justify_between()
+                .gap(d(20.))
                 .child(
+                    // Let the instructions wrap within the remaining space.
+                    // Their natural width can otherwise push Close offscreen.
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(d(4.))
                         .child(div().text_size(d(26.)).font_weight(FontWeight::BOLD).child("Sound map"))
-                        .child(div().text_size(d(13.)).text_color(rgb(MUTED)).child(
+                        .child(div().text_size(d(13.)).line_height(d(17.)).text_color(rgb(MUTED)).child(
                             "Drag an app onto a channel or a device, or pick one with the arrow keys and press a target's key (Shift moves everything). Scroll an app for its volume, middle-click to mute. Ctrl+Z undoes, Esc closes.",
                         )),
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .gap(d(10.))
@@ -1564,7 +1601,7 @@ impl Render for SoundMap {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.minimal = !this.minimal;
                                     this.layout_dirty = true;
-                                    cx.global_mut::<LinkCore>().map_minimal = this.minimal;
+                                    cx.global_mut::<LinkCore>().appearance.set_minimal(this.minimal);
                                     cx.notify();
                                 }))
                                 .test_support(),
@@ -2255,8 +2292,23 @@ fn zone_label(label: &str, sub: &str, left: Pixels, top: Pixels, width: Pixels, 
         .child(div().text_size(px(11. * s)).text_color(rgb(MUTED)).child(sub.to_owned()))
 }
 
+// The native layer and fullscreen fallback share one asynchronous launch.
+// A second press during creation cancels the open. A third reopens it.
+pub(crate) struct MapLaunch {
+    close: bool,
+    token: Option<String>,
+}
+
+impl MapLaunch {
+    fn toggle(&mut self, token: Option<String>) {
+        self.close = !self.close;
+        self.token = if self.close { None } else { token };
+    }
+}
+
 /// Open the map over the screen, or put it away when it is open.
 pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
+    let token = token.filter(|t| crate::single_instance::valid_token(t));
     if let Some(handle) = cx.global::<LinkCore>().map_window {
         if cx.windows().contains(&handle) {
             // Pressing the shortcut again while the map fades out brings it
@@ -2270,6 +2322,9 @@ pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
                 if let Some(map) = handle.downcast::<SoundMap>() {
                     let _ = map.update(cx, |map, window, _| {
                         map.reopen();
+                        if token.is_some() {
+                            crate::link_ui::activate_window(window, token);
+                        }
                         window.refresh();
                     });
                 }
@@ -2283,10 +2338,21 @@ pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
         }
         cx.global_mut::<LinkCore>().map_window = None;
     }
-    if cx.global::<LinkCore>().map_opening {
+    if let Some(launch) = &mut cx.global_mut::<LinkCore>().map_opening {
+        launch.toggle(token);
         return;
     }
-    cx.global_mut::<LinkCore>().map_opening = true;
+    // All user entry points pass through this decision. Native windows,
+    // including launches still in flight, always keep their original owner.
+    #[cfg(feature = "blood-control")]
+    let token = {
+        let mut token = token;
+        if cx.global_mut::<LinkCore>().toggle_blood_map(&mut token) {
+            return;
+        }
+        token
+    };
+    cx.global_mut::<LinkCore>().map_opening = Some(MapLaunch { close: false, token });
     cx.global_mut::<LinkCore>().map_close_requested = false;
     #[cfg(feature = "perf-harness")]
     {
@@ -2296,10 +2362,7 @@ pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
         core.map_first_frame_ms = None;
         core.map_fade_done_ms = None;
     }
-    if let Some(token) = token {
-        crate::platform_patch::set_pending_activation_token(token);
-    }
-    let minimal = cx.global::<LinkCore>().map_minimal;
+    let minimal = cx.global::<LinkCore>().appearance.current().minimal;
     let bounds = cx
         .primary_display()
         .map(|d| d.bounds())
@@ -2360,7 +2423,7 @@ pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
             }
         };
         cx.update(|cx| {
-            cx.global_mut::<LinkCore>().map_opening = false;
+            let Some(launch) = cx.global_mut::<LinkCore>().map_opening.take() else { return };
             match opened {
                 Ok(handle) => {
                     #[cfg(feature = "perf-harness")]
@@ -2370,8 +2433,18 @@ pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
                             core.map_window_ready_ms = Some(started.elapsed().as_secs_f64() * 1000.);
                         }
                     }
-                    cx.global_mut::<LinkCore>().map_window = Some(handle.into());
-                    cx.activate(true);
+                    let handle: AnyWindowHandle = handle.into();
+                    cx.global_mut::<LinkCore>().map_window = Some(handle);
+                    if launch.close {
+                        let _ = handle.update(cx, |_, window, _| window.remove_window());
+                    } else {
+                        cx.activate(true);
+                        if launch.token.is_some() {
+                            let _ = handle.update(cx, |_, window, _| {
+                                crate::link_ui::activate_window(window, launch.token)
+                            });
+                        }
+                    }
                 }
                 Err(error) => eprintln!("LinX sound map unavailable: {error}"),
             }
@@ -2384,6 +2457,18 @@ pub(crate) fn toggle(token: Option<String>, cx: &mut App) {
 /// key events, so drags are tested through the map's own input path.
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn toggles_during_native_creation_cancel_or_replace_the_pending_activation() {
+        let mut launch = super::MapLaunch { close: false, token: Some("first".into()) };
+        launch.toggle(Some("cancel".into()));
+        assert!(launch.close && launch.token.is_none());
+        launch.toggle(Some("latest".into()));
+        assert!(!launch.close && launch.token.as_deref() == Some("latest"));
+        launch.toggle(None);
+        launch.toggle(None);
+        assert!(!launch.close && launch.token.is_none());
+    }
+
     #[test]
     fn device_names_keep_the_useful_part() {
         assert_eq!(
@@ -2519,7 +2604,7 @@ pub(crate) fn control(op: &str, request: &serde_json::Value, cx: &mut App) -> Re
             "map-minimal" => {
                 map.minimal = !map.minimal;
                 map.layout_dirty = true;
-                cx.global_mut::<LinkCore>().map_minimal = map.minimal;
+                cx.global_mut::<LinkCore>().appearance.set_minimal(map.minimal);
                 cx.notify();
                 Ok(json!({"minimal": map.minimal}))
             }

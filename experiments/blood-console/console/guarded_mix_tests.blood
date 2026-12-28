@@ -1,0 +1,341 @@
+namespace console
+
+priv fn guarded_mix_view(mut s: State) {
+    s.wait_for_view()
+    s.map.trial.guarded = true
+}
+
+priv fn guarded_mix_receipt(id: u64, revision: u64, status: u8, undo: u64) -> [u8;32] {
+    let b = receipt(id,revision,status,undo)
+    std.bytes.store_u32_le_slice(mut b,0,0x3141584c)
+    b
+}
+
+priv fn guarded_mix_feed() -> [u8;1240] {
+    let b = example_view()
+    b[5] = 220 // mixer, output info, Studio present, current and ready
+    b[34] = 1 // explicit guarded mixer capability
+    b
+}
+
+test "a muted local output keeps all four stereo returns independent in the narrow console" {
+    for light in [false,true] {
+        let s = State { light }
+        guarded_mix_view(mut s)
+        let b = guarded_mix_feed()
+        b[5] = 205; b[770] = 1; b[19] = 128; b[26] = 3
+        for i in 0..4u64 {
+            // Each pair is 6 dB quieter than the previous one, with
+            // another 6 dB between the two sides of the pair.
+            let at = 128+i*20
+            b[at] = 1
+            for j in 0..4u64 {
+                let bits = 0x3f000000u32-(i+j%2).to_u32()*0x00800000u32
+                std.bytes.store_u32_le_slice(mut b,at+4+j*4,bits)
+            }
+        }
+        assert s.observe(b,1) && s.map.local_level().muted && s.map.monitor.device_page == 1
+        let w = ui.Scene.new<Msg>(660.0,470.0)
+        s.apply(.Returns)
+        assert s.show_returns
+        let shell = ui.FakeShell {}
+        let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+        let root = desktop_root().child("local").index(OUTPUT_DOMAIN+8)
+        let gain = plasma.slider_id(root.child("device").child("controls").child("mix").child("volume").child("gain"))
+        let slider = w.rect_of(gain) ?? ui.Rect.zero()
+        assert slider.h >= 88.0 && slider.w >= 24.0 && slider.w < slider.h && slider.right() <= 660.0
+        let last = 0.0f32
+        for i in 0..4u64 {
+            let d = s.returns[i].display
+            assert s.sends[i].display.present == 0 && d.present == 1
+            assert d.rms[0] > d.rms[1] && d.rms[0] < last
+            last = d.rms[0]
+            let pair = root.child("returns").child("pair").index(i)
+            let l = w.rect_of(pair.child("left")) ?? ui.Rect.zero()
+            let r = w.rect_of(pair.child("right")) ?? ui.Rect.zero()
+            assert l.w > 100.0 && l.w == r.w && l.x == r.x && l.bottom() <= r.y
+            assert l.y > slider.bottom() && r.right() <= 660.0 && r.bottom() < 470.0
+        }
+    }
+}
+
+test "guarded mixer requires capability, a current phase and known identified levels" {
+    let s = State {}
+    guarded_mix_view(mut s)
+    let b = guarded_mix_feed()
+    b[27] = 1
+    assert s.observe(b,1) && s.map.can_mix() && s.mix_enabled(0)
+    s.map.trial.undo = 41
+    s.apply(.Gain(0,-60.0,1))
+    let req = s.map.trial.request
+    assert std.bytes.load_u32_le(req,0) == 0x3143584c
+    assert req[4] == SEND_GAIN && req[5] == 0 && req[6] == 0 && req[7] == 0
+    assert std.bytes.load_u64_le(req,16) == 1 && std.bytes.load_u32_le(req,24) == 1
+    assert req[12] == 0 && req[13] == 0 && req[14] == 0 && req[15] == 0
+
+    let no_cap = State {}
+    guarded_mix_view(mut no_cap)
+    let old = guarded_mix_feed()
+    old[34] = 0
+    assert no_cap.observe(old,1) && !no_cap.map.can_mix() && !no_cap.mix_enabled(0)
+    no_cap.apply(.Gain(0,0.0,1)); no_cap.apply(.Mute(0,1))
+    assert !no_cap.map.trial.pending
+
+    let unknown = State {}
+    guarded_mix_view(mut unknown)
+    let app = guarded_mix_feed()
+    app[314] = 255 // app level unavailable
+    assert unknown.observe(app,1)
+    let volume = MixEdit { tag: APP_VOLUME,token: 17,page: 0 }
+    let mute = MixEdit { tag: APP_MUTE,token: 17,page: 0 }
+    assert unknown.map.confirmed(volume) == UNKNOWN_LEVEL && unknown.map.confirmed(mute) == UNKNOWN_LEVEL
+    unknown.map.app_level(APPS[0],APP_MUTE,0.0)
+    assert !unknown.map.trial.pending
+
+    app[208] = 2; app[4] = 3
+    assert unknown.observe(app,2) && !unknown.map.can_mix()
+}
+
+test "guarded local and app gestures carry live IDs and use the level request tags" {
+    let s = State {}
+    guarded_mix_view(mut s)
+    let b = guarded_mix_feed()
+    b[5] = 205; b[770] = 1; b[19] = 128; b[26] = 1
+    assert s.observe(b,1)
+    let id = OUTPUT_DOMAIN+8
+    assert s.mix_enabled(id)
+    s.apply(.Mute(id,1))
+    let local = s.map.trial.request
+    assert std.bytes.load_u32_le(local,0) == 0x3143584c
+    assert local[4] == DEVICE_MUTE && local[5] == 1 && local[6] == 1
+    assert std.bytes.load_u32_le(local,24) == 8 && std.bytes.load_u64_le(local,16) == 1
+
+    let a = State {}
+    guarded_mix_view(mut a)
+    let feed = guarded_mix_feed()
+    assert a.observe(feed,1)
+    a.map.app_level(APPS[0],APP_VOLUME,-40.0)
+    a.map.app_level(APPS[0],APP_MUTE,0.0)
+    let app = a.map.trial.request
+    assert std.bytes.load_u32_le(app,0) == 0x3143584c
+    assert app[4] == APP_VOLUME && app[5] == 85 && app[6] == 0
+    assert std.bytes.load_u32_le(app,24) == 17 && std.bytes.load_u64_le(app,16) == 1
+    assert a.map.trial.mix.count == 1 && a.map.trial.mix.items[0].tag == APP_MUTE
+}
+
+test "guarded level confirmation preserves only the existing route undo and advances the queue" {
+    let s = State {}
+    guarded_mix_view(mut s)
+    let b = guarded_mix_feed()
+    b[27] = 1
+    assert s.observe(b,1)
+    s.map.trial.undo = 41
+    s.apply(.Gain(0,-60.0,1))
+    s.map.trial.sent = 2
+    s.apply(.Mute(0,1))
+    assert s.map.trial.mix.count == 1
+
+    b[208] = 2
+    b[20] = 0; b[21] = 0; b[22] = 0; b[23] = 0
+    b[17] = 0
+    assert s.observe(b,3)
+    s.map.receive_receipt(guarded_mix_receipt(1,2,0,41))
+    assert s.map.finish_request(3)
+    let next = s.map.trial.request
+    assert s.map.trial.pending && next[4] == SEND_MUTE && next[5] == 1
+    assert std.bytes.load_u32_le(next,0) == 0x3143584c
+    assert std.bytes.load_u64_le(next,16) == 2 && s.map.trial.undo == 41
+
+    b[208] = 3; b[17] = 1
+    assert s.observe(b,4)
+    s.map.receive_receipt(guarded_mix_receipt(2,3,1,41))
+    assert s.map.finish_request(5) && !s.map.trial.pending
+    assert s.map.trial.undo == 41 && s.muted[0] && !s.map.notice.undo
+}
+
+test "guarded level mismatches and errors do not claim success or erase valid route undo" {
+    let s = State {}
+    guarded_mix_view(mut s)
+    let b = guarded_mix_feed()
+    b[27] = 1
+    assert s.observe(b,1)
+    s.map.trial.undo = 41
+    s.apply(.Gain(0,-60.0,1))
+    b[208] = 2 // receipt names this revision but the observed level did not change
+    assert s.observe(b,2)
+    s.map.receive_receipt(guarded_mix_receipt(1,2,0,41))
+    assert s.map.finish_request(3) && !s.map.trial.pending
+    assert s.map.trial.undo == 41 && s.map.notice.text == "Level changed or unavailable. Check the current mix."
+
+    s.apply(.Gain(0,-60.0,2))
+    s.map.receive_receipt(guarded_mix_receipt(2,3,3,41))
+    b[208] = 3
+    assert s.observe(b,4) && s.map.finish_request(5)
+    assert s.map.trial.undo == 41 && !s.map.notice.undo
+
+    s.apply(.Gain(0,-60.0,3))
+    s.map.receive_receipt(guarded_mix_receipt(3,4,0,99))
+    b[208] = 4; b[27] = 0
+    assert s.observe(b,6) && s.map.finish_request(7)
+    assert s.map.trial.undo == 0 && !s.map.notice.undo
+}
+
+test "guarded mixer rejects stale revisions identities missing capabilities and menu writes" {
+    let s = State {}
+    guarded_mix_view(mut s)
+    let b = guarded_mix_feed()
+    assert s.observe(b,1)
+    s.apply(.Gain(0,0.0,2))
+    assert !s.map.trial.pending
+    s.apply(.Output(.Open))
+    assert s.observe(b,2) && !s.output_enabled()
+    s.apply(.Output(.Manage))
+    s.map.request_output(OUTPUT_DOMAIN+7,0,1,.Hide)
+    s.map.request_output(OUTPUT_DOMAIN+7,0,1,.Switch)
+    assert !s.map.trial.pending
+
+    b[208] = 2; b[34] = 0
+    assert s.observe(b,3) && !s.mix_enabled(0)
+    s.apply(.Gain(0,0.0,2))
+    assert !s.map.trial.pending
+}
+
+test "guarded queued app identity is rechecked after the preceding level receipt" {
+    let s = State {}
+    guarded_mix_view(mut s)
+    let b = guarded_mix_feed()
+    assert s.observe(b,1)
+    s.apply(.Gain(0,-60.0,1))
+    s.map.trial.sent = 2
+    s.map.app_level(APPS[0],APP_VOLUME,-40.0)
+    assert s.map.trial.mix.count == 1 && s.map.trial.mix.items[0].token == 17
+
+    b[208] = 2; b[20] = 0; b[21] = 0; b[22] = 0; b[23] = 0
+    b[316] = 77
+    assert s.observe(b,3)
+    s.map.receive_receipt(guarded_mix_receipt(1,2,0,0))
+    assert s.map.finish_request(4)
+    assert !s.map.trial.pending && s.map.trial.mix.count == 0
+    assert s.map.notice.text == "Mix changed. Pending edits canceled."
+}
+
+priv fn command_face(w: ui.Scene<Msg>, id: ui.Id, disabled: bool) -> ui.Style {
+    let .Some(node) = w.a11y.node(id) else { assert false; return ui.Style {} }
+    assert ((node.flags & ui.DISABLED) != 0) == disabled
+    let .Some(i) = w.slab.v.decl.find(id) else { assert false; return ui.Style {} }
+    w.slab.v.decl.style_of(i.to_u64())
+}
+
+test "fader receipts leave the mixer buttons and footer steady without allowing competing commands" {
+    for light in [false,true] {
+        for local in [false,true] {
+            let s = State { light }
+            guarded_mix_view(mut s)
+            let b = guarded_mix_feed()
+            b[34] = 3; b[35] = 1; b[42] = 2
+            if local { b[5] = 205; b[258] = 1; b[19] = 128; b[26] = 1 }
+            assert s.observe(b,1) && s.map.can_change_session() && s.can_use_studio() == local
+            let id = if local { OUTPUT_DOMAIN+7 } else { 0u64 }
+            let w = ui.Scene.new<Msg>(788.0,568.0)
+            let shell = ui.FakeShell {}
+            let pause = desktop_root().child("header").child("session")
+            let studio = desktop_root().child("local").index(id).child("device").child("info").child("studio")
+            let foot = desktop_root().child("foot")
+            let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+            let face = command_face(w,pause,false)
+            let output = if local { command_face(w,studio,false) } else { ui.Style {} }
+            s.apply(.Gain(id,-12.0,1))
+            s.map.trial.sent = 1
+            s.apply(.Gain(id,-18.0,1))
+            assert s.map.trial.fader_pending() && s.map.trial.mix.count == 1
+            assert !s.map.can_change_session() && !s.can_use_studio() && s.mix_enabled(id)
+            s.apply(.Session(2,1)); s.apply(.UseStudio(id,1))
+            assert s.map.trial.sequence == 1 && s.map.trial.fader_pending()
+            w.invalidate()
+            let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+            assert command_face(w,pause,true) == face
+            if local { assert command_face(w,studio,true) == output }
+            assert w.rect_of(foot.child("pc")) is .Some(_) && w.rect_of(foot.child("feedback")) is .None
+            // A real failure must remain visible after the transient guard clears.
+            assert s.map.finish_request(1_500_000_001) && !s.map.trial.pending
+            w.invalidate()
+            let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+            assert command_face(w,pause,false) == face && w.rect_of(foot.child("feedback")) is .Some(_)
+            if local { assert command_face(w,studio,false) == output }
+            s.apply(.Session(2,1))
+            w.invalidate()
+            let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
+            assert command_face(w,pause,true) != face && s.map.notice.text == "Pausing…"
+        }
+    }
+}
+
+test "desktop changes require the negotiated host and the rendered session" {
+    let s = State {}
+    guarded_mix_view(mut s)
+    let b = guarded_mix_feed()
+    assert s.observe(b,1) && !s.map.can_change_session()
+    s.apply(.Session(2,1))
+    assert !s.map.trial.pending
+    b[34] = 3; b[42] = 2; b[208] = 2
+    assert s.observe(b,2) && s.map.can_change_session() && s.map.can_mix()
+    s.apply(.Session(2,1)); s.apply(.Session(3,2))
+    assert !s.map.trial.pending
+    s.apply(.Session(2,2)); s.apply(.Session(2,2))
+    assert s.map.trial.pending && !s.map.can_change_session() && s.map.trial.sequence == 1
+    assert s.map.trial.request[4] == SESSION_PAUSE && std.bytes.load_u64_le(s.map.trial.request,16) == 2
+    assert !s.paused && s.map.monitor.phase == 2
+}
+
+test "a session receipt waits for the published phase and never grants undo" {
+    let s = State {}
+    guarded_mix_view(mut s)
+    let b = guarded_mix_feed()
+    b[34] = 3; b[42] = 2
+    assert s.observe(b,1)
+    s.apply(.Session(2,1))
+    s.map.receive_receipt(guarded_mix_receipt(1,2,0,0))
+    assert !s.map.finish_request(2)
+    b[4] = 3; b[208] = 2
+    assert s.observe(b,3) && s.map.finish_request(3)
+    assert s.map.notice.text == "Link paused" && s.map.trial.undo == 0
+    s.apply(.Session(3,2))
+    assert s.map.trial.request[4] == SESSION_CONNECT
+    s.map.receive_receipt(guarded_mix_receipt(2,3,0,0))
+    b[4] = 4; b[208] = 3
+    assert s.observe(b,4) && s.map.finish_request(4)
+    assert s.map.notice.text != "Link connected" && s.map.can_change_session()
+    s.apply(.Session(4,3))
+    assert s.map.trial.request[4] == SESSION_CONNECT
+    s.map.receive_receipt(guarded_mix_receipt(3,4,0,0))
+    b[4] = 2; b[208] = 4
+    assert s.observe(b,5) && s.map.finish_request(5)
+    assert s.map.notice.text == "Link connected" && s.map.trial.undo == 0
+}
+
+test "a desktop-capable frame grants no commands to a read-only or synthetic viewer" {
+    let b = guarded_mix_feed()
+    b[34] = 3; b[42] = 2
+    for trial in [true,false] {
+        let s = State {}
+        s.wait_for_view()
+        s.map.trial.enabled = trial
+        assert s.observe(b,1) && !s.map.can_change_session()
+        s.apply(.Session(2,1))
+        assert !s.map.trial.pending && !s.paused
+    }
+}
+
+test "a newer running inventory can precede the Connect receipt" {
+    let s = State {}
+    guarded_mix_view(mut s)
+    let b = guarded_mix_feed()
+    b[4] = 3; b[34] = 3; b[42] = 2
+    assert s.observe(b,1)
+    s.apply(.Session(3,1))
+    b[4] = 2; b[208] = 3
+    assert s.observe(b,2)
+    s.map.receive_receipt(guarded_mix_receipt(1,2,0,0))
+    assert s.map.finish_request(3) && s.map.notice.text == "Link is running"
+    assert !s.map.trial.pending && s.map.trial.undo == 0
+}
