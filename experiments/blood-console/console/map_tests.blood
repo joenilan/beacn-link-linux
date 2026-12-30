@@ -160,12 +160,16 @@ test "Linux wheel notches change app volume by five percent and precise scroll r
     let _ = w.step_with(s,mut shell,ui.OutlineText {},draw)
     let r = w.rect_of(ui.key("map").child("plane")) ?? ui.Rect.zero()
     let a = s.map.puck(0,ui.Size { w: r.w,h: r.h }).translate(r.x,r.y)
-    send_map(mut w,mut s,mut shell,.Wheel { x: a.x,y: a.y,dy: 24.0 })
+    send_map(mut w,mut s,mut shell,.Wheel { x: a.x,y: a.y,dy: 120.0,notch: true })
     assert s.map.volume[0] == 75
-    send_map(mut w,mut s,mut shell,.Wheel { x: a.x,y: a.y,dy: -48.0 })
+    send_map(mut w,mut s,mut shell,.Wheel { x: a.x,y: a.y,dy: -240.0,notch: true })
     assert s.map.volume[0] == 85
     send_map(mut w,mut s,mut shell,.Wheel { x: a.x,y: a.y,dy: 24.0,precise: true })
     assert s.map.volume[0] == 82 && s.map.volume[1] == 65
+    send_map(mut w,mut s,mut shell,.Wheel { x: a.x,y: a.y,dy: 120.0,precise: true })
+    assert s.map.volume[0] == 67
+    send_map(mut w,mut s,mut shell,.Wheel { x: a.x,y: a.y,dy: 48.0,notch: true })
+    assert s.map.volume[0] == 65 && s.map.volume[1] == 65
 }
 
 test "single capture plane cancels stale drops and shares the clock with the mixer" {

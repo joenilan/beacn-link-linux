@@ -524,8 +524,9 @@ lets the guarded primary use its native fallback.
 - Drag one app, Ctrl/Shift-click to extend the selection, or drag a box.
   Drag **Everything** to move all four apps. Escape during a drag cancels it.
 - Scroll over an app to change its volume by five percentage points per
-  wheel notch. Blood's Linux hosts use 24 points per notch. LinX keeps
-  the Rust scale of 40 points per step for events marked precise.
+  wheel notch. LinX converts Blood 0.0.28's 120 points per notch to
+  40 points per step, including fractional wheel motion. Precise
+  touchpad events keep their original scale.
   Middle-click toggles
   its mute. These controls are separate from the channel fader and mute.
   The trial requires a known app volume for scrolling. The guarded client

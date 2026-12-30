@@ -420,16 +420,15 @@ fn sound_map(m: SoundMap, mut v: ui.View<Msg>, theme: plasma.Palette, light: boo
         }
         v.on_input(|move ev| {
             let r = ev.rect
-            // Blood's Linux hosts encode a wheel notch as 24 points. LinX
-            // uses 40 points per 5% step. Preserve fine scrolling before
-            // Plasma drops the device precision flag from the gesture.
+            // Linux wheel notches are 120 points in Blood 0.0.28. LinX
+            // uses 40 per 5% step. Scale fractional wheel motion too,
+            // leaving precise touchpad deltas in their original units.
             let fine = match ev.kind { .Wheel { precise, .. } => precise, _ => false }
             if plasma.drag_input(move ev,m.drag.active) is .Some(event) {
                 let input = event
                 input.point = input.point.translate(-r.x,-r.y)
                 if !fine && input.kind is .Wheel(dy) {
-                    let ticks = dy/24.0
-                    if ticks == ticks.round() { input.kind = .Wheel(ticks*40.0) }
+                    input.kind = .Wheel(dy*(40.0/120.0))
                 }
                 if input.kind is .Middle || input.kind is .Wheel(_) {
                     return .Send(Msg.MapLevel(input,size,m.monitor.revision,m.monitor.page))
