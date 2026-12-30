@@ -5,10 +5,10 @@ Codename: stable
 Architectures: amd64
 Components: main
 Description: LinX, unofficial BEACN Link app for Linux
-Date: Mon, 28 Dec 2026 17:30:42 UTC
+Date: Wed, 30 Dec 2026 16:28:15 UTC
 MD5Sum:
- f4f079f8136543573e455166e883fc96 4270 main/binary-amd64/Packages
- 606be593458bc5f7bfc4db4cdf69976d 1240 main/binary-amd64/Packages.gz
+ 8b17adca65e5972a118af805c659720d 5247 main/binary-amd64/Packages
+ 70486df183e27b55c570cd9cc9f037ae 1354 main/binary-amd64/Packages.gz
 SHA256:
- fe6ffa38d4713912ae194278e1ec02d699b1ea99acd69d099a26fa37d40f6d04 4270 main/binary-amd64/Packages
- 5d96f1afb60a4a6f2174d5963a8b6b0856e53c713213d097e5fd68df1a3c3176 1240 main/binary-amd64/Packages.gz
+ f6b3f7b987fde039eedced7d15b5188949116941ff0b0c0f05b9c582b015cd38 5247 main/binary-amd64/Packages
+ cf0b30fc578edbdc0c9772f8837b5fb914e207c15b5ce660593d1a146540e651 1354 main/binary-amd64/Packages.gz
