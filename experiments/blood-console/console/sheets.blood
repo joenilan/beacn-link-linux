@@ -200,7 +200,7 @@ priv fn theme_tile(mut v: ui.View<Msg>, p: plasma.Palette, light: bool, active: 
     let body = fill(mut v,if light { 0xe9ebe9 } else { 0x303338 })
     let text = plasma.type_style(mut v,10.0,ui.FACE_MEDIUM,if active { p.text } else { p.muted })
     let key = if light { "Light" } else { "Dark" }
-    v.col(key,ui.Box { w: .Fill,gap: 4.0,align: .Center }) { mut v =>
+    v.col(key.clone(),ui.Box { w: .Fill,gap: 4.0,align: .Center }) { mut v =>
         v.stack("tile",ui.Box { h: .Fixed(46.0) }) { mut v =>
             v.col("mock",ui.Box { h: .Fill,style: bg,pad: ui.Insets.all(5.0),gap: 5.0 }) { mut v =>
                 v.rect("title",ui.Box { w: .Fixed(34.0),h: .Fixed(3.0),style: fill(mut v,p.muted) })

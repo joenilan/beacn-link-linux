@@ -1,5 +1,5 @@
 // The normal build uses the SDK input loop and has no ATK dependency.
-// Only the isolated reader test stages adapters/atspi.blood in its place.
+// Only the opt-in reader build stages adapters/atspi.blood in its place.
 namespace console
 
 @derive(Copy)

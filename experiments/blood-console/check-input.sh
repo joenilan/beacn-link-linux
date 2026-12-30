@@ -76,7 +76,11 @@ for i in {1..60}; do
 done
 key() { wtype -s 150 "$@" -s 110; sleep .15; }
 copycheck() {
-    key -M ctrl -k a -s 80 -k c -m ctrl
+    # wtype assigns successive symbols synthetic keycodes in a sparse
+    # keymap. Blood 0.0.28 can remap the second Ctrl chord as a US key.
+    # Give each shortcut its own keymap, then check the actual selection.
+    key -M ctrl -k a -m ctrl
+    key -M ctrl -k c -m ctrl
     [[ $(timeout 3 wl-paste --no-newline) == "$1" ]]
 }
 key -M ctrl -k f -m ctrl

@@ -1,5 +1,11 @@
 # LinX Blood port milestones
 
+**0.2.0 Beta 2 · 2026-12-30.** The console, meter and preview builder
+use Blood 0.0.28. The console and Wayland activation adapter use Plasma UI
+0.3.0. The [private checks](../experiments/blood-console/README.md#validation)
+cover the new viewer. The [optional Orca integration](../integrations/orca)
+keeps gain announcements in dB on the separate reader build.
+
 **M7 and M9 · Blood selected for daily use on the owner's desktop.**
 The owner confirmed [cable pulses](../experiments/blood-console/README.md#cable-motion)
 for Everything and then confirmed the [Spotify fix](#sound-map-cables-2026-12-28)
@@ -21,9 +27,10 @@ mode reopens the audio engine on the first window request. The local bundle and
 [archive](../packaging/PREVIEW.md) need manual updates. The separate
 [linx-preview package](../packaging/preview-linux.md) uses dnf, apt or pacman.
 
-The [private reader](../experiments/blood-console/README.md#private-orca-test)
+The [optional reader](../experiments/blood-console/README.md#private-orca-test)
 now exposes native sliders and individual apps in both map layouts.
-M4 still has an extra percentage on slider focus in Orca 50.3. M8 fixed
+With the [LinX script for Orca](../integrations/orca/README.md), focus
+announces each fader's dB value or Silent once. M8 fixed
 [slow startup](#slow-desktop-startup-2026-12-27) and removed repeated
 [drag label allocations](#sound-map-drag-labels-2026-12-27). The latest
 [private comparison](#virtual-presentation-and-main-thread-scheduling-2026-12-27)
@@ -31,7 +38,7 @@ measures the time to virtual presentation and main-thread scheduling. Keep
 [GPU sharing](#sound-map-device-reuse-2026-12-27) opt-in and investigate
 the earlier four-app timeout if it recurs. Distribution still awaits validation.
 
-**Last updated 2026-12-28.** The console and meter now use Blood 0.0.25.
+**Previous baseline · 2026-12-28.** The console and meter used Blood 0.0.25.
 The [paused mixer](../experiments/blood-console/README.md#validation)
 measured zero CPU time over ten seconds each on private X11 and Wayland.
 The monitor remains read-only. The separate opt-in Blood desktop sends
@@ -44,7 +51,7 @@ installed launcher and login configuration are unchanged.
 | M1 · Sound Map feel | Both layouts, keyboard, motion and idle redraw passed offline | Badges and cables move together and settle correctly |
 | M2 · App and output identity | Verified with synthetic inventory | A stale drag or picker action can never reach a replacement |
 | M3 · Routing and undo | Private moves, external reassignment and scoped undo passed | The engine confirms or rejects every action |
-| M4 · Picker and mixer | Private mixer, native sliders and map speech passed. Extra Orca percentage on focus | All apps, channels and local outputs are controllable |
+| M4 · Picker and mixer | Private mixer, native sliders and map speech passed with the LinX Orca script | All apps, channels and local outputs are controllable |
 | M5 · Desktop integration | Private primary, shortcuts, activation and fallback passed | Sound Map opens from anywhere, with one LinX session |
 | M6 · Combined verification | Isolated graph, desktop and input suites passed | The finished source passes isolated checks |
 | M7 · Live validation | Owner confirmed music response for Everything and Spotify alone. Fader fix live. Login, focus and recovery checks remain | Real music, assignments and recovery verified |
@@ -268,10 +275,10 @@ without consuming the last route undo. No level edit changes saved routing.
   graphics in Orbit and Minimal. Check that keyboard focus, selection,
   moving Firefox to Speakers and undoing to Link In 1 each produce one
   correct announcement. The shared input plane retains keyboard actions.
-- [ ] Resolve the extra percentage on slider focus before shipping a
-  supported reader path. Orca 50.3 adds “−10 percent” after “−6 dB”.
-  Keep the actual dB bounds. The current bridge is test-only. Individual
-  graphics do not expose their own AT-SPI actions.
+- [x] Resolve the extra percentage on slider focus in the opt-in reader.
+  The LinX Orca script omits the calculated percentage for gain sliders.
+  All four faders retain the native slider role, signed bounds and value
+  text. Individual Sound Map graphics still use shared keyboard actions.
 
 **Plasma coordination.** Reuse Slider, Toggle, Level and DragSession.
 LinX owns geometry, gestures' routing effects and identity checks. Use
@@ -1297,6 +1304,8 @@ dependency versions, environment, outcome and any remaining gap below.
 
 | Date | Scope | Evidence | Remaining gap |
 | --- | --- | --- | --- |
+| 2026-12-30 | M4 · LinX script for Orca 50.3, private Xvfb, reader `a77c0d49` | All four faders announced one gain value without a percentage. Eleven adjustments, refocus at both bounds, mute, search and both Sound Map layouts passed. App volume percentages remained intact. | Requires the optional reader build and Orca script. Synthesizer commands checked, no audio captured. |
+| 2026-12-30 | M6/M9 · Blood 0.0.28 SDK `c3b7430d`, Plasma UI 0.3.0 `dccb42dd`, Rust 1.100.1 | 151 console tests passed on Fedora 44 and Debian 13. Seven meter tests, private Xvfb Settings, Orca, Sway input and KWin desktop checks passed. Debian viewer requires glibc 2.38. | No physical Studio test, install or publication. |
 | 2026-12-28 | M7/M9 · Approved viewer refresh, Blood 0.0.25 `7da9b11c`, Plasma `285ed251` | The installed viewer and the viewer reopened from the tray matched the tested binary. Verified the KWin identity, five private channels, menu and login commands. The same Rust `b38679fd` process kept the session. Both comparisons matched all 34 links, 21 nodes, one stream, 18 endpoints, four profiles, two defaults and eight saved file hashes. | No live fader movement or volume changes during the refresh. |
 | 2026-12-28 | M7 · Fader drag, Blood 0.0.25 `18ab3cc2` → `7da9b11c`, Plasma `285ed251`, same Rust `b38679fd` | Private Sway at 788 × 568 used synthetic snapshots and receipts for eight pointer moves each on Speakers and Link Out. Previously, each confirmation changed 410 header pixels and 959 footer pixels, plus 1,103 in the local Studio shortcut region. The revised viewer changed zero pixels in those regions, with the same eight gain requests per layout. Mute was steady throughout. Check, lint, all 151 Blood tests and five private KWin cases passed. The regression test covers both themes, blocked competing actions and timeout feedback. | Controlled response timing. The live viewer has not yet been refreshed. |
 | 2026-12-28 | M7/M9 · Owner confirmed individual Spotify pulses and approved daily use. LinX 0.1.13, Rust `b38679fd`, Blood 0.0.25 `18ab3cc2`, wgpu-native `be0d8270` | Verified all three installed hashes. Five private KWin cases passed on the persistent copy. The isolated launcher test restored the original entries and refused a changed login file. Desktop validation, menu lookup, KDE cache and the loaded background login command passed. The primary and viewer stayed open. All 36 links, 22 nodes, two streams, 18 endpoints, four profiles and both defaults matched before, immediately after and after settling. Of eight saved files only the login entry changed. | No logout, live fallback or public packaging test. The local copy is outside the packaged updater. |

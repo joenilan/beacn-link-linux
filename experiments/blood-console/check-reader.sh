@@ -13,11 +13,14 @@ exec bwrap --unshare-all --die-with-parent --new-session --clearenv \
  --symlink /usr/bin/ld.bfd /etc/alternatives/ld \
  --ro-bind /etc/fonts /etc/fonts --ro-bind /etc/speech-dispatcher /etc/speech-dispatcher \
  --ro-bind "$binary" /console --ro-bind check-reader.py /read.py \
+ --ro-bind ../../integrations/orca/orca-customizations.py /tmp/data/orca/orca-customizations.py \
+ --ro-bind ../../integrations/orca/linx-apps /tmp/data/orca/linx-apps \
  --ro-bind "$plasma/scripts/native/idle/control.c" /control.c \
  --ro-bind "$wgpu/libwgpu_native.so" /wgpu/libwgpu_native.so \
  --setenv PATH /usr/bin --setenv LD_LIBRARY_PATH /wgpu --setenv XDG_RUNTIME_DIR /run/linx \
  --setenv HOME /tmp/home --setenv DISPLAY :94 --setenv XDG_SESSION_TYPE x11 --setenv GDK_BACKEND x11 \
  --setenv LANG C.UTF-8 --setenv XDG_CONFIG_HOME /tmp/config --setenv XDG_CACHE_HOME /tmp/cache \
+ --setenv XDG_DATA_HOME /tmp/data \
  --setenv GSETTINGS_BACKEND memory --setenv GIO_USE_VFS local --setenv PLASMA_PRIVATE_XVFB 1 \
  --setenv VK_DRIVER_FILES /usr/share/vulkan/icd.d/lvp_icd.x86_64.json --chdir /tmp \
  --setenv DBUS_SYSTEM_BUS_ADDRESS unix:path=/run/missing \

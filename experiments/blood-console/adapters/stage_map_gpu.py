@@ -23,11 +23,11 @@ def stage(root):
             or any(p.resolve() != p for p in (gpu, header, wayland, shell, main))):
         raise ValueError("expected a private LinX build workspace")
     for path, digest in (
-        (gpu, "a95ac0fe0035275aec9589afed82bd65231d10f145dceada0561431b4a4e98ab"),
-        (header, "c1c92bf7b652af486dd8513086d95df1ef56c506f4db3b2bb13980b2abbb98b1"),
+        (gpu, "1f11d9bb31898c650e35298c1d50113e1968fa70fc6e447b5fa5ffe32689ce92"),
+        (header, "15266c81676d56b7cce196cd58dca6e3eb26b587a06a8dbcaa6b40c7f332971c"),
     ):
         if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-            raise ValueError(f"unsupported Blood 0.0.25 host file {path.name}")
+            raise ValueError(f"unsupported Blood 0.0.28 host file {path.name}")
 
     # The launcher already pins the Wayland host before staging activation.
     # Mark only an actual layer-shell overlay, never the xdg or X11 fallback.

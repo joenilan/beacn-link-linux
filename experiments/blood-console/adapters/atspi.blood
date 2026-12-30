@@ -1,4 +1,4 @@
-// Test-only Linux bridge. The scene and its fd watcher belong to one window.
+// Opt-in Linux bridge. The scene and its fd watcher belong to one window.
 namespace console
 
 struct WindowAccess {

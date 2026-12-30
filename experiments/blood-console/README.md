@@ -3,7 +3,7 @@
 See the [Blood port milestones](../../docs/blood-milestones.md) for the
 next task, verification status and remaining work.
 
-This Linux experiment uses the local Plasma package on Blood 0.0.25. The default
+This Linux experiment uses Plasma UI 0.3.0 on Blood 0.0.28. The default
 standalone mode uses four application fixtures. The eight stereo
 meters use synthetic envelopes and the [Blood meter implementation](../blood-meter/meter.blood)
 tested against Rust. Blood does no audio playback, capture, USB access or
@@ -34,9 +34,9 @@ All launcher commands take the shared Blood lock. The commands above need
 no display until the final executable opens a window. Use the window manager
 to close it. The separate [reader test](#private-orca-test) starts its own X server.
 
-The script looks for a sibling `plasma-ui` checkout with Slider (including
-`SLIDER_END_INSET` and `slider_travel`), Toggle, Level and DragSession,
-its `build/blood-0.0.25` SDK source and the existing lab wgpu-native compiler
+The script looks for a sibling `plasma-ui` checkout of
+[v0.3.0](https://github.com/zomlit/plasma-ui/tree/v0.3.0),
+its `build/blood-0.0.28` SDK source and the existing lab wgpu-native compiler
 wrapper. Set `PLASMA_DIR`, `BLOOD_SOURCE` and `BLOOD_CC` to override these
 locations. The build follows Plasma's Linux staging approach to let Clang
 use a local wgpu-native installation. It assembles a temporary workspace
@@ -45,18 +45,20 @@ It adjusts the workspace pin and dependency grants only in that temporary
 copy. The generated `build/sources.sha256` records the staged consumer, meter
 and Plasma inputs. `build/plasma.sha256` records the whole package identifier
 before staging edits, using `sha256sum *.blood | sha256sum` in the copied
-Plasma directory. This is a working-tree trial with no released Plasma pin.
+Plasma directory. Local builds check the package version and use the working
+tree. The [preview builder](../../docs/releasing.md#opt-in-blood-preview)
+exports the tagged sources.
 For the [Wayland desktop trial](#wayland-desktop-trial), set
 `LINX_WAYLAND_ACTIVATION=1` on the individual check, test or build
 invocation. This calls Plasma's `scripts/stage-activation` instead of
-copying `pkg/ui`. It checks four host files against Blood 0.0.25, then
+copying `pkg/ui`. It checks four host files against Blood 0.0.28, then
 uses the installed protocol XML and `wayland-scanner` to generate private
 bindings. The console uses [the Wayland adapter](adapters/wayland.blood)
 in the resulting workspace. The helper prints a separate host digest and
 includes its inputs in the build manifest. The original SDK and Plasma
 package stay unchanged. Every console build stages the LinX
 [geometry query](adapters/map_geometry.inc) after checking the Blood
-0.0.25 Linux shell source and header hashes. The launcher prints the
+0.0.28 Linux shell source and header hashes. The launcher prints the
 resulting host digest separately and includes the query in the manifest.
 
 The stock Linux shell caps waits at two seconds. The staged shell accepts
@@ -66,7 +68,7 @@ animation, pending frame or scene deadline keeps the normal scheduling
 path. The monitor retains its own feed and disconnect checks. This change
 is confined to the temporary build directory.
 
-Blood 0.0.25 has Wayland text input code but ships without the optional
+Blood 0.0.28 has Wayland text input code but ships without the optional
 v3 bindings. For the console, the launcher generates both bindings with
 `wayland-scanner` from the installed wayland-protocols or Qt 6 XML. Override
 the location with `LINX_TEXT_INPUT_XML`. If the scanner or XML is absent,
@@ -509,7 +511,7 @@ showing the panel, it verifies that its mapped client bounds match the
 requested frame in root pixels for 34 ms. Transparency requires both an
 ARGB visual and a compositor.
 
-Blood 0.0.25 refuses fullscreen requests on floating panels. If placement
+Blood 0.0.28 refuses fullscreen requests on floating panels. If placement
 fails or Wayland layer shell is unavailable, LinX closes the panel and
 opens a standard opaque window. The first buffer lets the window manager
 process fullscreen. The [opening code](console/main.blood) checks X11
@@ -655,7 +657,7 @@ an idle Minimal view suspend the pulse clock.
 
 The [Rust listener](../../app-gpui/src/hotkey.rs) uses a dedicated XDG
 GlobalShortcuts session for `sound-map`. Ctrl+Alt+M is a suggested binding.
-Blood 0.0.25's Linux `register_hotkey` returns zero. Plasma has no adapter
+Blood 0.0.28's Linux `register_hotkey` returns zero. Plasma has no adapter
 scheduled. The offline trial leaves the desktop session alone.
 The listener verifies the returned binding and matches the session path
 and shortcut ID. A different trigger assigned by the desktop is valid.
@@ -1023,8 +1025,9 @@ The staged workspace grants `plasma.atspi.Host` to the window code.
 Each window observes input, publishes its committed scene, honors the
 bridge's poll deadline and closes its bridge before releasing the window.
 The [regular build](console/access_backend.blood) still uses Blood's
-standard input loop. This test leaves `build/linx-console` and its manifests
-alone. The activation flag matches the desktop trial's build configuration.
+standard input loop. Use `--build-reader` to retain the tested binary as
+`build/linx-console-reader`. Both modes leave `build/linx-console` and its
+manifests alone. The activation flag matches the desktop trial's build configuration.
 The test itself runs on X11.
 
 The [sandbox](check-reader.sh) uses Bubblewrap, a private Xvfb display,
@@ -1066,13 +1069,12 @@ and End must reach 0 dB. Each is checked again on immediate refocus.
 The test restores the initial −6 dB. The desktop bridge reports committed
 values and keyboard events still go through the actual Plasma slider.
 
-On Fedora 44 with Orca 50.3, focus also produced an extra percentage.
-For example, −6 dB was followed by “−10 percent”. The installed
-`orca/ax_value.py` divides the current value by the range width without
-subtracting the minimum. Its speech generator adds this result when
-announcing a newly focused slider. The test flags it as `GAP` while
-requiring an accurate range and spoken dB value. Adjusting the focused
-slider produced only the expected dB value or Silent.
+Orca 50.3 adds “−10 percent” after “−6 dB” on focus. The sandbox loads
+the [LinX application script](../../integrations/orca/README.md) in its
+private Orca profile. It omits the derived percentage for gain faders.
+The test rejects extra percentages on focus, refocus and adjustment,
+and checks that the actual slider stays determinate with its signed range.
+The desktop's Orca configuration is untouched.
 
 [Sound Map](console/map_access.blood) exposes each app's full name,
 route and selection state in Orbit and Minimal. Keyboard control stays
@@ -1130,6 +1132,26 @@ view and interrupt the feed without closing the sockets. A separate
 read-only viewer exercises map, mixer and picker input.
 
 ### Validation
+
+On 2026-12-30 the console used Blood 0.0.28 (SDK `c3b7430d`) with
+Plasma UI 0.3.0 (`dccb42dd`). Blood moved the Wayland service to
+`pkg/ui/wayland.blood`. The activation extension stays under `pkg/ui/window`.
+Both files are in the build manifest. The console, benchmark and map checks
+passed with zero lint findings. All 151 console tests passed with Wayland
+activation on Fedora 44 and inside Debian 13. The Debian viewer required
+glibc 2.38. The seven meter tests passed on Fedora.
+
+On private Xvfb, switching Dark → Light → Dark restored the original Settings
+image byte for byte. The private Orca checks passed with the LinX speech
+script. On private Sway, the picker copied both the
+committed search text and the composed accented character in three runs.
+The test sends each Ctrl shortcut in a separate `wtype` invocation because
+Blood's Linux shortcut handling can remap the second key in a sparse keymap.
+
+On private KWin, all 19 primary window checks passed with the default
+renderer and again with Sound Map GPU sharing enabled. The staged Fedora
+release bundle passed five startup and fallback checks using a disposable
+home. These checks used software rendering and no physical Studio.
 
 On 2026-12-27 Blood 0.0.25 (SDK `427981f4`) with Plasma `285ed251`
 passed check and lint. All 127 console tests passed in each configuration
@@ -1582,7 +1604,7 @@ data. It compares the two uninstrumented runs. Skip this command for
 stock-library checks. Keep the launcher's Plasma package digest with
 each result to verify that the two releases used the same package.
 
-The [timing probe](compare/startup.py) checks the Blood 0.0.25 renderer
+The [timing probe](compare/startup.py) checks the Blood 0.0.28 renderer
 hash before inserting monotonic timestamps. It logs once after the first
 successful present per window. The sampler matches the mixer and each
 fresh overlay to Sway's clock and lifetime. Each cycle's `startup_ns`

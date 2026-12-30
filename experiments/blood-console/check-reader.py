@@ -159,20 +159,24 @@ def gain_committed(gain, db, name="Link Out"):
     assert gain.get_name() == name and not gain.get_description()
     assert gain.get_role() == Atspi.Role.SLIDER, gain.get_role_name()
     assert gain.is_value() and state.contains(Atspi.StateType.ENABLED)
+    assert not state.contains(Atspi.StateType.INDETERMINATE)
     assert (gain.get_minimum_value(), gain.get_maximum_value()) == (-60, 0)
     return gain.get_current_value() == db and Atspi.Value.get_text(gain) == gain_label(db)
 
 
 def focus_gain(log, key, db, name="Link Out"):
     gain, sent = speak(log, key, name, "slider", gain_label(db))
+    # The extra percentage can arrive after the expected gain command.
+    drain(.15)
+    sent.extend(commands(log))
     assert gain_committed(gain, db, name)
-    assert [s for s in sent if s == "Silent" or s.endswith(" dB")] == [gain_label(db)]
-    # Orca can also speak current / (max - min), which is misleading for
-    # a negative range. Keep that observation separate from the dB check.
-    for text in sent:
-        if text.endswith(" percent"):
-            print("GAP extra Orca percentage", name, gain_label(db), text)
+    expect_gain(sent, db)
     return gain
+
+
+def expect_gain(sent, db):
+    assert not any("%" in s or "percent" in s.lower() for s in sent), sent
+    assert [s for s in sent if s == "Silent" or s.endswith(" dB")] == [gain_label(db)], sent
 
 
 def step_gain(log, gain, key, db):
@@ -190,8 +194,7 @@ def step_gain(log, gain, key, db):
         sent.extend(commands(log))
     finally:
         print("Gain", key, sent)
-    values = [s for s in sent if s == "Silent" or s.endswith((" dB", " percent"))]
-    assert values == [gain_label(db)], sent
+    expect_gain(sent, db)
 
 
 def check_map_item(panel, name, route, selected):
@@ -263,6 +266,10 @@ def exercise(log):
     focus_gain(log, "Tab", -14, "Link 2 Out")
     focus_mute(log, "Shift+Tab", False)
     print("PASS gain speech, mute and unmute speech on activation and refocus")
+    for channel, db in ((2, -14), (3, -9), (4, -21)):
+        focus_gain(log, "Tab", db, f"Link {channel} Out")
+        press("Tab")  # Move past this channel's mute toggle.
+    print("PASS all four gain sliders speak their values without percentages")
     search, _ = speak(log, "Ctrl+f", "Search apps")
     assert search.get_role() == Atspi.Role.ENTRY
     press("f")

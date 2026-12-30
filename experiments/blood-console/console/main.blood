@@ -148,7 +148,7 @@ priv fn x11_frame(parent: ui.Window) -> ui.Rect needs { ui.WindowHost } {
 }
 
 priv fn fullscreen_window(light: bool) -> ui.Window needs { ui.WindowHost } {
-    // Blood 0.0.25 rejects toggle_fullscreen for every floating panel.
+    // Blood 0.0.28 rejects toggle_fullscreen for every floating panel.
     ui.Window.open(840.0,548.0,"LinX · Sound Map",window_theme(light),ui.SurfaceMode.Standard {})
 }
 
@@ -348,7 +348,7 @@ priv fn show_map(mut parent: ui.Window, mut parent_access: WindowAccess,
     .Closed
 }
 
-// Native Linux IconKind.File is a monochrome placeholder on Blood 0.0.25.
+// Native Linux IconKind.File is a monochrome placeholder on Blood 0.0.28.
 // Use the installed desktop artwork locally. No icon data is redistributed.
 priv fn app_icon(mut window: ui.Window, name: str) -> ui.ImageId needs { ui.WindowHost, std.sys.Fs } {
     if !safe_icon(name) { return ui.ImageId.none() }

@@ -3,8 +3,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 case "${1:---build}" in
-    --build|--test|--test-reader|--test-primary|--bench|--check|--check-bench|--check-map|--compare-map|--compare-console|--compare-reopen|--compare-worker|--profile-mixer) mode=${1:---build} ;;
-    *) echo "Usage: $0 [--check|--check-bench|--test|--test-reader|--test-primary TEST_BINARY|--bench|--build|--check-map|--compare-map GPUI_BINARY|--compare-console GPUI_BINARY|--compare-reopen GPUI_BINARY|--compare-worker GPUI_BINARY|--profile-mixer]" >&2; exit 2 ;;
+    --build|--build-reader|--test|--test-reader|--test-primary|--bench|--check|--check-bench|--check-map|--compare-map|--compare-console|--compare-reopen|--compare-worker|--profile-mixer) mode=${1:---build} ;;
+    *) echo "Usage: $0 [--check|--check-bench|--test|--test-reader|--test-primary TEST_BINARY|--bench|--build|--build-reader|--check-map|--compare-map GPUI_BINARY|--compare-console GPUI_BINARY|--compare-reopen GPUI_BINARY|--compare-worker GPUI_BINARY|--profile-mixer]" >&2; exit 2 ;;
 esac
 case ${LINX_COMPARE_STARTUP:-0} in
     0) ;;
@@ -22,12 +22,12 @@ case ${LINX_MAP_GPU_REUSE:-0} in
         ;;
     *) echo "LINX_MAP_GPU_REUSE must be 0 or 1" >&2; exit 2 ;;
 esac
-export PATH="$PATH:$HOME/.blood/bin" BLOOD_TOOLCHAIN_AUTO=0 BLOOD_TOOLCHAIN=0.0.25
+export PATH="$PATH:$HOME/.blood/bin" BLOOD_TOOLCHAIN_AUTO=0 BLOOD_TOOLCHAIN=0.0.28
 plasma=${PLASMA_DIR:-"$PWD/../../../plasma-ui"}
 sdk=${BLOOD_SOURCE:-"$plasma/build/blood-$BLOOD_TOOLCHAIN"}
-if [[ ! -f $plasma/plasma/slider.blood || ! -f $plasma/plasma/toggle.blood ||
-      ! -f $plasma/plasma/drag.blood || ! -f $plasma/plasma/level.blood || ! -f $sdk/pkg/ui/package.blood ]]; then
-    echo "Set PLASMA_DIR and BLOOD_SOURCE to the Plasma and Blood 0.0.25 source roots." >&2
+if [[ ! -f $sdk/pkg/ui/package.blood ]] ||
+    ! grep -Eq '^[[:space:]]*version: "0\.3\.0"$' "$plasma/plasma/package.blood"; then
+    echo "Set PLASMA_DIR and BLOOD_SOURCE to the Plasma UI 0.3.0 and Blood $BLOOD_TOOLCHAIN source roots." >&2
     exit 1
 fi
 if [[ -z ${BLOOD_CC:-} && -x $HOME/git/blood-lab/tools/bin/wgpu-cc ]]; then
@@ -47,7 +47,7 @@ benchmark=false
 case "$mode" in --bench|--check-bench|--check-map|--compare-map|--compare-console|--profile-mixer) benchmark=true ;; esac
 if [[ $mode == --compare-worker || $mode == --test-primary || ( ${LINX_WAYLAND_ACTIVATION:-0} == 1 && $benchmark == false ) ]]; then
     "$plasma/scripts/stage-activation" "$sdk" "$stage"
-    adapter=(pkg/ui/window/{wayland,plasma_activation}.blood pkg/ui/linux/{wayland_linux.c,wayland_stubs.c,shell_linux.c,plasma-activation.inc,plasma-xdg.h,plasma-xdg.inc})
+    adapter=(pkg/ui/wayland.blood pkg/ui/window/plasma_activation.blood pkg/ui/linux/{wayland_linux.c,wayland_stubs.c,shell_linux.c,plasma-activation.inc,plasma-xdg.h,plasma-xdg.inc})
     echo "Staged Wayland host $(cd "$stage" && sha256sum "${adapter[@]}" | sha256sum | cut -d' ' -f1)"
 else
     cp -RL "$sdk/pkg/ui" "$stage/pkg/"
@@ -73,8 +73,8 @@ else
     # the read-only configure query to a private copy of this exact host.
     linux="$stage/pkg/ui/linux"
     (cd "$linux" && sha256sum --check --status <<'HASHES'
-1e3af3e09a83e5046e0a63c17b677fb8efd4db2ec0b0012939e94e29c71cee99  shell_linux.c
-386b1b461d0b2a0ce68972bc3071718518da6cdc3f34c49a839ba0f251b9fe25  shell_linux.h
+a9a6ecb5958a144a07a59190b95a594dfd40ad03ebd98a634c2bd0cc1a82f799  shell_linux.c
+ea3749efcf7cfe0839461aa74d0008ce1d1b82fd9d5b3a4b341e4b32afbb57c8  shell_linux.h
 HASHES
     ) || { echo "Unsupported Blood Linux host for Sound Map geometry" >&2; exit 1; }
     # Honor the offline mixer's IDLE_POLL_MS on the verified window host.
@@ -90,8 +90,8 @@ HASHES
     # Stage the unified toolbar on the verified Linux host only. Its
     # Wayland source may already include Plasma's activation adapter.
     (cd "$sdk/pkg/ui/linux" && sha256sum --check --status <<'HASHES'
-8d43b08dfffd670832e155e8c851f6985764c13f8d2009cf8d51afbb4be79da0  wayland_linux.c
-202c592fc4ab9136472e2c461ba3fbfcecb21d8458e187aef86a1bf64790e842  x11_linux.c
+5ac4f8fa989ed091b19b5e998c45afe12ba8d88432c09e71329581de154c9d0c  wayland_linux.c
+c44e33a498e9f99d5a065eab60aa4c5bd8e4bccb5f07a91943df07ee81fb949f  x11_linux.c
 HASHES
     ) || { echo "Unsupported Blood Linux host for window controls" >&2; exit 1; }
     python3 -B adapters/stage_window.py "$stage"
@@ -105,7 +105,7 @@ HASHES
         adapter+=(pkg/ui/linux/{ui_linux.h,wgpu_linux.c,wayland_linux.c,linx-map-device.inc,linx-map-parent.inc})
         echo "Staged Sound Map device reuse"
     fi
-    # 0.0.25 has a text-input-v3 implementation but omits its optional
+    # 0.0.28 has a text-input-v3 implementation but omits its optional
     # bindings. Generate both files together, only inside the temporary UI.
     protocol=text-input-unstable-v3
     xml=${LINX_TEXT_INPUT_XML:-}
@@ -141,12 +141,12 @@ desktop_version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' ../../app-gpui/Cargo.t
 [[ $desktop_version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-beta\.[0-9]+)?$ ]] || { echo "Missing LinX desktop version" >&2; exit 1; }
 printf 'namespace console\nconst DESKTOP_VERSION: str = "%s"\n' "$desktop_version" > "$stage/console/version.blood"
 cp ../blood-meter/*.blood "$stage/meters/"
-if [[ $mode == --test || $mode == --test-reader ]]; then
-    # Only the private bridge announces map navigation. Exercise the same
+if [[ $mode == --test || $mode == --test-reader || $mode == --build-reader ]]; then
+    # Only the optional bridge announces map navigation. Exercise the same
     # cursor in the offline suite without bringing ATK into regular builds.
     cp adapters/map_voice.blood "$stage/console/"
 fi
-if [[ $mode == --test-reader ]]; then
+if [[ $mode == --test-reader || $mode == --build-reader ]]; then
     plasma=$(realpath -e "$plasma")
     cp -R "$plasma/linux/atspi" "$stage/atspi"
     # The reader test needs native range readback, which a button cannot provide.
@@ -209,13 +209,17 @@ case "$mode" in
         flock -u 9
         LINX_EXPECT_GPU_REUSE=${LINX_MAP_GPU_REUSE:-0} "$focus_test" --primary "$primary_test" "$stage/linx-console"
         ;;
-    --test-reader)
+    --test-reader|--build-reader)
         echo "Plasma AT-SPI inputs $(sha256sum atspi/* | sha256sum | cut -d' ' -f1)"
         blood check console
         blood lint console
         blood build console.main --release -o "$stage/reader"
         sha256sum "$stage/reader"
         "$reader_test" "$stage/reader" "$plasma"
+        if [[ $mode == --build-reader ]]; then
+            install -m 700 "$stage/reader" "$out/linx-console-reader"
+            echo "Verified reader build: $out/linx-console-reader"
+        fi
         ;;
     --bench)
         blood build console.main --release -o "$stage/measure"
