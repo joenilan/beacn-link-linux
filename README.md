@@ -206,6 +206,29 @@ Ubuntu's GNOME have one; on stock GNOME (Debian, Fedora Workstation) install
 the AppIndicator extension (`gnome-shell-extension-appindicator`), then log
 out and back in. Without a tray, closing the window minimizes LinX instead.
 
+## Built with Blood
+
+The LinX 0.2 beta desktop is written in [Blood](https://github.com/anomalyco/blood)
+with [Plasma UI](https://github.com/zomlit/plasma-ui). Blood draws the mixer,
+live meters, settings and Sound map, and handles their input and accessibility.
+The Rust engine owns PipeWire, USB and saved settings. The two run as separate
+processes connected by a private Unix socket.
+
+- [Console and Sound map source](experiments/blood-console/console)
+- [Stereo meter source](experiments/blood-meter/meter.blood), tested against the
+  Rust version
+
+To try the interface with sample data (no BEACN hardware or audio needed), set up
+the [Blood 0.0.28 and Plasma UI 0.3.0 prerequisites](experiments/blood-console/README.md#local-trial),
+then run:
+
+```sh
+cd experiments/blood-console
+./run.sh --test
+./run.sh --build
+./build/linx-console
+```
+
 ## Screenshots
 
 The screenshot is taken from LinX's own native window and framed with the
