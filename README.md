@@ -23,7 +23,7 @@ controls real audio and shares your LinX settings. The
 [regular release](https://github.com/joenilan/beacn-link-linux/releases/latest)
 is still the older [Rust app](assets/screenshots/linx-console.png).
 
-![LinX mixer with sample apps and levels on all four channels](assets/screenshots/linx-blood-preview.png)
+![The LinX mixer in its dark and light themes, with sample apps on all four channels](assets/screenshots/mixer.webp)
 
 ## What works today
 
@@ -86,10 +86,13 @@ is still the older [Rust app](assets/screenshots/linx-console.png).
   space closes it.
 - Headless mode (`linx --studio --headless`, or *At login, start in the
   background* in Settings): like BEACN Link on Windows, only routing and the
-  tray run, about 30 MB instead of 165 MB. Opening the window, the Sound map
-  or the shortcut switches to the full LinX (applications return to their
-  outputs for a moment while it reconnects).
+  tray run. The window opens when you ask for it, without interrupting the
+  sound, and the shortcut opens the Sound map alone.
 - Light and dark themes, with five accent palettes.
+
+![The Sound map, with Firefox being dragged from Link In 4 to a headset](assets/screenshots/sound-map.webp)
+
+![The Applications page, listing each app and its channel](assets/screenshots/applications.webp)
 
 Tested with BEACN Studio and BEACN App on Debian 13 (PipeWire 1.4.2):
 audio on all four channels, assignment from either side, media pause,
@@ -238,9 +241,8 @@ cd experiments/blood-console
 
 ## Screenshots
 
-The screenshot is taken from LinX's own native window and framed with the
-standalone [screenshot helper](scripts/frame_screenshot.py). See
-[the screenshot guide](docs/screenshots.md) for capture and review steps.
+The pictures show LinX's own window with sample apps and levels, captured and
+framed with Zwoop.
 
 ## Project status and license
 
