@@ -18,17 +18,16 @@ Always publish packages under the separate name `linx-preview` and leave
 the regular `linx` package and GitHub Latest release in place.
 
 Run `packaging/preview.sh` from a clean commit on a Linux x86_64 host with
-Podman, Rust 1.100.1, Blood 0.0.29, the Wayland development tools,
+Podman, Rust 1.100.1, Blood 0.0.30, the Wayland development tools,
 patchelf, desktop-file-utils and the [private KWin test dependencies](../experiments/blood-console/README.md).
 Set these paths in the environment.
 
-- `BLOOD_DIST` selects the extracted 0.0.29 compiler distribution and defaults
-  to `~/.blood/toolchains/v0.0.29`.
-- `BLOOD_SOURCE` points to [Blood v0.0.29](https://github.com/anomalyco/blood/tree/v0.0.29).
+- `BLOOD_DIST` selects the extracted 0.0.30 compiler distribution and defaults
+  to `~/.blood/toolchains/v0.0.30`.
+- `BLOOD_SOURCE` points to [Blood v0.0.30](https://github.com/anomalyco/blood/tree/v0.0.30).
 - `PLASMA_REPO` points to a [Plasma UI](https://github.com/zomlit/plasma-ui)
-  Git checkout containing main at `4fbe069e`. The v0.4.0 tag targets
-  Blood 0.0.28 and does not build here. The package and Wayland
-  activation adapter come from the same commit.
+  Git checkout containing the v0.5.0 tag (`6f64ae65`). The package and
+  Wayland activation adapter come from the same commit.
 - `WGPU_ROOT` points to the extracted [wgpu-native v29.0.1.1](https://github.com/gfx-rs/wgpu-native/releases/tag/v29.0.1.1)
   Linux x86_64 release zip. `WGPU_SOURCE` points to its source at
   `6aed50955d934ac36049ba8d002034841633ae02`. Fetch the locked Cargo

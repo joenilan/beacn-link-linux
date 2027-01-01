@@ -27,7 +27,7 @@ def stage(root):
         (header, "3d8797a03c00c89498f1308ec3109e5b4de44b9123117d46a2c94ff7bc003aff"),
     ):
         if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-            raise ValueError(f"unsupported Blood 0.0.29 host file {path.name}")
+            raise ValueError(f"unsupported Blood 0.0.30 host file {path.name}")
 
     # The launcher already pins the Wayland host before staging activation.
     # Mark only an actual layer-shell overlay, never the xdg or X11 fallback.

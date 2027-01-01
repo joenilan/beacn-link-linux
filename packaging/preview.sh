@@ -21,15 +21,15 @@ work=$(mktemp -d "$root/local/release/.preview.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 dest=$work/$name
 mkdir "$work"/{plasma,viewer,assets,extracted}
-sdk=$(realpath -e "${BLOOD_SOURCE:?set BLOOD_SOURCE to the Blood 0.0.29 source tree}")
+sdk=$(realpath -e "${BLOOD_SOURCE:?set BLOOD_SOURCE to the Blood 0.0.30 source tree}")
 plasma=$(realpath -e "${PLASMA_REPO:?set PLASMA_REPO to the Plasma UI Git checkout}")
 wgpu=$(realpath -e "${WGPU_ROOT:?set WGPU_ROOT to the wgpu-native v29.0.1.1 binary distribution}")
 src=$(realpath -e "${WGPU_SOURCE:?set WGPU_SOURCE to the corresponding wgpu-native sources}")
 export LINX_TEXT_INPUT_XML=${LINX_TEXT_INPUT_XML:-/usr/share/wayland-protocols/unstable/text-input/text-input-unstable-v3.xml}
 export PLASMA_ACTIVATION_XML=${PLASMA_ACTIVATION_XML:-/usr/share/wayland-protocols/staging/xdg-activation/xdg-activation-v1.xml}
 for f in "$LINX_TEXT_INPUT_XML" "$PLASMA_ACTIVATION_XML"; do test -r "$f"; done
-sdk_rev=e81cbcb1b714fe58b5f7105029795fb684385674
-ui_rev=4fbe069e0a58a379567258f9d26f12de6187d0d3
+sdk_rev=c28f09053cb2fdabfd3bd6ee6aa8222ad3614309
+ui_rev=6f64ae650057f3b03f85353ac55171025f8e5723
 [[ $(git -C "$sdk" rev-parse HEAD) == "$sdk_rev" && -z $(git -C "$sdk" status --porcelain -- pkg LICENSE THIRD-PARTY-NOTICES.md UNICODE-LICENSE.txt) ]]
 git -C "$plasma" archive "$ui_rev" plasma LICENSE scripts/stage-activation linux/activation | tar xf - -C "$work/plasma"
 (cd "$wgpu" && sha256sum -c <<'HASH'
@@ -46,7 +46,7 @@ HASH
 
 # Build the entire desktop against Debian. Host linking can silently
 # import newer, incompatible glibc symbols, including terminal helpers.
-compiler=$(realpath -e "${BLOOD_DIST:-$HOME/.blood/toolchains/v0.0.29}")
+compiler=$(realpath -e "${BLOOD_DIST:-$HOME/.blood/toolchains/v0.0.30}")
 test -x "$compiler/blood"
 mkdir -p "$work/sdk" "$HOME/.cache"
 touch "$HOME/.cache/blood-heavy.lock"
@@ -72,8 +72,8 @@ install -m600 LICENSE packaging/PREVIEW.md integrations/desktop/io.github.linx.{
 cat > "$dest/BUILD.txt" <<INFO
 LinX $version, Linux x86_64
 https://github.com/joenilan/beacn-link-linux/commit/$rev
-Blood 0.0.29 $sdk_rev
-Plasma UI 0.4.0 main (including Wayland activation) $ui_rev
+Blood 0.0.30 $sdk_rev
+Plasma UI 0.5.0 (including Wayland activation) $ui_rev
 wgpu-native v29.0.1.1 6aed50955d934ac36049ba8d002034841633ae02
 INFO
 extra=()
@@ -83,9 +83,9 @@ python3 -B scripts/collect_notices.py "${extra[@]}" --notices "$work/rust.txt" -
 notices=$dest/THIRD_PARTY_NOTICES.txt
 python3 -B packaging/notices.py "$notices" "$work/rust.json" "$work/rust.txt"
 {
-    printf '\nPlasma UI 0.4.0\n'
+    printf '\nPlasma UI 0.5.0\n'
     cat "$work/plasma/LICENSE"
-    printf '\nBlood 0.0.29\n'
+    printf '\nBlood 0.0.30\n'
     cat "$sdk"/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt}
     printf '\nwgpu-native v29.0.1.1 and WebGPU headers\n'
     cat "$src/LICENSE.MIT" "$src/LICENSE.APACHE" packaging/licenses/webgpu-headers.txt

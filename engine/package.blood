@@ -2,7 +2,7 @@ Package {
     name: "engine"
     caps: [.Env, .Fs, .Stdio, .Clock, .Process, .Scheduler]
     test_caps: [.Env, .Fs]
-    toolchain: "0.0.29"
+    toolchain: "0.0.30"
     ffi: Ffi {
         symbols: ["lb_*", "li_*", "lm_*", "st_*", "lu_*", "lw_*", "lv_*", "lk_*", "lc_*"]
         linux: Link {

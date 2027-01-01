@@ -52,7 +52,7 @@ app, so they aren't ported.
 ./check-graph.sh  # after run.sh: real changes on a private PipeWire
 ```
 
-It needs Blood 0.0.29, Rust and the PipeWire, libusb, systemd and libcurl development files.
+It needs Blood 0.0.30, Rust and the PipeWire, libusb, systemd and libcurl development files.
 A running LinX loads the system's libcurl only when it looks for updates.
 `LINX_ENGINE_CASES` and `LINX_ENGINE_SEED` choose other cases. The comparison
 covers messages, rules, saved text, the audio graph's text, USB descriptors, meter

@@ -7,7 +7,7 @@ case "${1:-}" in
     ""|--test) ;;
     *) echo "Usage: $0 [--test]  (LINX_ENGINE_CASES=N, LINX_ENGINE_SEED=N)" >&2; exit 2 ;;
 esac
-export PATH="$PATH:$HOME/.blood/bin" BLOOD_TOOLCHAIN_AUTO=0 BLOOD_TOOLCHAIN=0.0.29
+export PATH="$PATH:$HOME/.blood/bin" BLOOD_TOOLCHAIN_AUTO=0 BLOOD_TOOLCHAIN=0.0.30
 cases=${LINX_ENGINE_CASES:-200000} seed=${LINX_ENGINE_SEED:-1}
 mkdir -p build "$HOME/.cache"
 exec 9>"$HOME/.cache/blood-heavy.lock"

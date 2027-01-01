@@ -229,7 +229,7 @@ are separate programs connected by private Unix sockets.
   Rust version
 
 To try the interface with sample data (no BEACN hardware or audio needed), set up
-the [Blood 0.0.29 and Plasma UI prerequisites](experiments/blood-console/README.md#local-trial),
+the [Blood 0.0.30 and Plasma UI prerequisites](experiments/blood-console/README.md#local-trial),
 then run:
 
 ```sh

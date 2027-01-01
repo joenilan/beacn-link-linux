@@ -3,7 +3,7 @@
 See the [Blood port milestones](../../docs/blood-milestones.md) for the
 next task, verification status and remaining work.
 
-This Linux experiment uses Plasma UI main (0.4.0) on Blood 0.0.29. The default
+This Linux experiment uses Plasma UI 0.5.0 on Blood 0.0.30. The default
 standalone mode uses four application fixtures. The eight stereo
 meters use synthetic envelopes and the [Blood meter implementation](../blood-meter/meter.blood)
 tested against Rust. Blood does no audio playback, capture, USB access or
@@ -35,10 +35,10 @@ no display until the final executable opens a window. Use the window manager
 to close it. The separate [reader test](#private-orca-test) starts its own X server.
 
 The script looks for a sibling `plasma-ui` checkout of
-[main](https://github.com/zomlit/plasma-ui) at `d8216f9` or newer,
-its `build/blood-0.0.29` SDK source and the existing lab wgpu-native compiler
+[v0.5.0](https://github.com/zomlit/plasma-ui/tree/v0.5.0),
+its `build/blood-0.0.30` SDK source and the existing lab wgpu-native compiler
 wrapper. Set `PLASMA_DIR`, `BLOOD_SOURCE` and `BLOOD_CC` to override these
-locations. The v0.4.0 tag targets Blood 0.0.28 and is refused.
+locations. Other Plasma versions are refused.
 Plasma stays a staged workspace member. A Git dependency would fetch the
 stock `ui` package, which conflicts with the LinX host changes below.
 The build follows Plasma's Linux staging approach to let Clang
@@ -54,14 +54,14 @@ exports the tagged sources.
 For the [Wayland desktop trial](#wayland-desktop-trial), set
 `LINX_WAYLAND_ACTIVATION=1` on the individual check, test or build
 invocation. This calls Plasma's `scripts/stage-activation` instead of
-copying `pkg/ui`. It checks four host files against Blood 0.0.29, then
+copying `pkg/ui`. It checks four host files against Blood 0.0.30, then
 uses the installed protocol XML and `wayland-scanner` to generate private
 bindings. The console uses [the Wayland adapter](adapters/wayland.blood)
 in the resulting workspace. The helper prints a separate host digest and
 includes its inputs in the build manifest. The original SDK and Plasma
 package stay unchanged. Every console build stages the LinX
 [geometry query](adapters/map_geometry.inc) after checking the Blood
-0.0.29 Linux shell source and header hashes. The launcher prints the
+0.0.30 Linux shell source and header hashes. The launcher prints the
 resulting host digest separately and includes the query in the manifest.
 
 The stock Linux shell caps waits at two seconds. The staged shell accepts
@@ -71,7 +71,7 @@ animation, pending frame or scene deadline keeps the normal scheduling
 path. The monitor retains its own feed and disconnect checks. This change
 is confined to the temporary build directory.
 
-Blood 0.0.29 has Wayland text input code but ships without the optional
+Blood 0.0.30 has Wayland text input code but ships without the optional
 v3 bindings. For the console, the launcher generates both bindings with
 `wayland-scanner` from the installed wayland-protocols or Qt 6 XML. Override
 the location with `LINX_TEXT_INPUT_XML`. If the scanner or XML is absent,
@@ -514,7 +514,7 @@ showing the panel, it verifies that its mapped client bounds match the
 requested frame in root pixels for 34 ms. Transparency requires both an
 ARGB visual and a compositor.
 
-Blood 0.0.29 refuses fullscreen requests on floating panels. If placement
+Blood 0.0.30 refuses fullscreen requests on floating panels. If placement
 fails or Wayland layer shell is unavailable, LinX closes the panel and
 opens a standard opaque window. The first buffer lets the window manager
 process fullscreen. The [opening code](console/main.blood) checks X11
@@ -527,7 +527,7 @@ lets the guarded primary use its native fallback.
 - Drag one app, Ctrl/Shift-click to extend the selection, or drag a box.
   Drag **Everything** to move all four apps. Escape during a drag cancels it.
 - Scroll over an app to change its volume by five percentage points per
-  wheel notch. LinX converts Blood 0.0.29's 120 points per notch to
+  wheel notch. LinX converts Blood 0.0.30's 120 points per notch to
   40 points per step, including fractional wheel motion. Precise
   touchpad events keep their original scale.
   Middle-click toggles
@@ -661,7 +661,7 @@ an idle Minimal view suspend the pulse clock.
 
 The [Rust listener](../../app-gpui/src/hotkey.rs) uses a dedicated XDG
 GlobalShortcuts session for `sound-map`. Ctrl+Alt+M is a suggested binding.
-Blood 0.0.29's Linux `register_hotkey` returns zero. Plasma has no adapter
+Blood 0.0.30's Linux `register_hotkey` returns zero. Plasma has no adapter
 scheduled. The offline trial leaves the desktop session alone.
 The listener verifies the returned binding and matches the session path
 and shortcut ID. A different trigger assigned by the desktop is valid.
@@ -1136,6 +1136,10 @@ view and interrupt the feed without closing the sockets. A separate
 read-only viewer exercises map, mixer and picker input.
 
 ### Validation
+
+On 2027-01-01 the console moved to Blood 0.0.30 (SDK `c28f0905`) with
+Plasma UI 0.5.0 (`6f64ae65`). The patched host files didn't change, and the
+release build is byte for byte the same as on Blood 0.0.29.
 
 On 2026-12-31 the console moved to Blood 0.0.29 (SDK `e81cbcb1`) with
 Plasma UI main (`4fbe069e`). All four patched host files and the two GPU
@@ -1616,7 +1620,7 @@ data. It compares the two uninstrumented runs. Skip this command for
 stock-library checks. Keep the launcher's Plasma package digest with
 each result to verify that the two releases used the same package.
 
-The [timing probe](compare/startup.py) checks the Blood 0.0.29 renderer
+The [timing probe](compare/startup.py) checks the Blood 0.0.30 renderer
 hash before inserting monotonic timestamps. It logs once after the first
 successful present per window. The sampler matches the mixer and each
 fresh overlay to Sway's clock and lifetime. Each cycle's `startup_ns`

@@ -4,7 +4,7 @@
 # no audio, USB, settings, network or desktop session.
 set -euo pipefail
 cd "$(dirname "$0")"
-export PATH="$PATH:$HOME/.blood/bin" BLOOD_TOOLCHAIN_AUTO=0 BLOOD_TOOLCHAIN=0.0.29
+export PATH="$PATH:$HOME/.blood/bin" BLOOD_TOOLCHAIN_AUTO=0 BLOOD_TOOLCHAIN=0.0.30
 cases=${LINX_ENGINE_CASES:-4000} seed=${LINX_ENGINE_SEED:-1} ops=${LINX_ENGINE_OPS:-150}
 work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT

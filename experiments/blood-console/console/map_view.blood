@@ -420,7 +420,7 @@ fn sound_map(m: SoundMap, mut v: ui.View<Msg>, theme: plasma.Palette, light: boo
         }
         v.on_input(|move ev| {
             let r = ev.rect
-            // Linux wheel notches are 120 points in Blood 0.0.29. LinX
+            // Linux wheel notches are 120 points in Blood 0.0.30. LinX
             // uses 40 per 5% step. Scale fractional wheel motion too,
             // leaving precise touchpad deltas in their original units.
             let fine = match ev.kind { .Wheel { precise, .. } => precise, _ => false }

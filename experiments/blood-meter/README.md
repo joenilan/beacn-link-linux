@@ -4,7 +4,7 @@ The [Blood port milestones](../../docs/blood-milestones.md) track the
 application comparison separately from these meter measurements.
 
 Run `./experiments/blood-meter/run.sh` from the repository root on Linux with
-Blood 0.0.29 and Rust 1.100.1. The [package manifest](package.blood) pins
+Blood 0.0.30 and Rust 1.100.1. The [package manifest](package.blood) pins
 Blood for this experiment. The script uses the shared Blood benchmark
 lock, builds into the ignored `build/` directory and prints every round.
 Pass `--test` to run the six existing Rust meter tests and the cross-language

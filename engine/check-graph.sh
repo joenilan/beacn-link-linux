@@ -6,7 +6,10 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p build "$HOME/.cache"
-(cd ../app-core && flock "$HOME/.cache/blood-heavy.lock" cargo build --release --locked --features link --example engine_watch --example engine_live --example engine_host)
+# The checks start several desktops and PipeWires, so they hold the lock too.
+exec 9>"$HOME/.cache/blood-heavy.lock"
+flock 9
+(cd ../app-core && cargo build --release --locked --features link --example engine_watch --example engine_live --example engine_host)
 engine=$(realpath -e "${1:-build/engine}")
 cc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror $(pkg-config --cflags libpipewire-0.3) \
     watch_probe.c -o build/watch-probe -lpipewire-0.3

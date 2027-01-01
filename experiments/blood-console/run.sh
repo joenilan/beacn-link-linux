@@ -22,14 +22,12 @@ case ${LINX_MAP_GPU_REUSE:-0} in
         ;;
     *) echo "LINX_MAP_GPU_REUSE must be 0 or 1" >&2; exit 2 ;;
 esac
-export PATH="$PATH:$HOME/.blood/bin" BLOOD_TOOLCHAIN_AUTO=0 BLOOD_TOOLCHAIN=0.0.29
+export PATH="$PATH:$HOME/.blood/bin" BLOOD_TOOLCHAIN_AUTO=0 BLOOD_TOOLCHAIN=0.0.30
 plasma=${PLASMA_DIR:-"$PWD/../../../plasma-ui"}
 sdk=${BLOOD_SOURCE:-"$plasma/build/blood-$BLOOD_TOOLCHAIN"}
 if [[ ! -f $sdk/pkg/ui/package.blood ]] ||
-    ! grep -Eq '^[[:space:]]*version: "0\.4\.0"$' "$plasma/plasma/package.blood" ||
-    ! grep -Fq "Blood $BLOOD_TOOLCHAIN " "$plasma/scripts/stage-activation"; then
-    # The v0.4.0 tag has the same package version but targets Blood 0.0.28.
-    echo "Set PLASMA_DIR to Plasma UI main at d8216f9 or newer and BLOOD_SOURCE to the Blood $BLOOD_TOOLCHAIN source root." >&2
+    ! grep -Eq '^[[:space:]]*version: "0\.5\.0"$' "$plasma/plasma/package.blood"; then
+    echo "Set PLASMA_DIR to Plasma UI v0.5.0 and BLOOD_SOURCE to the Blood $BLOOD_TOOLCHAIN source root." >&2
     exit 1
 fi
 if [[ -z ${BLOOD_CC:-} && -x $HOME/git/blood-lab/tools/bin/wgpu-cc ]]; then
@@ -107,7 +105,7 @@ HASHES
         adapter+=(pkg/ui/linux/{ui_linux.h,wgpu_linux.c,wayland_linux.c,linx-map-device.inc,linx-map-parent.inc})
         echo "Staged Sound Map device reuse"
     fi
-    # 0.0.29 has a text-input-v3 implementation but omits its optional
+    # 0.0.30 has a text-input-v3 implementation but omits its optional
     # bindings. Generate both files together, only inside the temporary UI.
     protocol=text-input-unstable-v3
     xml=${LINX_TEXT_INPUT_XML:-}
