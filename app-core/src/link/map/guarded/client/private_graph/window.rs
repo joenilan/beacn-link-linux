@@ -128,8 +128,8 @@ pub(super) fn exercise() {
     assert_eq!(window.receive(), b"LXK2\x02\x01");
     window.quiet(250);
     // 1280 × 800 uses the centered orbit at 0.94 scale with a 38.4pt left margin.
-    window.input(&["hold", "215", "219"]);
-    window.input(&["motion", "612", "573"]);
+    window.input(&["hold", "253", "219"]);
+    window.input(&["motion", "649", "573"]);
     window.quiet(100);
     v.apps.swap(0, 1);
     stamp(&mut v);
@@ -170,14 +170,14 @@ pub(super) fn exercise() {
     window.quiet(150);
 
     // A page change during capture must cancel the outstanding gesture.
-    window.input(&["hold", "207", "263"]);
-    window.input(&["motion", "612", "573"]);
+    window.input(&["hold", "244", "263"]);
+    window.input(&["motion", "649", "573"]);
     window.input(&["Next"]);
     window.quiet(120);
     window.input(&["release"]);
     window.input(&["5"]);
     window.quiet(120);
-    window.input(&["hold", "790", "682"]);
+    window.input(&["hold", "845", "682"]);
     window.input(&["motion", "1049", "393"]);
     window.quiet(100);
     window.input(&["release"]);
@@ -238,10 +238,10 @@ pub(super) fn exercise() {
     for keys in [
         &["Shift+5"][..],
         &["Ctrl+z"],
-        &["207", "263", "5"],
-        &["207", "263", "2"],
-        &["207", "263", "612", "573"],
-        &["790", "682", "1049", "393"],
+        &["244", "263", "5"],
+        &["244", "263", "2"],
+        &["244", "263", "649", "573"],
+        &["845", "682", "1049", "393"],
         &["Right"],
         &["Left"],
     ] {

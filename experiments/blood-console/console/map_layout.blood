@@ -2,7 +2,8 @@ namespace console
 
 // One set of logical coordinates drives rendering, source hits and release
 // hits. Regions 5 and 6 are keyboard shortcuts, resolved to current devices.
-// Match the desktop's 1280 by 800 orbit design, including a 100pt header.
+// Use the desktop's 1280 by 800 orbit plane, including a 100pt header. The
+// Not linked column is narrower here so linked apps never sit on its edge.
 // Keep the same plane for the painted bubbles, cables, press and release.
 fn wide_orbit(size: ui.Size) -> bool { size.w >= 1200.0 && size.h >= 600.0 }
 fn orbit_scale(size: ui.Size) -> f32 { (size.w/1280.0).min(size.h/700.0).min(1.4) }
@@ -23,7 +24,7 @@ fn radius(size: ui.Size) -> f32 {
 fn zone_center(key: u64, size: ui.Size) -> ui.canvas.Pt {
     if wide_orbit(size) {
         if key >= 5 { return orbit_point(size,1075.0,if key == 5 { 418.0 } else { 645.0 }) }
-        return orbit_point(size,if key%2 == 1 { 290.0 } else { 610.0 },if key <= 2 { 280.0 } else { 610.0 })
+        return orbit_point(size,if key%2 == 1 { 330.0 } else { 650.0 },if key <= 2 { 280.0 } else { 610.0 })
     }
     let x = if key >= 5 { 0.862f32 } else if key%2 == 1 { 0.295f32 } else { 0.56f32 }
     let y = if key == 1 || key == 2 || key == 5 { 0.25f32 } else { 0.75f32 }
@@ -31,7 +32,7 @@ fn zone_center(key: u64, size: ui.Size) -> ui.canvas.Pt {
 }
 
 fn everything(size: ui.Size) -> ui.canvas.Pt {
-    if wide_orbit(size) { return orbit_point(size,800.0,725.0) }
+    if wide_orbit(size) { return orbit_point(size,858.0,725.0) }
     ui.canvas.Pt.new(size.w*0.713,size.h*0.5)
 }
 
@@ -56,9 +57,9 @@ fn zone_rect(key: u64, size: ui.Size, lanes: bool) -> ui.Rect {
         let k = orbit_scale(size)
         if key == 0 {
             let a = orbit_point(size,30.0,130.0)
-            return ui.Rect.new(a.x,a.y,138.0*k,638.0*k)
+            return ui.Rect.new(a.x,a.y,110.0*k,638.0*k)
         }
-        let a = orbit_point(size,350.0,386.0)
+        let a = orbit_point(size,390.0,386.0)
         return ui.Rect.new(a.x,a.y,200.0*k,108.0*k)
     }
     if key == 0 { return ui.Rect.new(12.0,20.0,size.w*0.137-12.0,size.h-40.0) }
@@ -102,7 +103,7 @@ fn SoundMap.slot(m: SoundMap, i: u64, size: ui.Size) -> ui.Rect {
     if wide_orbit(size) {
         let k = orbit_scale(size)
         let r = bubble_radius(size)
-        let q = if key == 0 { orbit_point(size,99.0,207.0+131.0*slot.to_f32()) }
+        let q = if key == 0 { orbit_point(size,85.0,207.0+131.0*slot.to_f32()) }
         else {
             let c = zone_center(key,size)
             let side = if key == 2 || key == 4 { 1.0f32 } else { -1.0f32 }

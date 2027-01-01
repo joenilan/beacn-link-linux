@@ -108,6 +108,11 @@ priv fn shortcut_tag(mut v: ui.View<Msg>, key: u64, q: ui.canvas.Pt, k: f32, p: 
     v.decorative()
 }
 
+// Name each port on its outer side. Its Studio cable leaves the inner side.
+priv fn port_label(key: u64, r: f32, k: f32) -> f32 {
+    if key == 1 || key == 2 { -r-32.0*k } else { r+18.0*k }
+}
+
 priv fn wide_zones(m: SoundMap, mut v: ui.View<Msg>, size: ui.Size, p: plasma.Palette, light: bool) {
     let k = orbit_scale(size)
     let title = caption(mut v,p.text,13.0*k)
@@ -155,8 +160,7 @@ priv fn wide_zones(m: SoundMap, mut v: ui.View<Msg>, size: ui.Size, p: plasma.Pa
             let num = caption(mut v,color,26.0*k)
             at(mut v,key,q,50.0*k,42.0*k,"${key}",num)
         }
-        let above = key == 3 || key == 4
-        let y = if above { -r-32.0*k } else { r+18.0*k }
+        let y = port_label(key,r,k)
         let name = if key <= 4 { "Link In ${key}" } else { short_name(m.outputs[key-5],20) }
         let apps = if n == 0 { "empty" } else if n == 1 { "1 app" } else { "${n} apps" }
         at(mut v,key+10,q.translate(0.0,y),160.0*k,19.0*k,name,title)

@@ -260,3 +260,33 @@ test "the offline mixer meters follow per-application routing, mute and volume" 
     assert clock.advance(mut s,PERIOD+1)
     assert s.sends[2].display.peak[0] > -60.0 && s.map.channel(3) == "2 apps"
 }
+
+test "Orbit keeps linked apps and port names clear of every other control" {
+    for size in [ui.Size { w: 1200.0,h: 600.0 },ui.Size { w: 1280.0,h: 700.0 },
+        ui.Size { w: 1600.0,h: 788.0 },ui.Size { w: 3440.0,h: 980.0 }] {
+        let k = orbit_scale(size)
+        let hub = zone_rect(STUDIO,size,false)
+        let free = zone_rect(0,size,false)
+        let orb = everything(size)
+        for key in 1..5u64 {
+            for n in 1..5u64 {
+                let m = SoundMap { open: true }
+                m.live = 15
+                for i in 0..4u64 { m.routes.output[i] = if i < n { key } else { 0 } }
+                for i in 0..n {
+                    // The badge, its volume ring and the widest caption.
+                    let q = center_of(m.slot(i,size))
+                    let r = bubble_radius(size)+4.5
+                    let half = 44.0*k
+                    let low = q.y+bubble_radius(size)+21.0*k
+                    assert q.x-half > free.right()+4.0*k
+                    assert low < hub.y || q.y-r > hub.bottom() || q.x+half < hub.x || q.x-half > hub.right()
+                    assert q.x+half < orb.x-orb_radius(size) || low < orb.y-orb_radius(size)
+                }
+            }
+            let c = zone_center(key,size)
+            let y = port_label(key,port_radius(key,size),k)
+            assert (y < 0.0) == (c.y < center_of(hub).y)
+        }
+    }
+}

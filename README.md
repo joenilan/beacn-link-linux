@@ -18,7 +18,7 @@ controls real audio and shares your LinX settings. The
 [regular release](https://github.com/joenilan/beacn-link-linux/releases/latest)
 still uses the [Rust console](assets/screenshots/linx-console.png).
 
-![Blood desktop with synthetic application and meter data](assets/screenshots/linx-blood-preview.png)
+![LinX mixer with sample apps and levels on all four channels](assets/screenshots/linx-blood-preview.png)
 
 ## What works today
 
