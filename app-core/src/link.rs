@@ -352,7 +352,7 @@ pub fn parse_channels(text: &str) -> BTreeMap<String, u8> {
             }
             let bytes = (0..hex.len())
                 .step_by(2)
-                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+                .map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
                 .collect::<Option<Vec<_>>>()?;
             Some((String::from_utf8(bytes).ok()?, channel))
         })
@@ -1202,5 +1202,8 @@ mod tests {
         assert!(parse_channels("other=1\n2\t41\n").is_empty());
         let parsed = parse_channels("linx-channels=1\n9\t41\n2\tzz\n3\t41\nnot a line\n");
         assert_eq!(parsed, BTreeMap::from([("A".to_string(), 3u8)]));
+        // A damaged key with a wide character once stopped the loader.
+        let parsed = parse_channels("linx-channels=1\n3\ta\u{e9}1\n2\t42\n");
+        assert_eq!(parsed, BTreeMap::from([("B".to_string(), 2u8)]));
     }
 }

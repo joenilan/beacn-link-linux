@@ -1,0 +1,85 @@
+namespace engine
+
+// One small settings file. The whole previous text is kept, so a file that
+// another program changed is never overwritten.
+pub enum StoreError {
+    Unsafe                       // a link, a directory or something oversized
+    Changed                      // written by someone else since it was read
+    Io { error: std.sys.IoError }
+}
+
+pub const MAX_SETTINGS: u64 = 4096
+
+pub struct Store {
+    priv path: str
+    priv previous: Option<Vec<u8>>
+}
+
+priv fn split_path(path: str) -> (str, str) {
+    let at = std.text.rfind(path,"/") catch { NotFound => return (".",path.clone()) }
+    (if at == 0 { "/" } else { path[0..at].clone() },path[at+1..].clone())
+}
+
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { StoreError } {
+    let s = std.sys.Fs.stat(path) catch { e => {
+        if e.kind == .NotFound { return .None }
+        fail .Io { error: e.clone() }
+    } }
+    .Some(s)
+}
+
+priv fn read_settings(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StoreError } {
+    if stat_of(split_path(path).0)? is .Some(dir) {
+        if dir.kind != .Dir { fail .Unsafe }
+    }
+    let .Some(s) = stat_of(path)? else { return .None }
+    if s.kind != .File || s.len > MAX_SETTINGS { fail .Unsafe }
+    let bytes = std.sys.Fs.read(path) catch { e => fail .Io { error: e.clone() } }
+    if bytes.len() > MAX_SETTINGS { fail .Unsafe }
+    .Some(bytes)
+}
+
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { StoreError } {
+    Store { path: path.clone(),previous: read_settings(path)? }
+}
+
+// The text as read, or none when there is no file yet.
+pub fn Store.bytes(s: Store) -> Option<Vec<u8>> { s.previous.clone() }
+
+priv fn write_new(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,0o600)?
+    let failed: Option<std.sys.IoError> = try {
+        std.sys.Fs.write_all(fd,data)?
+        std.sys.Fs.sync(fd,.Stable)?
+        Option<std.sys.IoError>.None
+    } catch { e => .Some(e.clone()) }
+    std.sys.Fs.close(move fd)?
+    if failed is .Some(e) { fail e.clone() }
+}
+
+// Best effort. The failure that led here is the one worth reporting.
+priv fn drop_temp(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn Store.replace(mut s: Store, data: [u8]) needs { std.sys.Fs } fails { StoreError } {
+    if read_settings(s.path)? != s.previous { fail .Changed }
+    let (dir,leaf) = split_path(s.path)
+    std.sys.Fs.make_dir_all(dir) catch { e => fail .Io { error: e.clone() } }
+    let (pid,seed) = std.sys.Fs.temp_seed(leaf)
+    let temp = "${dir}/.${leaf}-${pid}-${seed}"
+    write_new(temp,data) catch { e => {
+        let _ = drop_temp(temp)
+        fail .Io { error: e.clone() }
+    } }
+    // Look again right before the swap.
+    if read_settings(s.path)? != s.previous {
+        let _ = drop_temp(temp)
+        fail .Changed
+    }
+    std.sys.Fs.rename(temp,s.path) catch { e => {
+        let _ = drop_temp(temp)
+        fail .Io { error: e.clone() }
+    } }
+    s.previous = .Some(data.to_vec())
+}

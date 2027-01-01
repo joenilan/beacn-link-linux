@@ -1,0 +1,181 @@
+namespace engine
+
+// The BEACN Link message format, ported from src/lib.rs and the reply reader
+// in src/session.rs. Limits are LinX policy, not claims about the device.
+pub const MAX_PAYLOAD: u64 = 508
+pub const MAX_NAME: u64 = 255
+pub const MAX_FRAME: u64 = 512
+
+@derive(Copy, Eq)
+pub enum WireError {
+    Truncated { needed: u64, actual: u64 }
+    TrailingData { expected: u64, actual: u64 }
+    PayloadLength { length: u64 }
+    InvalidHeader { word: u32 }
+    UnsupportedHeader { word: u32 }
+    RejectedHeader
+    MissingTerminator
+    EmptyName { record: u64 }
+    NameTooLong { record: u64, length: u64 }
+    UnsupportedName { record: u64, index: u64, byte: u8 }
+    UnexpectedReply { word: u32 }
+}
+
+priv fn hex_word(word: u32) -> str { std.text.fmt_hex_u64_upper(word.to_u64(),8) }
+
+// The same wording as the Rust engine, so logs stay comparable.
+pub fn WireError.message(e: WireError) -> str {
+    match e {
+        .Truncated { needed, actual } => "truncated: need ${needed} bytes, have ${actual}",
+        .TrailingData { expected, actual } => "trailing data: expected ${expected} bytes, have ${actual}",
+        .PayloadLength { length } => "payload length ${length} outside 1..=508",
+        .InvalidHeader { word } => "invalid header 0x${hex_word(word)}",
+        .UnsupportedHeader { word } => "unsupported header 0x${hex_word(word)}",
+        .RejectedHeader => "0xACFFFFFF is a rejected header",
+        .MissingTerminator => "missing zero-length record terminator",
+        .EmptyName { record } => "record ${record}: empty name",
+        .NameTooLong { record, length } => "record ${record}: name length ${length} exceeds 255",
+        .UnsupportedName { record, index, byte } =>
+            "record ${record}: unsupported name byte 0x${std.text.fmt_hex_u64_upper(byte.to_u64(),2)} at ${index}; encoding requires printable ASCII",
+        .UnexpectedReply { word } => "unexpected reply 0x${hex_word(word)}",
+    }
+}
+
+// Zero and values above four are opaque. They never mean a route by themselves.
+pub struct Record {
+    pub name: Vec<u8>
+    pub channel: u8
+}
+
+pub enum Frame {
+    Data { payload: Vec<u8> }
+    Control { word: u32 }
+}
+
+@derive(Copy, Eq)
+pub enum Header {
+    Data { length: u64 }
+    Control { word: u32 }
+}
+
+priv fn exact(actual: u64, expected: u64) fails { WireError } {
+    if actual < expected { fail .Truncated { needed: expected,actual: actual } }
+    if actual > expected { fail .TrailingData { expected: expected,actual: actual } }
+}
+
+priv fn payload_length(length: u64) fails { WireError } {
+    if length == 0 || length > MAX_PAYLOAD { fail .PayloadLength { length: length } }
+}
+
+priv fn word_at(bytes: [u8]) -> u32 {
+    bytes[0].to_u32() | (bytes[1].to_u32() << 8) | (bytes[2].to_u32() << 16) | (bytes[3].to_u32() << 24)
+}
+
+pub fn decode_header(bytes: [u8]) -> Header fails { WireError } {
+    exact(bytes.len(),4)?
+    let word = word_at(bytes)
+    if word == 0xA0000000 || word == 0xA1000000 || word == 0xA2000000 || word == 0xAC010000 {
+        return .Control { word: word }
+    }
+    if word == 0xACFFFFFF { fail .RejectedHeader }
+    if (word >> 24) != 0xAC { fail .InvalidHeader { word: word } }
+    if (word & 0x00FF0000) != 0 { fail .UnsupportedHeader { word: word } }
+    let length = (word & 0xFFFF).to_u64()
+    payload_length(length)?
+    .Data { length: length }
+}
+
+pub fn decode_frame(bytes: [u8]) -> Frame fails { WireError } {
+    if bytes.len() < 4 { fail .Truncated { needed: 4,actual: bytes.len() } }
+    match decode_header(bytes[0..4])? {
+        .Control { word } => {
+            exact(bytes.len(),4)?
+            .Control { word: word }
+        },
+        .Data { length } => {
+            exact(bytes.len(),4+length)?
+            .Data { payload: bytes[4..].to_vec() }
+        },
+    }
+}
+
+pub fn encode_frame(payload: [u8]) -> Vec<u8> fails { WireError } {
+    payload_length(payload.len())?
+    let out = Vec.with_capacity<u8>(4+payload.len())
+    out.push_u32_le(0xAC000000u32 | payload.len().to_u32())
+    out.push_bytes(payload)
+    out
+}
+
+// A peer may leave out the terminator after its last record. Only received
+// lists accept that, as BEACN Link on Windows does.
+pub fn decode_records(bytes: [u8], received: bool) -> Vec<Record> fails { WireError } {
+    if bytes.len() > MAX_PAYLOAD { fail .PayloadLength { length: bytes.len() } }
+    let out: Vec<Record> = Vec.new()
+    let at = 0u64
+    while at < bytes.len() {
+        let length = bytes[at].to_u64()
+        at += 1
+        if length == 0 {
+            exact(bytes.len(),at)?
+            return out
+        }
+        let end = at+1+length
+        if end > bytes.len() { fail .Truncated { needed: end,actual: bytes.len() } }
+        out.push(Record { name: bytes[at+1..end].to_vec(),channel: bytes[at] })
+        at = end
+    }
+    if received && !out.is_empty() { return out }
+    fail .MissingTerminator
+}
+
+pub fn encode_records(records: [Record]) -> Vec<u8> fails { WireError } {
+    let out = Vec.new<u8>()
+    for i in 0..records.len() {
+        let r = records[i]
+        let length = r.name.len()
+        if length == 0 { fail .EmptyName { record: i } }
+        if length > MAX_NAME { fail .NameTooLong { record: i,length: length } }
+        for j in 0..length {
+            let b = r.name[j]
+            if b < 0x20 || b > 0x7E { fail .UnsupportedName { record: i,index: j,byte: b } }
+        }
+        let total = out.len()+2+length+1
+        if total > MAX_PAYLOAD { fail .PayloadLength { length: total } }
+        out.push(length.to_u8())
+        out.push(r.channel)
+        out.push_bytes(r.name)
+    }
+    out.push(0)
+    out
+}
+
+pub enum Reply {
+    // No channel change may be inferred from either of these two.
+    Rejected { tail: u64 }
+    Empty { tail: u64 }
+    Records { records: Vec<Record>, tail: u64 }
+}
+
+// Bytes after the declared payload are counted, never read as a message.
+pub fn decode_reply(bytes: [u8], report_rejected: bool) -> Reply fails { WireError } {
+    if bytes.len() > MAX_FRAME { fail .TrailingData { expected: MAX_FRAME,actual: bytes.len() } }
+    if bytes.len() < 4 { fail .Truncated { needed: 4,actual: bytes.len() } }
+    let word = word_at(bytes)
+    if word == 0xACFFFFFF && report_rejected { return .Rejected { tail: bytes.len()-4 } }
+    if word == 0xAC000000 { return .Empty { tail: bytes.len()-4 } }
+    match decode_header(bytes[0..4])? {
+        .Control { word } => { fail .UnexpectedReply { word: word } },
+        .Data { length } => {
+            let end = 4+length
+            if bytes.len() < end { fail .Truncated { needed: end,actual: bytes.len() } }
+            .Records { records: decode_records(bytes[4..end],true)?,tail: bytes.len()-end }
+        },
+    }
+}
+
+// Received names stop at the first NUL. The rest of the field is stale bytes.
+pub fn Record.shown(r: Record) -> [u8] {
+    let n = r.name.view_of()
+    n[0..std.bytes.find_byte(n,0,n.len(),0)]
+}

@@ -1,0 +1,291 @@
+//! Random cases for the Blood engine in `engine/`, with this engine's answers.
+//! `engine_vectors SEED COUNT DIR` writes DIR/cases and DIR/expected. No audio,
+//! USB or LinX settings are touched.
+use beacn_link_protocol::{
+    decode_frame, decode_received_records, decode_records, encode_frame, encode_records,
+    link_bus::Stream,
+    link_engine::{self, App, DesktopMove},
+    session::{self, PollPolicy, PollReply, ReceivedNamePolicy},
+    Assignment, Frame, Record,
+};
+use beacn_linx_core::{
+    link,
+    preferences::{Accent, AppearanceSettings, Preferences},
+};
+use std::collections::{BTreeMap, BTreeSet};
+use std::{fmt::Write, fs, path::Path};
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    fn one_in(&mut self, n: u64) -> bool {
+        self.below(n) == 0
+    }
+    fn pick<'a, T>(&mut self, from: &'a [T]) -> &'a T {
+        &from[self.below(from.len() as u64) as usize]
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+fn joined<T>(items: impl IntoIterator<Item = T>, f: impl Fn(T) -> String) -> String {
+    items.into_iter().map(f).collect::<Vec<_>>().join(",")
+}
+fn records(r: &[Record]) -> String {
+    joined(r, |r| format!("{}:{}", hex(&r.name), r.assignment.byte()))
+}
+fn channels(m: &BTreeMap<String, u8>) -> String {
+    joined(m, |(k, c)| format!("{}:{c}", hex(k.as_bytes())))
+}
+fn streams(s: &[Stream]) -> String {
+    joined(s, |s| {
+        let flags = s.running as u8 | (s.info as u8) << 1 | (s.movable as u8) << 2 | (s.mute as u8) << 3;
+        let volume = s.volume.map_or("-".into(), |v| v.to_string());
+        let text = [&s.app, &s.binary, &s.node_name, &s.icon].map(|t| hex(t.as_bytes())).join(":");
+        format!("{}:{}:{}:{flags}:{}:{}:{volume}:{text}", s.node, s.serial, s.pid, s.channel, s.target_channel)
+    })
+}
+fn ids(m: &BTreeMap<(u32, u64), u8>) -> String {
+    joined(m, |((n, s), c)| format!("{n}:{s}:{c}"))
+}
+
+const NAMES: &[&str] = &[
+    "Spotify \u{266b}", "Spotify \u{266a}", "Chromium", "ELECTRON", "chromium input", "WebRTC VoiceEngine",
+    "ALSA plug-in [game]", "ALSA plug-in []", "ALSA plug-in [ ]", "ALSA plug-in [ x.exe ]", "PipeWire ALSA [mpv]",
+    "PipeWire ALSA [", "  Brave ", "Brave", "Discord.exe", "Discord", ".exe", "foo .exe", "A\tB", "", " ",
+    "\u{3000}wide\u{3000}", "ümlaut Spiel", "\u{130}stanbul", "emoji \u{1f600}\u{200d}", "trailing   ", "Firefox", "Steam", "#", "+",
+];
+fn name(r: &mut Rng) -> String {
+    match r.below(12) {
+        0 => "long name ".repeat(r.below(12) as usize),
+        1 => "é".repeat(r.below(80) as usize),
+        2 => format!("Filler application {}", r.below(60)),
+        _ => (*r.pick(NAMES)).to_owned(),
+    }
+}
+fn some_streams(r: &mut Rng) -> Vec<Stream> {
+    let n = if r.one_in(15) { 60 } else { r.below(9) };
+    (0..n).map(|_| {
+        let channel = r.below(5) as u8;
+        Stream {
+            node: r.below(6) as u32,
+            serial: r.below(2) * 1_000_000_007_000 + r.below(60),
+            pid: r.below(1 << 22),
+            running: !r.one_in(4),
+            info: !r.one_in(6),
+            movable: !r.one_in(6),
+            mute: r.one_in(2),
+            channel,
+            target_channel: if r.one_in(3) { r.below(5) as u8 } else { channel },
+            volume: (!r.one_in(3)).then(|| r.below(1501) as u16),
+            app: name(r),
+            binary: name(r),
+            node_name: name(r),
+            icon: name(r),
+            ..Default::default()
+        }
+    }).collect()
+}
+fn some_channels(r: &mut Rng, s: &[Stream]) -> BTreeMap<String, u8> {
+    s.iter().filter(|_| !r.one_in(2)).map(|s| s.app_key()).collect::<Vec<_>>()
+        .into_iter().map(|k| (k, 1 + r.below(4) as u8)).collect()
+}
+fn apps(a: &[App]) -> String {
+    let dash = |n: Option<u64>| n.map_or("-".into(), |n| n.to_string());
+    joined(a, |a| format!(
+        "{}:{}:{}:{}:{}:{}{}:{}:{}:{}:{}",
+        hex(a.key.as_bytes()), hex(a.name.as_bytes()), hex(&a.wire_name), a.channel, dash(a.remembered.map(u64::from)),
+        a.running as u8, a.mute as u8, dash(a.volume.map(u64::from)), hex(a.icon.as_bytes()), hex(a.binary.as_bytes()), a.streams.len(),
+    ))
+}
+
+fn wire(r: &mut Rng) -> (String, String) {
+    let answer = |x: Result<String, beacn_link_protocol::Error>| x.unwrap_or_else(|e| format!("! {e}"));
+    let list: Vec<Record> = (0..r.below(6)).map(|_| {
+        let n = if r.one_in(12) { 250 + r.below(12) } else { r.below(24) };
+        let odd = r.one_in(5);
+        Record {
+            name: (0..n).map(|_| if odd { r.next() as u8 } else { 0x20 + r.below(95) as u8 }).collect(),
+            assignment: Assignment::from_byte(if r.one_in(5) { r.next() as u8 } else { r.below(5) as u8 }),
+        }
+    }).collect();
+    if r.one_in(5) {
+        return (format!("E\t{}", records(&list)), answer(encode_records(&list).map(|b| hex(&b))));
+    }
+    // Start from a real message most of the time, then damage some of them.
+    let mut body: Vec<u8> = list.iter()
+        .filter(|r| (1..=255).contains(&r.name.len()))
+        .flat_map(|r| [&[r.name.len() as u8, r.assignment.byte()][..], &r.name].concat()).collect();
+    if !r.one_in(4) { body.push(0) }
+    let kind = r.below(4);
+    if kind >= 2 {
+        let word = match r.below(8) {
+            0 => *r.pick(&[0xA0000000u32, 0xA1000000, 0xA2000000, 0xAC010000, 0xACFFFFFF, 0xAC000000]),
+            1 => r.next() as u32,
+            2 => 0xAC000000 | r.below(1 << 24) as u32,
+            _ => 0xAC000000 | body.len() as u32,
+        };
+        body.splice(0..0, word.to_le_bytes());
+    }
+    match r.below(6) {
+        0 => body.truncate(r.below(body.len() as u64 + 1) as usize),
+        1 => body.extend((0..r.below(40)).map(|_| r.next() as u8)),
+        2 if !body.is_empty() => { let i = r.below(body.len() as u64) as usize; body[i] = r.next() as u8 }
+        _ => {}
+    }
+    let h = hex(&body);
+    match kind {
+        0 => (format!("D\t{h}"), answer(decode_records(&body).map(|x| records(&x)))),
+        1 => (format!("R\t{h}"), answer(decode_received_records(&body).map(|x| records(&x)))),
+        2 => (format!("F\t{h}"), answer(decode_frame(&body).map(|f| match &f {
+            Frame::Data(p) => format!("D {} {}", hex(p), hex(&encode_frame(&f).unwrap())),
+            Frame::Control(c) => format!("C {}", c.word()),
+        }))),
+        _ => {
+            let report = r.one_in(2);
+            let policy = if report { PollPolicy::ReportRejectedMarker } else { PollPolicy::Strict };
+            let out = match session::decode_poll_reply_with_policy(&body, policy) {
+                Ok(PollReply::RejectedMarker { ignored_tail }) => format!("R {ignored_tail}"),
+                Ok(PollReply::NoPayload { ignored_tail }) => format!("E {ignored_tail}"),
+                Ok(PollReply::Records { records: x, ignored_tail }) => format!("L {ignored_tail} {} {}", records(&x),
+                    joined(&x, |r| hex(&ReceivedNamePolicy::WindowsCString.for_planning(r).name))),
+                Err(session::Error::Reply(e)) => format!("! {e}"),
+                Err(session::Error::UnexpectedReply { word }) => format!("! unexpected reply 0x{word:08X}"),
+                Err(e) => panic!("{e}"),
+            };
+            (format!("P\t{}\t{h}", report as u8), out)
+        }
+    }
+}
+
+fn rules(r: &mut Rng) -> (String, String) {
+    let s = some_streams(r);
+    let remembered = some_channels(r, &s);
+    match r.below(4) {
+        0 => {
+            let intent = some_channels(r, &s);
+            let a = link_engine::applications(&s, &remembered);
+            let sent = link_engine::records_for(&a, &intent);
+            let bytes = encode_records(&sent).map_or_else(|e| format!("! {e}"), |b| hex(&b));
+            (format!("G\t{}\t{}\t{}", streams(&s), channels(&remembered), channels(&intent)),
+             format!("{}|{}|{bytes}", apps(&a), records(&sent)))
+        }
+        1 => {
+            let a = link_engine::applications(&s, &BTreeMap::new());
+            let published = link_engine::records_for(&a, &BTreeMap::new());
+            let mut received = published.clone();
+            for x in &mut received {
+                if r.one_in(2) { x.assignment = Assignment::from_byte(r.below(7) as u8) }
+                if r.one_in(3) { x.name.extend([0, 0xff, 0x41]) }
+            }
+            if r.one_in(3) { let again = received.clone(); received.extend(again) }
+            if r.one_in(3) { received.reverse() }
+            let out = link_engine::remote_commands(&a, &published, &received);
+            (format!("C\t{}\t{}\t{}", streams(&s), records(&published), records(&received)),
+             joined(out, |(k, c)| format!("{}:{c}", hex(k.as_bytes()))))
+        }
+        2 => {
+            let handled: BTreeMap<_, _> = s.iter().filter(|_| r.one_in(4)).map(|s| ((s.node, s.serial), 0)).collect();
+            let set: BTreeSet<_> = handled.keys().copied().collect();
+            let out = link_engine::pending_routes(&s, &remembered, &set);
+            (format!("N\t{}\t{}\t{}", streams(&s), channels(&remembered), ids(&handled)),
+             joined(out, |(s, c)| format!("{}:{}:{c}", s.node, s.serial)))
+        }
+        _ => {
+            let (mut wrote, mut observed) = (BTreeMap::new(), BTreeMap::new());
+            let (mut now, mut line, mut out) = (s, format!("M\t{}", channels(&remembered)), vec![]);
+            for _ in 0..2 + r.below(6) {
+                for m in link_engine::desktop_moves(&now, &remembered, &mut wrote, &mut observed) {
+                    let (key, id, channel) = match m {
+                        DesktopMove::Channel { key, id, channel } => (key, id, channel),
+                        DesktopMove::Away { key, id } => (key, id, 0),
+                    };
+                    out.push(format!("{}:{}:{}:{channel}", hex(key.as_bytes()), id.0, id.1));
+                }
+                out.push("|".into());
+                let writes: BTreeMap<_, _> = now.iter().filter(|_| r.one_in(4)).map(|s| (s.node, s.serial))
+                    .collect::<Vec<_>>().into_iter().map(|id| (id, 1 + r.below(4) as u8)).collect();
+                let _ = write!(line, "\t{}\t{}", streams(&now), ids(&writes));
+                wrote.extend(writes);
+                for s in &mut now { if r.one_in(3) { s.target_channel = r.below(5) as u8 } }
+                if r.one_in(4) && !now.is_empty() { now.remove(0); }
+            }
+            (line, format!("{} {} {}", out.join(","), ids(&wrote), ids(&observed)))
+        }
+    }
+}
+
+fn settings(r: &mut Rng, dir: &Path) -> (String, String) {
+    let s = some_streams(r);
+    let m = some_channels(r, &s);
+    let released: BTreeSet<String> = (0..r.below(4)).map(|_| name(r)).collect();
+    let damage = |r: &mut Rng, text: String| -> String {
+        let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+        for _ in 0..r.below(3) {
+            let i = r.below(lines.len() as u64) as usize;
+            match r.below(6) {
+                0 => lines[i].push('\r'),
+                1 => { lines.remove(i); if lines.is_empty() { lines.push(String::new()) } }
+                2 => lines[i] = (*r.pick(&["0\t41", "4\t41", "5\t41", "channel\t0\t41", "channel\t5\t41", "3\ta\u{e9}1", "9\t41", "2\tzz", "3\t41", "3\t", "x", "", "channel\t2\t42\tmore", "released\t-\t", "414", "ff", "2\tff", "device\t\t41"])).into(),
+                3 => lines[i] = lines[i].to_uppercase(),
+                4 => { let l = lines[i].clone(); lines.insert(i, l) }
+                _ => { let n = lines[i].len() as u64; let mut at = r.below(n + 1) as usize;
+                    while !lines[i].is_char_boundary(at) { at -= 1 }
+                    lines[i].truncate(at) }
+            }
+        }
+        lines.join("\n")
+    };
+    let case = |kind: &str, text: &str| format!("{kind}\t{}", hex(text.as_bytes()));
+    match r.below(10) {
+        0..=2 => { let t = damage(r, link::format_channels(&m));
+            (case("K", &t), hex(link::format_channels(&link::parse_channels(&t)).as_bytes())) }
+        3..=5 => {
+            let placed = m.iter().map(|(k, c)| (k.clone(), if r.one_in(2) { link_engine::Target::Channel(*c) } else { link_engine::Target::Device(name(r)) })).collect();
+            let t = damage(r, link::format_placements(&placed, &released));
+            let (p, q) = link::parse_placements(&t);
+            (case("L", &t), hex(link::format_placements(&p, &q).as_bytes())) }
+        6..=7 => { let t = damage(r, link::format_hidden(&released));
+            (case("H", &t), hex(link::format_hidden(&link::parse_hidden(&t)).as_bytes())) }
+        8 => { let t = format!("linx-appearance=1\ntheme={}\nlayout={}\naccent={}\n", r.pick(&["light", "dark"]),
+                r.pick(&["orbit", "minimal"]), r.pick(&["Mint", "Blue", "Violet", "Amber", "Rose"]));
+            let t = if r.one_in(2) { damage(r, t) } else { t };
+            let path = dir.join("appearance");
+            fs::write(&path, &t).unwrap();
+            let out = AppearanceSettings::load(path).map_or("-".into(), |a| { let c = a.current();
+                format!("{}{}{}", c.light as u8, c.minimal as u8, Accent::ALL.iter().position(|a| *a == c.accent).unwrap()) });
+            (case("A", &t), out) }
+        _ => { let t = format!("linx-preferences=1\nauto-connect={}\n", r.one_in(2));
+            let t = if r.one_in(2) { damage(r, t) } else { t };
+            let path = dir.join("preferences");
+            fs::write(&path, &t).unwrap();
+            (case("O", &t), Preferences::load(path).map_or("-".into(), |(_, on)| (on as u8).to_string())) }
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let [_, seed, count, dir] = &args[..] else { panic!("usage: engine_vectors SEED COUNT DIR") };
+    let (mut r, dir) = (Rng(seed.parse().unwrap()), Path::new(dir));
+    let (mut cases, mut expected) = (String::new(), String::new());
+    for i in 0..count.parse::<u64>().unwrap() {
+        let (case, answer) = match i % 3 { 0 => wire(&mut r), 1 => rules(&mut r), _ => settings(&mut r, dir) };
+        cases += &case; cases.push('\n');
+        expected += &answer; expected.push('\n');
+    }
+    fs::write(dir.join("cases"), cases).unwrap();
+    fs::write(dir.join("expected"), expected).unwrap();
+}

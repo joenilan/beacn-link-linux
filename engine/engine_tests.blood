@@ -1,0 +1,114 @@
+namespace engine
+
+priv fn playing(node: u32, app: str, channel: u8) -> Stream {
+    Stream { node: node,serial: node.to_u64()*10,running: true,info: true,movable: true,
+        app: app.clone(),channel: channel,target: channel }
+}
+
+priv fn one(key: str, channel: u8) -> std.BTreeMap<str,u8> {
+    let m: std.BTreeMap<str,u8> = std.BTreeMap.new()
+    m.insert(key.clone(),channel)
+    m
+}
+
+test "messages round trip and refuse what the protocol never sends" {
+    let records: Vec<Record> = Vec.new()
+    records.push(Record { name: std.bytes.of_str("Spotify"),channel: 3 })
+    let body = encode_records(records)?
+    let .Data { payload } = decode_frame(encode_frame(body)?)? else { assert false; return }
+    let back = decode_records(payload,false)?
+    assert back.len() == 1 && back[0].channel == 3 && back[0].name == records[0].name
+    // BEACN App may leave the last terminator out. LinX never does.
+    assert decode_records(body[0..body.len()-1],true)?.len() == 1
+    let strict = decode_records(body[0..body.len()-1],false) catch { e => { assert e == .MissingTerminator; Vec.new<Record>() } }
+    assert strict.is_empty()
+}
+
+test "published names are printable, bounded and never equal" {
+    assert wire_name("Spotify \u{266b}") == std.bytes.of_str("Spotify ?")
+    assert wire_name("   ") == std.bytes.of_str("App")
+    assert wire_name(std.text.repeat("x",100)).len() == MAX_WIRE_NAME
+    let streams: Vec<Stream> = Vec.new()
+    streams.push(playing(1,"Spotify \u{266b}",0))
+    streams.push(playing(2,"Spotify \u{266a}",0))
+    let apps = applications(streams,std.BTreeMap.new())
+    assert apps.len() == 2 && apps[0].wire != apps[1].wire
+}
+
+test "any Unicode space around an application name is ignored" {
+    for raw in ["\u{3000}wide\u{3000}"," wide\u{a0}","wide","\twide \u{2003}"] {
+        assert Stream { app: raw.clone() }.app_key() == "wide"
+    }
+    assert Stream { app: "\u{3000}",pid: 7 }.app_key() == "pid 7"
+}
+
+test "an application with streams on two channels is on none" {
+    let streams: Vec<Stream> = Vec.new()
+    streams.push(playing(1,"Discord",1))
+    streams.push(playing(2,"Discord",2))
+    streams.push(playing(3,"Discord",1))
+    streams.push(playing(4,"Firefox",2))
+    let apps = applications(streams,one("Firefox",2))
+    assert apps.len() == 2 && apps[0].channel == 0 && apps[0].streams == 3
+    assert apps[1].channel == 2 && apps[1].remembered == .Some(2)
+}
+
+test "only a settled stream moved elsewhere counts as the user's choice" {
+    let remembered = one("Brave",4)
+    let p = Placements {}
+    let at: Vec<Stream> = Vec.new()
+    at.push(playing(7,"Brave",4))
+    assert p.learn(at,remembered).is_empty()
+    at[0].target = 2
+    let moved = p.learn(at,remembered)
+    assert moved.len() == 1 && moved[0].channel == 2
+    // LinX's own write, before the graph shows it, is not the user's.
+    let q = Placements {}
+    at[0].target = 4
+    let _ = q.learn(at,remembered)
+    q.wrote.insert(at[0].id(),1)
+    assert q.learn(at,one("Brave",1)).is_empty()
+}
+
+test "saved files round trip and skip damaged lines" {
+    assert format_channels(parse_channels("linx-channels=1\n9\t41\n2\tzz\n3\t41\nnot a line\n")) == "linx-channels=1\n3\t41\n"
+    // The Rust loader stops LinX on this line.
+    assert parse_channels("linx-channels=1\n3\ta\u{e9}1\n2\t42\n").len() == 1
+    assert parse_channels("other=1\n2\t41\n").is_empty()
+    let saved = Saved {}
+    saved.placed.insert("Spotify",.Device { name: "alsa_output.usb" })
+    saved.placed.insert("Game\tX",.Channel { channel: 3 })
+    let _ = saved.released.insert("Discord")
+    let text = format_placements(saved)
+    assert format_placements(parse_placements(text)) == text
+    assert Style.decode(Style { light: true,accent: 4 }.encode()) == .Some(Style { light: true,accent: 4 })
+    assert Style.decode("linx-appearance=2\n") is .None
+}
+
+// The steps live apart from the temporary folder, so a failure still removes it.
+priv fn store_steps(dir: str) needs { std.sys.Fs } fails { StoreError, std.sys.IoError, std.Malformed } {
+    let path = "${dir}/linx/preferences"
+    let s = Store.open(path)?
+    assert s.bytes() is .None
+    s.replace("first\n")?
+    s.replace("again\n")?
+    assert std.sys.Fs.read_text(path)? == "again\n"
+    assert (std.sys.Fs.stat(path)?.mode & 0o777) == 0o600
+    std.sys.Fs.write(path,std.bytes.of_str("theirs\n"))?
+    let refused = try { s.replace("second\n")?; false } catch { StoreError.Changed => true, _ => ? }
+    assert refused && std.sys.Fs.read_text(path)? == "theirs\n"
+    // Nothing temporary is left behind, and a link is never followed.
+    assert std.sys.Fs.list("${dir}/linx")?.len() == 1
+    std.sys.Fs.symlink(path,"${dir}/linx/link")?
+    let linked = try { let _ = Store.open("${dir}/linx/link")?; false } catch { StoreError.Unsafe => true, _ => ? }
+    assert linked
+}
+
+test "a settings file changed elsewhere is never overwritten" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        let passed = try { store_steps(dir.path())?; true } catch { StoreError.Unsafe | StoreError.Changed | StoreError.Io { .. } | std.sys.IoError { .. } | std.Malformed { .. } => false }
+        dir.close()?
+        assert passed
+    }
+}

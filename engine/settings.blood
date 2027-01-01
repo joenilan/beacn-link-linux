@@ -1,0 +1,164 @@
+namespace engine
+
+// LinX's saved files in ~/.config/linx. Text formats match app-core exactly,
+// so either engine can read what the other wrote.
+@derive(Eq)
+pub enum Target {
+    Channel { channel: u8 }
+    Device { name: str }
+}
+
+priv fn push_hex_text(mut out: str, text: str) {
+    for b in std.bytes.of_str(text) { out.push_hex_u64(b.to_u64(),2) }
+}
+
+priv fn unhex(text: str) -> Option<str> {
+    if text.is_empty() { return .None }
+    let bytes = std.text.from_hex(text) catch { std.Malformed { .. } => return .None }
+    let out = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    .Some(out)
+}
+
+priv fn channel_of(text: str) -> Option<u8> {
+    let n = std.text.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n >= 1 && n <= 4 { .Some(n.to_u8()) } else { .None }
+}
+
+// The lines after the expected first one, or none for any other file.
+priv fn body(text: str, head: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let parts = std.text.split(text,"\n")
+    for i in 0..parts.len() {
+        // Only a finished line may end in CR LF.
+        let last = i+1 == parts.len()
+        if last && parts[i].is_empty() { break }
+        let line = if !last && parts[i].ends_with("\r") { parts[i][0..parts[i].len()-1].clone() } else { parts[i].clone() }
+        if i == 0 {
+            if line != head { return out }
+            continue
+        }
+        out.push(line)
+    }
+    out
+}
+
+pub fn format_channels(channels: std.BTreeMap<str,u8>) -> str {
+    let out: str = "linx-channels=1\n"
+    channels.for_each { key, channel =>
+        out.push("${channel}\t")
+        push_hex_text(mut out,key)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn parse_channels(text: str) -> std.BTreeMap<str,u8> {
+    let out: std.BTreeMap<str,u8> = std.BTreeMap.new()
+    for line in body(text,"linx-channels=1") {
+        let parts = std.text.splitn(line,"\t",2)
+        if parts.len() != 2 { continue }
+        let .Some(channel) = channel_of(parts[0]) else { continue }
+        // Rust also keeps an empty key here.
+        if parts[1].is_empty() { out.insert("",channel); continue }
+        let .Some(key) = unhex(parts[1]) else { continue }
+        out.insert(key,channel)
+    }
+    out
+}
+
+pub struct Saved {
+    pub placed: std.BTreeMap<str,Target> = std.BTreeMap.new()
+    pub released: std.BTreeSet<str> = std.BTreeSet.new()
+}
+
+pub fn format_placements(saved: Saved) -> str {
+    let out: str = "linx-placements=1\n"
+    saved.released.for_each { key =>
+        out.push("released\t-\t")
+        push_hex_text(mut out,key)
+        out.push("\n")
+    }
+    saved.placed.for_each { key, target =>
+        match target {
+            .Channel { channel } => out.push("channel\t${channel}\t"),
+            .Device { name } => {
+                out.push("device\t")
+                push_hex_text(mut out,name)
+                out.push("\t")
+            },
+        }
+        push_hex_text(mut out,key)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn parse_placements(text: str) -> Saved {
+    let out = Saved {}
+    for line in body(text,"linx-placements=1") {
+        let parts = std.text.split(line,"\t")
+        if parts.len() < 3 { continue }
+        let .Some(key) = unhex(parts[2]) else { continue }
+        if parts[0] == "channel" {
+            if channel_of(parts[1]) is .Some(c) { out.placed.insert(key,.Channel { channel: c }) }
+        } else if parts[0] == "device" {
+            if unhex(parts[1]) is .Some(name) { out.placed.insert(key,.Device { name: name.clone() }) }
+        } else if parts[0] == "released" {
+            let _ = out.released.insert(key)
+        }
+    }
+    out
+}
+
+pub fn format_hidden(hidden: std.BTreeSet<str>) -> str {
+    let out: str = "linx-hidden-outputs=1\n"
+    hidden.for_each { name =>
+        push_hex_text(mut out,name)
+        out.push("\n")
+    }
+    out
+}
+
+pub fn parse_hidden(text: str) -> std.BTreeSet<str> {
+    let out: std.BTreeSet<str> = std.BTreeSet.new()
+    for line in body(text,"linx-hidden-outputs=1") {
+        let .Some(name) = unhex(line) else { continue }
+        let _ = out.insert(name)
+    }
+    out
+}
+
+pub const ACCENTS: [str; 5] = ["Mint","Blue","Violet","Amber","Rose"]
+
+@derive(Copy, Eq)
+pub struct Style {
+    pub light: bool = false
+    pub minimal: bool = false
+    pub accent: u8 = 0
+}
+
+pub fn Style.encode(s: Style) -> str {
+    let theme = if s.light { "light" } else { "dark" }
+    let layout = if s.minimal { "minimal" } else { "orbit" }
+    "linx-appearance=1\ntheme=${theme}\nlayout=${layout}\naccent=${ACCENTS[s.accent.to_u64()]}\n"
+}
+
+// Only the exact text LinX writes. Anything else is kept on disk, untouched.
+pub fn Style.decode(text: str) -> Option<Style> {
+    for light in [false,true] {
+        for minimal in [false,true] {
+            for accent in 0..5u64 {
+                let s = Style { light: light,minimal: minimal,accent: accent.to_u8() }
+                if s.encode() == text { return .Some(s) }
+            }
+        }
+    }
+    .None
+}
+
+pub fn format_auto_connect(on: bool) -> str { "linx-preferences=1\nauto-connect=${on}\n" }
+
+pub fn parse_auto_connect(text: str) -> Option<bool> {
+    for on in [true,false] { if format_auto_connect(on) == text { return .Some(on) } }
+    .None
+}

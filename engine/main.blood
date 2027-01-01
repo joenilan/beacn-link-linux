@@ -1,0 +1,183 @@
+namespace engine
+
+// Reads cases written by app-core/examples/engine_vectors.rs and answers each
+// one, for comparison with the Rust engine. See run.sh.
+priv fn hex(bytes: [u8]) -> str {
+    let out: str = ""
+    for b in bytes { out.push_hex_u64(b.to_u64(),2) }
+    out
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> fails { std.Malformed } { std.text.from_hex(text)? }
+
+priv fn text_of(hexed: str) -> str fails { std.Malformed } { std.text.from_utf8(bytes_of(hexed)?)? }
+
+priv fn number(text: str) -> u64 fails { std.Malformed } {
+    std.text.parse_u64(text) catch { std.Malformed { at } => fail std.Malformed { at: at }, std.Overflow { .. } => fail std.Malformed { at: 0 } }
+}
+
+priv fn items(text: str) -> Vec<str> {
+    if text.is_empty() { return Vec.new() }
+    std.text.split(text,",")
+}
+
+priv fn records_in(text: str) -> Vec<Record> fails { std.Malformed } {
+    let out: Vec<Record> = Vec.new()
+    for item in items(text) {
+        let f = std.text.split(item,":")
+        out.push(Record { name: bytes_of(f[0])?,channel: number(f[1])?.to_u8() })
+    }
+    out
+}
+
+priv fn records_out(records: [Record]) -> str {
+    let out: Vec<str> = Vec.new()
+    for r in records { out.push("${hex(r.name)}:${r.channel}") }
+    std.text.join(out,",")
+}
+
+priv fn channels_in(text: str) -> std.BTreeMap<str,u8> fails { std.Malformed } {
+    let out: std.BTreeMap<str,u8> = std.BTreeMap.new()
+    for item in items(text) {
+        let f = std.text.split(item,":")
+        out.insert(text_of(f[0])?,number(f[1])?.to_u8())
+    }
+    out
+}
+
+priv fn streams_in(text: str) -> Vec<Stream> fails { std.Malformed } {
+    let out: Vec<Stream> = Vec.new()
+    for item in items(text) {
+        let f = std.text.split(item,":")
+        let flags = number(f[3])?
+        out.push(Stream {
+            node: number(f[0])?.to_u32(),serial: number(f[1])?,pid: number(f[2])?,
+            running: (flags & 1) != 0,info: (flags & 2) != 0,movable: (flags & 4) != 0,mute: (flags & 8) != 0,
+            channel: number(f[4])?.to_u8(),target: number(f[5])?.to_u8(),
+            volume: if f[6] == "-" { .None } else { .Some(number(f[6])?.to_u16()) },
+            app: text_of(f[7])?,binary: text_of(f[8])?,node_name: text_of(f[9])?,icon: text_of(f[10])?
+        })
+    }
+    out
+}
+
+priv fn ids_in(text: str) -> Vec<(StreamId,u8)> fails { std.Malformed } {
+    let out: Vec<(StreamId,u8)> = Vec.new()
+    for item in items(text) {
+        let f = std.text.split(item,":")
+        out.push((StreamId { node: number(f[0])?.to_u32(),serial: number(f[1])? },number(f[2])?.to_u8()))
+    }
+    out
+}
+
+priv fn ids_out(map: std.BTreeMap<StreamId,u8>) -> str {
+    let out: Vec<str> = Vec.new()
+    map.for_each { id, c => out.push("${id.node}:${id.serial}:${c}") }
+    std.text.join(out,",")
+}
+
+priv fn optional(n: Option<u64>) -> str { match n { .Some(x) => "${x}", .None => "-" } }
+
+priv fn bit(on: bool) -> str { if on { "1" } else { "0" } }
+
+priv fn apps_out(apps: [App]) -> str {
+    let out: Vec<str> = Vec.new()
+    for a in apps {
+        let remembered = optional(if a.remembered is .Some(c) { .Some(c.to_u64()) } else { .None })
+        let volume = optional(if a.volume is .Some(c) { .Some(c.to_u64()) } else { .None })
+        out.push("${hex(a.key)}:${hex(a.name)}:${hex(a.wire)}:${a.channel}:${remembered}:${bit(a.running)}${bit(a.mute)}:${volume}:${hex(a.icon)}:${hex(a.binary)}:${a.streams}")
+    }
+    std.text.join(out,",")
+}
+
+priv fn wire_case(kind: str, report: bool, bytes: [u8], records: [Record]) -> str fails { WireError } {
+    if kind == "F" {
+        return match decode_frame(bytes)? {
+            .Data { payload } => "D ${hex(payload)} ${hex(encode_frame(payload)?)}",
+            .Control { word } => "C ${word}",
+        }
+    }
+    if kind == "D" { return records_out(decode_records(bytes,false)?) }
+    if kind == "R" { return records_out(decode_records(bytes,true)?) }
+    if kind == "E" { return hex(encode_records(records)?) }
+    match decode_reply(bytes,report)? {
+        .Rejected { tail } => "R ${tail}",
+        .Empty { tail } => "E ${tail}",
+        .Records { records: got, tail } => {
+            let names: Vec<str> = Vec.new()
+            for r in got { names.push(hex(r.shown())) }
+            "L ${tail} ${records_out(got)} ${std.text.join(names,",")}"
+        },
+    }
+}
+
+priv fn rule_case(kind: str, f: [str]) -> str fails { std.Malformed } {
+    let nothing: std.BTreeMap<str,u8> = std.BTreeMap.new()
+    if kind == "G" {
+        let apps = applications(streams_in(f[1])?,channels_in(f[2])?)
+        let sent = records_for(apps,channels_in(f[3])?)
+        let wire = encode_records(sent) catch { e => return "! ${e.message()}" }
+        return "${apps_out(apps)}|${records_out(sent)}|${hex(wire)}"
+    }
+    if kind == "C" {
+        let out: Vec<str> = Vec.new()
+        let apps = applications(streams_in(f[1])?,nothing)
+        for c in remote_commands(apps,records_in(f[2])?,records_in(f[3])?) { out.push("${hex(c.key)}:${c.channel}") }
+        return std.text.join(out,",")
+    }
+    if kind == "N" {
+        let handled: std.BTreeSet<StreamId> = std.BTreeSet.new()
+        for h in ids_in(f[3])? { let _ = handled.insert(h.0) }
+        let out: Vec<str> = Vec.new()
+        for r in pending_routes(streams_in(f[1])?,channels_in(f[2])?,handled) {
+            out.push("${r.id.node}:${r.id.serial}:${r.channel}")
+        }
+        return std.text.join(out,",")
+    }
+    // M: remembered, then pairs of streams and LinX's own writes after them.
+    let remembered = channels_in(f[1])?
+    let state = Placements {}
+    let out: Vec<str> = Vec.new()
+    let at = 2u64
+    while at+1 < f.len() {
+        for m in state.learn(streams_in(f[at])?,remembered) {
+            out.push("${hex(m.key)}:${m.id.node}:${m.id.serial}:${m.channel}")
+        }
+        out.push("|")
+        for w in ids_in(f[at+1])? { state.wrote.insert(w.0,w.1) }
+        at += 2
+    }
+    "${std.text.join(out,",")} ${ids_out(state.wrote)} ${ids_out(state.observed)}"
+}
+
+priv fn settings_case(kind: str, text: str) -> str {
+    if kind == "K" { return hex(format_channels(parse_channels(text))) }
+    if kind == "L" { return hex(format_placements(parse_placements(text))) }
+    if kind == "H" { return hex(format_hidden(parse_hidden(text))) }
+    if kind == "O" { return if parse_auto_connect(text) is .Some(on) { bit(on) } else { "-" } }
+    if Style.decode(text) is .Some(s) { "${bit(s.light)}${bit(s.minimal)}${s.accent}" } else { "-" }
+}
+
+priv fn answer(line: str) -> str fails { std.Malformed } {
+    let f = std.text.split(line,"\t")
+    let kind = f[0]
+    if "FDREP".contains(kind) {
+        let bytes = if kind == "E" { Vec.new<u8>() } else { bytes_of(f[f.len()-1])? }
+        let records = if kind == "E" { records_in(f[1])? } else { Vec.new<Record>() }
+        return wire_case(kind,f[1] == "1",bytes,records) catch { e => "! ${e.message()}" }
+    }
+    if "GCNM".contains(kind) { return rule_case(kind,f)? }
+    settings_case(kind,text_of(f[1])?)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let input = std.sys.Stdio.read_all_bytes(1u64 << 30)?
+    let text = input.to_str()?
+    let out: str = ""
+    for line in std.text.lines(text) {
+        out.push(answer(line)?)
+        out.push("\n")
+    }
+    std.sys.Stdio.write_out(out)?
+    0
+}

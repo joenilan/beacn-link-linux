@@ -1,0 +1,263 @@
+namespace engine
+
+// Which application plays where, ported from the pure part of
+// src/link_engine.rs. Nothing here touches audio or USB.
+pub const MAX_WIRE_NAME: u64 = 64
+
+@derive(Copy, Eq, Ord)
+pub struct StreamId {
+    pub node: u32
+    pub serial: u64
+}
+
+pub struct Stream {
+    pub node: u32 = 0
+    pub serial: u64 = 0
+    pub pid: u64 = 0
+    pub running: bool = false
+    pub channel: u8 = 0          // Link In it plays to now, or 0
+    pub movable: bool = false
+    pub target: u8 = 0           // Link In its routing points at, or 0
+    pub info: bool = false       // its application identity has arrived
+    pub app: str = ""
+    pub binary: str = ""
+    pub node_name: str = ""
+    pub icon: str = ""
+    pub volume: Option<u16> = .None
+    pub mute: bool = false
+}
+
+pub fn Stream.id(s: Stream) -> StreamId { StreamId { node: s.node,serial: s.serial } }
+
+// Blood trims ASCII only. Names may carry any Unicode space around them.
+priv fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 0x20 || c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A)
+        || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn trimmed(s: str) -> str {
+    let from = s.len()
+    let to = 0u64
+    for (at,c) in s.char_indices() {
+        if is_space(c) { continue }
+        if from == s.len() { from = at }
+        to = at+(if c < 0x80 { 1u64 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 })
+    }
+    if to == 0 { "" } else { s[from..to].clone() }
+}
+
+// The application's own name, or none when it is only the audio engine's.
+priv fn specific_name(raw: str) -> Option<str> {
+    let name = trimmed(raw)
+    for bridge in ["ALSA plug-in [","PipeWire ALSA ["] {
+        if name.starts_with(bridge) && name.ends_with("]") && name.len() > bridge.len() {
+            let inner: str = name[bridge.len()..name.len()-1].clone()
+            return if trimmed(inner).is_empty() { .None } else { .Some(inner) }
+        }
+    }
+    if name.is_empty() { return .None }
+    let low = std.text.lower(name)
+    for engine in ["chromium","chromium input","electron","webrtc voiceengine"] {
+        if low == engine { return .None }
+    }
+    .Some(name)
+}
+
+pub fn Stream.app_key(s: Stream) -> str {
+    let own = specific_name(s.app) ?? ""
+    for candidate in [trimmed(own),trimmed(s.binary),trimmed(s.node_name)] {
+        if candidate.is_empty() { continue }
+        if candidate.len() > 4 && candidate.ends_with(".exe") {
+            return candidate[0..candidate.len()-4].clone()
+        }
+        return candidate.clone()
+    }
+    "pid ${s.pid}"
+}
+
+pub struct App {
+    pub key: str
+    pub name: str
+    pub wire: Vec<u8>
+    pub channel: u8 = 0          // 1..4 only when every stream agrees
+    pub remembered: Option<u8> = .None
+    pub running: bool = false
+    pub icon: str = ""
+    pub binary: str = ""
+    pub volume: Option<u16> = .None
+    pub mute: bool = true
+    pub streams: u64 = 0
+}
+
+// Printable ASCII, as BEACN App expects.
+pub fn wire_name(name: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for b in std.bytes.of_str(name) {
+        // One question mark per character, on its first byte.
+        if b >= 0x20 && b <= 0x7E { out.push(b) }
+        else if b < 0x80 || b >= 0xC0 { out.push('?') }
+    }
+    while !out.is_empty() && out[out.len()-1] == ' ' { out.truncate(out.len()-1) }
+    if out.len() > MAX_WIRE_NAME { out.truncate(MAX_WIRE_NAME) }
+    if out.is_empty() { out.push_str("App") }
+    out
+}
+
+// FNV-1a, so a suffix never changes between runs.
+priv fn stable_tag(key: str) -> u64 {
+    let hash = 0x811c9dc5u64
+    for b in std.bytes.of_str(key) { hash = ((hash ^ b.to_u64())*0x01000193) & 0xFFFFFFFF }
+    (hash ^ (hash >> 16)) & 0xFFFF
+}
+
+// Group streams into applications, in key order.
+pub fn applications(streams: [Stream], remembered: std.BTreeMap<str,u8>) -> Vec<App> {
+    let index: std.BTreeMap<str,u64> = std.BTreeMap.new()
+    let found: Vec<App> = Vec.new()
+    for s in streams {
+        let key = s.app_key()
+        let at = match index.get_cloned(key) {
+            .Some(i) => i,
+            .None => {
+                let name = trimmed(key)
+                found.push(App { wire: wire_name(name),name: name,key: key.clone(),
+                    remembered: remembered.get_cloned(key),channel: s.channel })
+                index.insert(key.clone(),found.len()-1)
+                found.len()-1
+            },
+        }
+        found[at].running = found[at].running || s.running
+        if found[at].icon.is_empty() { found[at].icon = s.icon.clone() }
+        if found[at].binary.is_empty() { found[at].binary = s.binary.clone() }
+        if found[at].volume.is_none() { found[at].volume = s.volume }
+        found[at].mute = found[at].mute && s.mute
+        if found[at].channel != s.channel { found[at].channel = 255 }   // mixed, settled below
+        found[at].streams += 1
+    }
+    found.sort_by_key { a => a.key.clone() }
+
+    // Equal published names get a suffix made from the key alone, so it
+    // doesn't change when other applications come and go.
+    let names: Vec<Vec<u8>> = Vec.new()
+    for a in found { names.push(a.wire.clone()) }
+    let used: std.BTreeSet<Vec<u8>> = std.BTreeSet.new()
+    for i in 0..found.len() {
+        let same = 0u64
+        for n in names { if n == names[i] { same += 1 } }
+        if found[i].channel == 255 { found[i].channel = 0 }
+        if same > 1 {
+            if found[i].wire.len() > MAX_WIRE_NAME-6 { found[i].wire.truncate(MAX_WIRE_NAME-6) }
+            found[i].wire.push_str(" #")
+            found[i].wire.push_hex(stable_tag(found[i].key),4,.Lower)
+        }
+        while !used.insert(found[i].wire.clone()) { found[i].wire.push('+') }
+    }
+    found
+}
+
+priv fn shown_channel(a: App, intent: std.BTreeMap<str,u8>) -> u8 { intent.get_cloned(a.key) ?? a.channel }
+
+// Only playing applications, those on a channel first, within one message.
+// `intent` holds local choices the audio graph hasn't confirmed yet.
+pub fn records_for(apps: [App], intent: std.BTreeMap<str,u8>) -> Vec<Record> {
+    let order: Vec<(bool,Vec<u8>,u8)> = Vec.new()
+    for a in apps {
+        if !a.running { continue }
+        let c = shown_channel(a,intent)
+        order.push((c == 0,a.wire.clone(),c))
+    }
+    order.sort_by_key { r => (r.0,r.1.clone()) }
+    let out: Vec<Record> = Vec.new()
+    let used = 1u64              // the terminator
+    for r in order {
+        let size = 2+r.1.len()
+        if used+size > MAX_PAYLOAD { continue }
+        used += size
+        out.push(Record { name: r.1.clone(),channel: r.2 })
+    }
+    out
+}
+
+pub struct Assign {
+    pub key: str
+    pub channel: u8
+}
+
+// Changes BEACN App asked for. Zero, unknown channels and an echo of what
+// LinX just published are ignored, as on Windows.
+pub fn remote_commands(apps: [App], published: [Record], received: [Record]) -> Vec<Assign> {
+    let out: Vec<Assign> = Vec.new()
+    for r in received {
+        if r.channel == 0 || r.channel > 4 { continue }
+        let name = r.shown()
+        let echoed = false
+        for p in published {
+            if p.name.view_of() == name { echoed = p.channel == r.channel; break }
+        }
+        if echoed { continue }
+        for a in apps {
+            if a.wire.view_of() != name { continue }
+            let seen = false
+            for o in out { if o.key == a.key { seen = true } }
+            if !seen { out.push(Assign { key: a.key.clone(),channel: r.channel }) }
+            break
+        }
+    }
+    out
+}
+
+pub struct Move {
+    pub key: str
+    pub id: StreamId
+    pub channel: u8              // 0 when it left LinX
+}
+
+pub struct Placements {
+    pub wrote: std.BTreeMap<StreamId,u8> = std.BTreeMap.new()
+    pub observed: std.BTreeMap<StreamId,u8> = std.BTreeMap.new()
+}
+
+priv fn keep_live(mut map: std.BTreeMap<StreamId,u8>, streams: [Stream]) {
+    for id in map.keys_cloned() {
+        let live = for s in streams { if s.id() == id { break true } } else { false }
+        if !live { let _ = map.remove(id) }
+    }
+}
+
+// Moves made outside LinX. One counts only after the stream had settled where
+// LinX put it, so LinX's own unfinished writes are never taken for the user's.
+pub fn Placements.learn(mut p: Placements, streams: [Stream], remembered: std.BTreeMap<str,u8>) -> Vec<Move> {
+    keep_live(mut p.wrote,streams)
+    keep_live(mut p.observed,streams)
+    let out: Vec<Move> = Vec.new()
+    for s in streams {
+        if !s.info || !s.movable { continue }
+        let id = s.id()
+        let key = s.app_key()
+        let now = s.target
+        if now != 0 && !p.wrote.contains(id) && remembered.get_cloned(key) == .Some(now) { p.wrote.insert(id,now) }
+        let before = p.observed.replace(id,now)
+        let .Some(placed) = p.wrote.get_cloned(id) else { continue }
+        if before != .Some(placed) || now == placed { continue }
+        out.push(Move { key: key,id: id,channel: now })
+    }
+    out
+}
+
+@derive(Copy)
+pub struct Route {
+    pub id: StreamId
+    pub channel: u8
+}
+
+// Each new stream goes to its remembered channel once. Later manual moves are
+// respected until the application is assigned again.
+pub fn pending_routes(streams: [Stream], remembered: std.BTreeMap<str,u8>, handled: std.BTreeSet<StreamId>) -> Vec<Route> {
+    let out: Vec<Route> = Vec.new()
+    for s in streams {
+        if !s.info || !s.movable || handled.contains(s.id()) { continue }
+        let .Some(channel) = remembered.get_cloned(s.app_key()) else { continue }
+        if s.channel != channel || s.target != channel { out.push(Route { id: s.id(),channel: channel }) }
+    }
+    out
+}
