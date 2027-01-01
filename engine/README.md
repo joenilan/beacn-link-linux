@@ -27,12 +27,16 @@ The Rust engine still runs everything.
 | `view.blood`, `request.blood` | What the window is shown, and what it may ask for | `app-core/src/link/map/guarded.rs`, `guarded/client` |
 | `focus.blood`, `panel.blood` | The Sound map's opening and closing; settings and appearance | `guarded/client/shortcut.rs`, `menu.rs` |
 | `shortcut.blood`, `shortcut.c` | The Sound map's keyboard shortcut, through the desktop's portal | `app-gpui/src/hotkey.rs` |
+| `updates.blood`, `update.c` | Looks for, downloads, checks and installs a new LinX, one click each | `app-gpui/src/updates.rs` |
+| `releases.blood` | Which release, package, checksum and address to accept | `app-gpui/src/updates.rs` |
 | `watch.blood`, `watch.c` | Looks at the audio graph, never changes it | `native/link_bus.c`, reused as is |
 | `report.blood` | Prints what was seen, for comparing | |
 | `main.blood`, `drive.blood`, `usb_drive.blood` | Comparison cases and scripted actions | |
 | `fake_bus.c` | Test only: a made-up desktop behind the same calls | |
 | `fake_usb.c` | Test only: a made-up Studio in place of libusb | |
 | `fake_window.c`, `fake_console.py` | Test only: a made-up window | |
+| `update_vectors/` | Test only: random update cases, answered by the Rust updater's own source | |
+| `window_tools.py` | Test only: the scripted window | |
 | `app_tools.py` | Test only: a pretend tray, shortcut portal and Studio for the `*_check.py` files | |
 
 The older planner and executor modules in `src/` aren't used by the running
@@ -48,10 +52,11 @@ app, so they aren't ported.
 ./check-graph.sh  # after run.sh: real changes on a private PipeWire
 ```
 
-It needs Blood 0.0.29, Rust and the PipeWire, libusb and systemd development files.
+It needs Blood 0.0.29, Rust and the PipeWire, libusb, systemd and libcurl development files.
+A running LinX loads the system's libcurl only when it looks for updates.
 `LINX_ENGINE_CASES` and `LINX_ENGINE_SEED` choose other cases. The comparison
 covers messages, rules, saved text, the audio graph's text, USB descriptors, meter
-readings and the start at login file. `store.blood`
+readings, update rules and the start at login file. `store.blood`
 has its own test. No real audio, USB device or LinX setting is touched.
 
 `run-changes.sh` runs both engines over `fake_bus.c`, which invents a desktop:
@@ -87,9 +92,13 @@ sandbox, and runs these checks side by side:
 - LinX's real window opens on a private KWin, which is asked what is on the screen.
   `LINX_WINDOW` names the folder with `linx-console`. Without it, this is skipped.
 
+- LinX updates itself from a pretend GitHub with the real host names, as a copy in
+  `~/.local` and as a package with a pretend installer. Changed, short, long,
+  misdirected and tampered downloads must be refused and cleared away.
+
 `LINX_GRAPH_JOB=window ./check-graph.sh` runs one of them: `engine_live`,
-`engine_host rust`, `engine_host blood`, `app blood`, `window`, `look` or
-`engine_watch`.
+`engine_host rust`, `engine_host blood`, `app blood`, `window`, `look`,
+`update home VERSION`, `update system VERSION` or `engine_watch`.
 
 They also need PipeWire, WirePlumber, D-Bus, PyGObject and Bubblewrap.
 
@@ -109,6 +118,6 @@ and never writes them.
 4. Done: USB setup and reconnecting. With a real Studio, BEACN App moved an
    application between Link channels six times in a one-minute trial. Unplugging
    is only checked with a pretend one.
-5. Started: level meters, start at login, tray, single window, saved places,
-   shortcut, window and its settings. Still to do: updates.
+5. Done: level meters, start at login, tray, single window, saved places, shortcut,
+   window, its settings and updates. Release notes aren't shown.
 6. Switch over in a beta, with the Rust engine kept as the fallback.

@@ -194,6 +194,15 @@ priv fn answer(line: str) -> str fails { std.Malformed } {
         let text = text_of(f[1])?
         return routing_case(text) catch { GraphError { .. } => "!" }
     }
+    if kind == "feed" {
+        let kinds = [Installed.Rpm,.Deb,.Home,.Other]
+        let got = newest_release(bytes_of(f[3])?,kinds[number(f[1])?],text_of(f[2])?) catch { UpdateError { why } => return "! ${why}", std.Malformed { at } => fail std.Malformed { at: at } }
+        let .Some(r) = got else { return "-" }
+        return "${hex(r.version)} ${if r.package is .Some(p) { "${hex(p.name)} ${p.size}" } else { "-" }}"
+    }
+    if kind == "sums" { return checksum_in(text_of(f[1])?,text_of(f[2])?) ?? "-" }
+    if kind == "hop" { return bit(may_follow(text_of(f[1])?)) }
+    if kind == "tag" { return bit(safe_validator(text_of(f[1])?)) }
     settings_case(kind,text_of(f[1])?)
 }
 
@@ -253,7 +262,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     }
     if mode == "run" || mode.starts_with("--") {
         let .Some(first) = launch_request(args) else { return 2 }
-        return provide { BusHost, MeterHost, UsbHost, InstanceHost, TrayHost, WindowHost, ShortcutHost, std.tasks.Tasks = std.tasks.PoolTasks } { run_linx(first) }
+        return provide { BusHost, MeterHost, UsbHost, InstanceHost, TrayHost, WindowHost, ShortcutHost, UpdateHost, std.tasks.Tasks = std.tasks.PoolTasks } { run_linx(first) }
     }
     answer_cases()?
     0

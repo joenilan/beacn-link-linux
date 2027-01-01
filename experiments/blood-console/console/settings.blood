@@ -8,6 +8,11 @@ const LOGIN_HIDDEN: u8 = 3
 const AUTO_CHECK: u8 = 4
 const CHECK_NOW: u8 = 5
 const QUIT_APP: u8 = 6
+// Downloads the new version, then installs it, then starts it: one click each.
+const UPDATE: u8 = 7
+const CAN_UPDATE: u8 = 32
+// Phases past 5 and CAN_UPDATE only come after this message.
+const KNOWS_UPDATE: Settings = Settings {}
 
 @derive(Copy)
 struct Settings {
@@ -26,9 +31,14 @@ fn Settings.checked(p: Settings, action: u8) -> bool {
 }
 
 fn Settings.enabled(p: Settings, action: u8) -> bool {
-    p.seq != 0 && (p.flags&16) != 0 && p.action == 0 && action >= 1 && action <= QUIT_APP &&
+    p.seq != 0 && (p.flags&16) != 0 && p.action == 0 && action >= 1 && action <= UPDATE &&
         (action != LOGIN_HIDDEN || p.checked(LOGIN_START)) &&
-        (action != CHECK_NOW || (p.phase != 1 && p.phase != 5))
+        (action != CHECK_NOW || (p.phase != 1 && p.phase != 5 && p.phase < 7)) &&
+        (action != UPDATE || p.offers())
+}
+
+fn Settings.offers(p: Settings) -> bool {
+    (p.flags&CAN_UPDATE) != 0 && (p.phase == 3 || p.phase == 6 || p.phase == 7)
 }
 
 fn Settings.queue(mut p: Settings, action: u8, seq: u64) {
@@ -50,7 +60,7 @@ fn Settings.packet(p: Settings) -> [u8;16] {
 
 fn Settings.accept(mut p: Settings, b: [u8], desktop: bool) -> bool {
     if b.len != 16 || std.bytes.load_u32_le(b,0) != 0x3153584c || b[4] != 0 ||
-        b[5] >= 32 || ((b[5]&16) != 0 && !desktop) || (b[5]&6) == 4 || b[6] > 5 || b[7] > 1 { return false }
+        b[5] >= 64 || ((b[5]&16) != 0 && !desktop) || (b[5]&48) == 32 || (b[5]&6) == 4 || b[6] > 8 || b[7] > 1 { return false }
     let seq = std.bytes.load_u64_le(b,8)
     if seq <= p.seq { return false }
     p = Settings { seq,flags: b[5],phase: b[6],result: b[7] }

@@ -7,11 +7,13 @@ const SET_LOGIN: u8 = 2
 const SET_BACKGROUND: u8 = 4
 const SET_UPDATES: u8 = 8
 const SET_EDIT: u8 = 16
+const SET_INSTALL: u8 = 32      // only for a window that said it knows it
 
 pub struct Panel {
     priv last: Vec<u8> = Vec.new()
     priv count: u64 = 0
     priv waiting: bool = false
+    pub installs: bool = false   // this window can show and ask for installing
 }
 
 // The message to send, when something changed or an action finished.
@@ -29,9 +31,11 @@ fn Panel.message(mut p: Panel, flags: u8, updates: u8, failed: Option<bool>) -> 
 }
 
 // 1 connects at start or not, 2 starts at login or not, 3 with or without the
-// window, 4 looks for updates by itself, 5 looks now, 6 quits. It must quote
-// the last message exactly.
-fn Panel.action(p: Panel, b: [u8]) -> Option<u8> {
+// window, 4 looks for updates by itself, 5 looks now, 6 quits, 7 downloads the
+// update, installs it or starts it. It must quote the last message exactly.
+// An empty message says that the window knows 7.
+fn Panel.action(mut p: Panel, b: [u8]) -> Option<u8> {
+    if b.len == 16 && b[0..4] == std.bytes.of_str("LXS1") && b[4..] == [0u8; 12] { p.installs = true; return .None }
     if p.waiting || b.len != 16 || p.last.is_empty() { return .None }
     let quoted = b.to_vec()
     quoted[4] = 0
@@ -40,7 +44,8 @@ fn Panel.action(p: Panel, b: [u8]) -> Option<u8> {
     let allowed = match b[4] {
         1 | 2 | 4 | 6 => true,
         3 => (flags & SET_LOGIN) != 0,
-        5 => p.last[6] != 1 && p.last[6] != 5,
+        5 => p.last[6] != 1 && p.last[6] != 5 && p.last[6] < 7,
+        7 => (flags & SET_INSTALL) != 0 && (p.last[6] == 3 || p.last[6] == 6 || p.last[6] == 7),
         _ => false,
     }
     if allowed && (flags & SET_EDIT) != 0 { .Some(b[4]) } else { .None }

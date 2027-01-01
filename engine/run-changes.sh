@@ -16,9 +16,9 @@ for call in $(grep -o '^[a-z].*\blb_[a-z_]*(struct link_bus\|^struct link_bus \*
 done
 cc -std=gnu11 -D_GNU_SOURCE -O2 -fPIC -Wall -Wextra -Werror "${rename[@]}" -c fake_bus.c -o build/fake_bus.o
 # The same engine with the fake in place of link_bus.c.
-cp -- *.blood fake_bus.c usb.c meters.c instance.c tray.c fake_window.c shortcut.c "$work/engine/"
-sed -i 's/c_sources: \["watch.c", "usb.c", "meters.c", "instance.c", "tray.c", "window.c", "shortcut.c"\]/c_sources: ["fake_bus.c", "usb.c", "meters.c", "instance.c", "tray.c", "fake_window.c", "shortcut.c"]/' "$work/engine/package.blood"
-grep -q 'c_sources: \["fake_bus.c", "usb.c", "meters.c", "instance.c", "tray.c", "fake_window.c", "shortcut.c"\]' "$work/engine/package.blood"
+cp -- *.blood fake_bus.c usb.c meters.c instance.c tray.c fake_window.c shortcut.c update.c "$work/engine/"
+sed -i 's/c_sources: \["watch.c", "usb.c", "meters.c", "instance.c", "tray.c", "window.c", "shortcut.c", "update.c"\]/c_sources: ["fake_bus.c", "usb.c", "meters.c", "instance.c", "tray.c", "fake_window.c", "shortcut.c", "update.c"]/' "$work/engine/package.blood"
+grep -q 'c_sources: \["fake_bus.c", "usb.c", "meters.c", "instance.c", "tray.c", "fake_window.c", "shortcut.c", "update.c"\]' "$work/engine/package.blood"
 exec 9>"$HOME/.cache/blood-heavy.lock"
 flock 9
 (cd "$work/engine" && blood build engine.main --release -o "$PWD/../blood")

@@ -402,6 +402,7 @@ const MAP_FAILED: i32 = 4
 
 struct Reader {
     settings_fd: i32 = -1
+    greeted: bool = false
     last: u64
     closed: bool = false
     announced: bool = false
@@ -525,6 +526,7 @@ fn Reader.pump(mut r: Reader, mut s: State, now: u64) -> bool needs { MonitorHos
 fn Reader.sync_settings(mut r: Reader, mut s: State, now: u64) -> bool needs { MonitorHost } {
     if r.settings_fd < 0 { return false }
     let changed = false
+    if !r.greeted && s.map.trial.guarded { r.greeted = MonitorHost.settings_send(r.settings_fd,KNOWS_UPDATE.packet()) == 1 }
     // A newer snapshot cancels an unsent action. Never replay it.
     let b = [0u8;16]
     for _ in 0..8u64 {

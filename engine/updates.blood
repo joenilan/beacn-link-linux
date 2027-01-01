@@ -1,0 +1,577 @@
+namespace engine
+
+// Looks for a new LinX, and downloads and installs it when asked to. Nothing
+// is downloaded or installed without a click. Everything here is one small
+// step at a time, so the sound work never waits. Ported from
+// app-gpui/src/updates.rs.
+pub extern service UpdateHost {
+    fn fetch(@ptr url: [u8], @ptr path: [u8], @ptr validator: [u8], @ptr agent: [u8], limit: u64, seconds: u64) -> i32 = "lc_fetch"
+    fn poll(mut bytes: u64) -> i32 = "lc_poll"
+    fn result(mut status: i32) -> i32 = "lc_result"
+    fn etag(mut text: [u8]) -> i32 = "lc_etag"
+    fn location(mut text: [u8]) -> i32 = "lc_location"
+    fn take(at: u64, mut bytes: [u8]) -> u64 = "lc_take"
+    fn finish() = "lc_finish"
+    fn cancel() = "lc_cancel"
+    fn run(words: [u8], @ptr token: [u8], apart: i32) -> i32 = "lc_run"
+    fn ended() -> i32 = "lc_ended"
+    fn said(mut text: [u8]) -> i32 = "lc_said"
+    fn pid() -> u32 = "lc_pid"
+}
+
+// run.sh checks it against the desktop's.
+const LINX_VERSION: str = "0.2.0-beta.2"
+const FIRST_LOOK_MS: u64 = 15000
+const LOOK_AGAIN_MS: u64 = 21600000
+const LIST_SECONDS: u64 = 30
+const PACKAGE_SECONDS: u64 = 600
+const HASH_BYTES: u64 = 262144
+const HASH_MS: u64 = 8
+const LOOK_FOR_THEM: str = "linx-updates=1\nmode=notify\n"
+const LEAVE_THEM: str = "linx-updates=1\nmode=off\n"
+const DOWNLOAD_NAME: str = "update-"
+
+@derive(Copy, Eq)
+pub enum UpdatePhase { Idle, Checking, UpToDate, Available, Downloading, Ready, Installing, Installed, Failed }
+
+// What is under way right now.
+@derive(Copy, Eq)
+enum Errand { None, AskRpm, AskDpkg, List, Sums, Package, Hash, HashAgain, System, Unpack, Copy, Flush }
+
+// A file of the tarball and where it goes in ~/.local.
+struct Part {
+    from: str
+    to: str
+    mode: str
+}
+
+priv struct Hashing {
+    sum: std.crypto.Sha256
+    at: u64
+}
+
+pub struct Updates {
+    pub phase: UpdatePhase = .Idle
+    pub notify: bool = true
+    pub kind: Installed = .Other
+    pub latest: Option<Release> = .None
+    priv config: str
+    priv cache: str
+    priv home: str
+    priv doing: Errand = .None
+    priv wanted: bool = false            // asked to look while busy finding out how LinX was installed
+    priv next_look: Option<u64> = .None
+    priv url: str = ""
+    priv hops: u64 = 0
+    priv etag: str = ""
+    priv list: Vec<u8> = Vec.new()       // the last one, for "nothing changed"
+    priv dir: str = ""                   // private, holds the download
+    priv sum: str = ""
+    priv held: str = ""                  // the version in `dir`, once it was checked
+    priv hashing: Vec<Hashing> = Vec.new()
+    priv scratch: str = ""
+    priv parts: Vec<Part> = Vec.new()
+    priv copied: u64 = 0
+    priv announced: str = ""
+    priv notes: Vec<str> = Vec.new()
+    priv failed: bool = false
+}
+
+priv fn cache_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(d) { if d.starts_with("/") { return "${d}/linx" } }
+    if std.sys.Env.var("HOME") is .Some(h) { if h.starts_with("/") { return "${h}/.cache/linx" } }
+    ""
+}
+
+priv fn start_program(words: [str]) -> bool needs { UpdateHost } {
+    let b = Vec.new<u8>()
+    for w in words { b.push_str(w); b.push(0) }
+    UpdateHost.run(b,"\0",0) == 0
+}
+
+priv fn kind_at(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    .Some(std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None })
+}
+
+// Only LinX's own folders.
+priv fn drop_folder(path: str) -> bool needs { std.sys.Fs } {
+    if !split_path(path).1.starts_with(DOWNLOAD_NAME) { return false }
+    try { std.sys.Fs.remove_tree(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// What earlier runs left, unless they still run.
+priv fn drop_leftovers(cache: str, me: u32) needs { std.sys.Fs } {
+    for name in names_in(cache) {
+        if !name.starts_with(DOWNLOAD_NAME) { continue }
+        let owner = std.text.split(name,"-")[1].clone()
+        let path = "${cache}/${name}"
+        if kind_at(path) is .Some(s) { if s.kind != .Dir { continue } }
+        if owner != "${me}" && short_number(owner,10) && kind_at("/proc/${owner}").is_some() { continue }
+        let _ = drop_folder(path)
+    }
+}
+
+pub fn Updates.load(config: str, program: str, now: u64) -> Updates needs { UpdateHost, std.sys.Env, std.sys.Fs } {
+    let u = Updates { config: config.clone(),cache: cache_dir(),home: resolved(std.sys.Env.var("HOME") ?? "") ?? "" }
+    let mode = try { open_file(config,"updates")?.bytes() } catch { StoreError.Unsafe | StoreError.Changed | StoreError.Io { .. } => Option<Vec<u8>>.None }
+    if mode is .Some(b) { u.notify = b[0..b.len()] != std.bytes.of_str(LEAVE_THEM) }
+    if u.notify { u.next_look = .Some(now+FIRST_LOOK_MS) }
+    if !u.cache.is_empty() { drop_leftovers(u.cache,UpdateHost.pid()) }
+    if program == "/usr/bin/linx" { u.ask_owner(.AskRpm) }
+    else if u.home.starts_with("/") && program == "${u.home}/.local/bin/linx" { u.kind = .Home }
+    u
+}
+
+priv fn Updates.ask_owner(mut u: Updates, which: Errand) needs { UpdateHost } {
+    u.doing = which
+    if which == .AskRpm { if start_program(["/usr/bin/rpm","-qf","/usr/bin/linx"]) { return } }
+    u.doing = .AskDpkg
+    if !start_program(["/usr/bin/dpkg","-S","/usr/bin/linx"]) { u.doing = .None }
+}
+
+pub fn Updates.take_notes(mut u: Updates) -> Vec<str> { std.mem.take(mut u.notes) }
+
+// A download or an installation that went wrong, once.
+pub fn Updates.take_failure(mut u: Updates) -> bool { let f = u.failed; u.failed = false; f }
+
+pub fn Updates.can_install(u: Updates) -> bool {
+    if u.kind == .Other { return false }
+    if u.latest is .Some(r) { r.package.is_some() } else { false }
+}
+
+// For the window: 0 nothing yet, 1 looking, 2 up to date, 3 a new version, 4 failed,
+// 5 downloading, 6 downloaded, 7 installed, 8 installing. An older window knows 0 to 5.
+pub fn Updates.code(u: Updates, installs: bool) -> u8 {
+    match u.phase {
+        .Downloading => 5,
+        .Installing => if installs { 8 } else { 5 },
+        .Installed => if installs { 7 } else { 5 },
+        _ if u.doing != .None => 1,
+        .Checking => 1,
+        .UpToDate => 2,
+        .Available => 3,
+        .Ready => if installs { 6 } else { 3 },
+        .Failed => 4,
+        .Idle => 0,
+    }
+}
+
+pub fn Updates.set_notify(mut u: Updates, on: bool, now: u64) -> bool needs { std.sys.Fs } {
+    try { let store = open_file(u.config,"updates")?; store.replace(std.bytes.of_str(if on { LOOK_FOR_THEM } else { LEAVE_THEM }))? }
+    catch { StoreError.Unsafe | StoreError.Changed | StoreError.Io { .. } => return false }
+    u.notify = on
+    u.next_look = if on { .Some(now) } else { .None }
+    true
+}
+
+// ---------- looking ----------
+// 0 when it is under way.
+priv fn Updates.fetch(u: Updates, path: str, limit: u64, seconds: u64) -> i32 needs { UpdateHost } {
+    let validator = if u.doing == .List && !u.list.is_empty() { u.etag.clone() } else { "" }
+    UpdateHost.fetch("${u.url}\0","${path}\0","${validator}\0","LinX/${LINX_VERSION}\0",limit,seconds)
+}
+
+priv fn fetch_problem(code: i32) -> str {
+    match code {
+        1 => "The update service did not respond in time.",
+        3 => "The update response was too large.",
+        4 => "The update could not be saved to the cache folder.",
+        5 => "Updates need libcurl, which is not installed.",
+        _ => "Could not reach the update service.",
+    }
+}
+
+pub fn Updates.look(mut u: Updates, now: u64) needs { UpdateHost, std.sys.Fs } {
+    if u.doing == .AskRpm || u.doing == .AskDpkg { u.wanted = true; return }
+    if u.doing != .None || u.phase == .Downloading || u.phase == .Installing || u.phase == .Installed { return }
+    u.wanted = false
+    // A known update stays on screen while LinX looks again.
+    if u.phase != .Available && u.phase != .Ready { u.phase = .Checking }
+    if u.notify { u.next_look = .Some(now+LOOK_AGAIN_MS) }
+    u.url = RELEASES
+    u.hops = 0
+    u.doing = .List
+    let code = u.fetch("",MAX_LIST,LIST_SECONDS)
+    if code != 0 { u.looked(.Err(UpdateError { why: fetch_problem(code) })) }
+}
+
+priv fn Updates.looked(mut u: Updates, got: Result<Option<Release>,UpdateError>) needs { std.sys.Fs } {
+    u.doing = .None
+    match got {
+        .Ok(.Some(r)) => {
+            if u.held == r.version { u.phase = .Ready } else { u.discard(); u.phase = .Available }
+            if u.announced != r.version { u.announced = r.version.clone(); u.notes.push("LinX ${r.version} is available") }
+            u.latest = .Some(r.clone())
+        },
+        .Ok(.None) => {
+            if u.held.is_empty() { u.latest = .None; u.phase = .UpToDate } else { u.phase = .Ready }
+        },
+        // A failed look never hides a found update.
+        .Err(e) => {
+            u.notes.push(e.why.clone())
+            u.phase = if !u.held.is_empty() { .Ready } else if u.latest.is_some() { .Available } else { .Failed }
+        },
+    }
+}
+
+priv fn Updates.discard(mut u: Updates) needs { std.sys.Fs } {
+    if !u.dir.is_empty() { let _ = drop_folder(u.dir) }
+    u.dir = ""
+    u.held = ""
+}
+
+priv fn body_of() -> Vec<u8> needs { UpdateHost } {
+    let out = Vec.new<u8>()
+    let part: [u8; 4096] = [0u8; 4096]
+    while true {
+        let n = UpdateHost.take(out.len(),mut part)
+        if n == 0 { break }
+        for b in part[0..n] { out.push(b) }
+    }
+    out
+}
+
+priv fn header_text(n: i32, text: [u8]) -> str {
+    if n <= 0 { "" } else { std.text.from_utf8_lossy(text[0..n.to_u64()].to_vec()) }
+}
+
+priv fn Updates.read_list(mut u: Updates, status: i32) -> Option<Release> needs { UpdateHost } fails { UpdateError } {
+    if status == 304 {
+        if u.list.is_empty() { fail UpdateError { why: "The update service answered 304 without a cached list." } }
+        return newest_release(u.list,u.kind,LINX_VERSION)?
+    }
+    if status == 404 { return .None }
+    if status == 403 || status == 429 { fail UpdateError { why: "GitHub is limiting update checks right now; try again later." } }
+    if status != 200 { fail UpdateError { why: "The update service answered HTTP ${status}." } }
+    let body = body_of()
+    let got = newest_release(body,u.kind,LINX_VERSION)?
+    let text: [u8; 256] = [0u8; 256]
+    let etag = header_text(UpdateHost.etag(mut text),text)
+    u.etag = if safe_validator(etag) { etag } else { "" }
+    u.list = if u.etag.is_empty() { Vec.new<u8>() } else { body }
+    got
+}
+
+// ---------- downloading ----------
+priv fn Updates.package(u: Updates) -> Package { if u.latest is .Some(r) { r.package.clone() ?? Package { name: "",size: 0 } } else { Package { name: "",size: 0 } } }
+
+priv fn Updates.version(u: Updates) -> str { if u.latest is .Some(r) { r.version.clone() } else { "" } }
+
+priv fn Updates.give_up(mut u: Updates, why: str) needs { std.sys.Fs } {
+    u.discard()
+    u.doing = .None
+    u.hashing.clear()
+    u.phase = .Available
+    u.failed = true
+    u.notes.push(why.clone())
+}
+
+pub fn Updates.download(mut u: Updates) -> bool needs { UpdateHost, std.sys.Fs } {
+    if u.phase != .Available || u.doing != .None || !u.can_install() || u.cache.is_empty() { return false }
+    u.phase = .Downloading
+    u.url = download_url(u.version(),SUMS)
+    u.hops = 0
+    u.doing = .Sums
+    let code = u.fetch("",MAX_SUMS,LIST_SECONDS)
+    if code != 0 { u.give_up(fetch_problem(code)); return false }
+    true
+}
+
+priv fn new_folder(cache: str) -> Option<str> needs { UpdateHost, std.sys.Fs } {
+    let (_,seed) = std.sys.Fs.temp_seed("update")
+    let dir = "${cache}/${DOWNLOAD_NAME}${UpdateHost.pid()}-${seed}"
+    try { std.sys.Fs.make_dir_all(cache)?; std.sys.Fs.create_dir_mode(dir,0o700)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(dir)
+}
+
+priv fn Updates.file(u: Updates) -> str { "${u.dir}/${u.package().name}" }
+
+priv fn Updates.get_package(mut u: Updates) needs { UpdateHost, std.sys.Fs } {
+    u.doing = .Package
+    let code = u.fetch(u.file(),u.package().size,PACKAGE_SECONDS)
+    if code != 0 { u.give_up(fetch_problem(code)) }
+}
+
+// A fetch is over.
+priv fn Updates.fetched(mut u: Updates, now: u64) needs { UpdateHost, std.sys.Fs } {
+    let status = 0i32
+    let result = UpdateHost.result(mut status)
+    let errand = u.doing
+    UpdateHost.finish()
+    if result == 0 && (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+        let text: [u8; 2048] = [0u8; 2048]
+        let to = header_text(UpdateHost.location(mut text),text)
+        u.hops += 1
+        if u.hops > MAX_HOPS || !may_follow(to) {
+            let why = "The update service sent LinX somewhere else."
+            if errand == .List { u.looked(.Err(UpdateError { why: why })) } else { u.give_up(why) }
+            return
+        }
+        u.url = to
+        if errand == .Package { let _ = drop_temp(u.file()); u.get_package(); return }
+        let code = u.fetch("",if errand == .List { MAX_LIST } else { MAX_SUMS },LIST_SECONDS)
+        if code != 0 { if errand == .List { u.looked(.Err(UpdateError { why: fetch_problem(code) })) } else { u.give_up(fetch_problem(code)) } }
+        return
+    }
+    if errand == .List {
+        if result != 0 { u.looked(.Err(UpdateError { why: fetch_problem(result) })); return }
+        let got = u.read_list(status) catch { UpdateError { why } => { u.looked(.Err(UpdateError { why: why })); return } }
+        u.looked(.Ok(got))
+        return
+    }
+    if errand == .Sums {
+        if result != 0 { u.give_up(fetch_problem(result)); return }
+        if status != 200 { u.give_up("The package checksums are not published for this release."); return }
+        let listed = try { checksum_in(std.text.from_utf8(body_of())?,u.package().name) } catch { std.Malformed { .. } => Option<str>.None }
+        let .Some(sum) = listed else { u.give_up("The package has no valid published SHA-256."); return }
+        u.sum = sum
+        drop_leftovers(u.cache,UpdateHost.pid())
+        let .Some(dir) = new_folder(u.cache) else { u.give_up(fetch_problem(4)); return }
+        u.dir = dir
+        u.url = download_url(u.version(),u.package().name)
+        u.hops = 0
+        u.get_package()
+        return
+    }
+    let got = 0u64
+    let _ = UpdateHost.poll(mut got)
+    let size = u.package().size
+    if status == 404 { u.give_up("The package for this release is not published."); return }
+    if status != 0 && status != 200 { u.give_up("The download failed (HTTP ${status})."); return }
+    if result == 3 { u.give_up("The download was larger than the published size and was discarded."); return }
+    if result == 4 { u.give_up("The update could not be written to disk."); return }
+    if result != 0 { u.give_up("The download was interrupted or timed out."); return }
+    if got != size { u.give_up("The download was incomplete (${got} of ${size} bytes)."); return }
+    u.start_hash(.Hash)
+}
+
+// ---------- checking ----------
+priv fn Updates.start_hash(mut u: Updates, which: Errand) {
+    u.hashing.clear()
+    u.hashing.push(Hashing { sum: std.crypto.Sha256.new(),at: 0 })
+    u.doing = which
+}
+
+// It was only read, so nothing can be lost.
+priv fn let_go(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+// True at the end of the file.
+priv fn Updates.hash_some(mut u: Updates) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let until = now_ms()+HASH_MS
+    let fd = std.sys.Fs.open(u.file(),.ReadNonBlockNoFollow)?
+    defer let_go(move fd)
+    while true {
+        let part = std.bytes.Bytes.new()
+        let n = std.sys.Fs.read_at(fd,u.hashing[0].at,HASH_BYTES,mut part)?
+        if n == 0 { return true }
+        u.hashing[0].sum.update(part.view_of())
+        u.hashing[0].at += n
+        if u.hashing[0].at > u.package().size { return true }
+        if now_ms() >= until { return false }
+    }
+    true
+}
+
+priv fn Updates.hashed(mut u: Updates) needs { UpdateHost, std.sys.Fs, std.sys.Clock } {
+    let again = u.doing == .HashAgain
+    let bad = if again { "The downloaded update changed after verification and was not installed. Download it again." }
+        else { "The download did not match the published SHA-256 and was discarded." }
+    let over = u.hash_some() catch { std.sys.IoError { .. } => { u.give_up(bad); return } }
+    if !over { return }
+    let sum: [u8; 32] = [0u8; 32]
+    for h in mut u.hashing { sum = h.sum.finish() }
+    let right = u.hashing[0].at == u.package().size && hex(sum) == u.sum
+    u.hashing.clear()
+    if !right { u.give_up(bad); return }
+    if again { u.install_checked(); return }
+    u.held = u.version()
+    u.doing = .None
+    u.phase = .Ready
+    u.notes.push("LinX ${u.held} is downloaded and matches its checksum")
+}
+
+// ---------- installing ----------
+pub fn Updates.install(mut u: Updates) -> bool {
+    if u.phase != .Ready || u.doing != .None || u.kind == .Other || u.held.is_empty() { return false }
+    u.phase = .Installing
+    u.start_hash(.HashAgain)
+    true
+}
+
+priv fn Updates.install_checked(mut u: Updates) needs { UpdateHost, std.sys.Fs } {
+    if u.kind == .Home {
+        let .Some(dir) = new_folder(u.cache) else { u.not_installed(fetch_problem(4)); return }
+        u.scratch = dir
+        u.doing = .Unpack
+        if !start_program(["/usr/bin/tar","-xzf",u.file(),"-C",u.scratch.clone(),"--no-same-owner","--no-same-permissions"]) {
+            u.not_installed("Could not start tar to unpack the update.")
+        }
+        return
+    }
+    u.doing = .System
+    let installer = if u.kind == .Rpm { "/usr/bin/dnf" } else { "/usr/bin/apt-get" }
+    if !start_program(["/usr/bin/pkexec",installer,"install","-y",u.file()]) { u.not_installed("Could not start the system installer (pkexec).") }
+}
+
+// The checked download is kept for another try.
+priv fn Updates.not_installed(mut u: Updates, why: str) needs { std.sys.Fs } {
+    u.clean_up()
+    u.doing = .None
+    u.phase = .Ready
+    u.failed = true
+    u.notes.push(why.clone())
+}
+
+priv fn Updates.clean_up(mut u: Updates) needs { std.sys.Fs } {
+    u.parts.clear()              // never those of another archive
+    if !u.scratch.is_empty() { let _ = drop_folder(u.scratch) }
+    u.scratch = ""
+}
+
+priv fn Updates.installed(mut u: Updates) needs { std.sys.Fs } {
+    u.clean_up()
+    u.notes.push("LinX ${u.held} is installed")
+    u.discard()
+    u.doing = .None
+    u.phase = .Installed
+}
+
+// A plain file below `root`, reached through plain folders only.
+priv fn plain_file(root: str, path: str, most: u64) -> bool needs { std.sys.Fs } {
+    let at = root.clone()
+    let names = std.text.split(path,"/")
+    for i in 0..names.len() {
+        at = "${at}/${names[i]}"
+        let .Some(s) = kind_at(at) else { return false }
+        let last = i+1 == names.len()
+        if s.kind != (if last { std.sys.FileKind.File } else { std.sys.FileKind.Dir }) || (last && s.len > most) { return false }
+    }
+    true
+}
+
+// Nothing else in the archive is used. LinX itself goes last, and the window's
+// files go beside it when the archive has them.
+priv fn Updates.unpacked(mut u: Updates) needs { UpdateHost, std.sys.Fs } {
+    let small = 1048576u64
+    let top = "${u.scratch}/linx-${u.held}-x86_64-linux"
+    let files = [
+        ("usr/share/icons/hicolor/scalable/apps/io.github.linx.svg","share/icons/hicolor/scalable/apps/io.github.linx.svg","644",small,true),
+        ("usr/share/applications/io.github.linx.desktop","share/applications/io.github.linx.desktop","644",small,true),
+        ("usr/bin/libwgpu_native.so","bin/libwgpu_native.so","644",MAX_PACKAGE,false),
+        ("usr/bin/linx-console","bin/linx-console","755",MAX_PACKAGE,false),
+        ("usr/bin/linx","bin/linx","755",MAX_PACKAGE,true)]
+    u.copied = 0
+    for (from,to,mode,most,needed) in move files {
+        if !needed && kind_at("${top}/${from}").is_none() { continue }
+        if !plain_file(u.scratch,"linx-${u.held}-x86_64-linux/${from}",most) { u.not_installed("The update archive is missing ${from}."); return }
+        u.parts.push(Part { from: "${top}/${from}",to: "${u.home}/.local/${to}",mode: mode })
+    }
+    u.copy_next()
+}
+
+priv fn beside(to: str, me: u32) -> str {
+    let (dir,leaf) = split_path(to)
+    "${dir}/.linx-update-${me}-${leaf}"
+}
+
+// Each next to where it belongs, then all onto the disk, then into place.
+priv fn Updates.copy_next(mut u: Updates) needs { UpdateHost, std.sys.Fs } {
+    let me = UpdateHost.pid()
+    if u.copied < u.parts.len() {
+        let p = u.parts[u.copied].clone()
+        u.doing = .Copy
+        let to = beside(p.to,me)
+        let _ = drop_temp(to)
+        if !start_program(["/usr/bin/install","-D","-m",p.mode.clone(),"--",p.from.clone(),to]) { u.drop_copies(); u.not_installed("Could not install ${p.to}.") }
+        return
+    }
+    u.doing = .Flush
+    let words = ["/usr/bin/sync","--"].to_vec()
+    for p in u.parts { words.push(beside(p.to,me)) }
+    if !start_program(words) { u.drop_copies(); u.not_installed("The update could not be written to disk.") }
+}
+
+priv fn Updates.drop_copies(mut u: Updates) needs { UpdateHost, std.sys.Fs } {
+    for p in std.mem.take(mut u.parts) { let _ = drop_temp(beside(p.to,UpdateHost.pid())) }
+}
+
+priv fn Updates.put_in_place(mut u: Updates) needs { UpdateHost, std.sys.Fs } {
+    let wrong: Option<str> = .None
+    for p in u.parts {
+        std.sys.Fs.rename(beside(p.to,UpdateHost.pid()),p.to) catch { std.sys.IoError { .. } => { wrong = .Some(p.to.clone()) } }
+        if wrong.is_some() { break }
+    }
+    u.drop_copies()
+    if wrong is .Some(to) { u.not_installed("Could not install ${to}."); return }
+    u.installed()
+}
+
+// The last thing the installer complained about.
+priv fn complaint() -> str needs { UpdateHost } {
+    let text: [u8; 4096] = [0u8; 4096]
+    let n = UpdateHost.said(mut text)
+    let last: str = ""
+    for line in std.text.lines(std.text.from_utf8_lossy(text[0..n.to_u64()].to_vec())) {
+        let plain: str = ""
+        for c in line.chars() { if c >= 0x20 && c != 0x7f { plain.push_char(c) } }
+        if !trimmed(plain).is_empty() { last = trimmed(plain) }
+    }
+    last
+}
+
+priv fn Updates.program_ended(mut u: Updates, code: i32) needs { UpdateHost, std.sys.Fs } {
+    let said = complaint()
+    match u.doing {
+        .AskRpm => if code == 0 { u.kind = .Rpm; u.doing = .None } else { u.ask_owner(.AskDpkg) },
+        .AskDpkg => { if code == 0 { u.kind = .Deb }; u.doing = .None },
+        .System => {
+            if code == 0 { u.installed() }
+            else if code == 126 || code == 127 { u.not_installed("Authentication was cancelled.") }
+            else { u.not_installed("The installer failed (${code}): ${said}") }
+        },
+        .Unpack => if code == 0 { u.unpacked() } else { u.not_installed("The update archive could not be unpacked.") },
+        .Copy => {
+            if code != 0 { u.drop_copies(); u.not_installed("Could not install the update: ${said}"); return }
+            u.copied += 1
+            u.copy_next()
+        },
+        .Flush => if code == 0 { u.put_in_place() } else { u.drop_copies(); u.not_installed("The update could not be written to disk.") },
+        _ => (),
+    }
+}
+
+// The installed LinX, once this one is gone.
+pub fn Updates.start_again(u: Updates) -> bool needs { UpdateHost } {
+    if u.phase != .Installed { return false }
+    let exe = if u.kind == .Home { "${u.home}/.local/bin/linx" } else { "/usr/bin/linx" }
+    let words = Vec.new<u8>()
+    for w in ["/bin/sh","-c","while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; shift; exec \"$@\"","sh","${UpdateHost.pid()}",exe,"--studio"] {
+        words.push_str(w)
+        words.push(0)
+    }
+    UpdateHost.run(words,"\0",1) == 0
+}
+
+// ---------- the clock ----------
+pub fn Updates.step(mut u: Updates, now: u64) needs { UpdateHost, std.sys.Fs, std.sys.Clock } {
+    match u.doing {
+        .None => {
+            if u.wanted { u.look(now) }
+            if u.next_look is .Some(due) { if now >= due { u.next_look = .Some(now+LOOK_AGAIN_MS); u.look(now) } }
+        },
+        .List | .Sums | .Package => { let n = 0u64; if UpdateHost.poll(mut n) == 1 { u.fetched(now) } },
+        .Hash | .HashAgain => u.hashed(),
+        _ => { let code = UpdateHost.ended(); if code >= 0 { u.program_ended(code) } },
+    }
+}
+
+// An installer that already runs is left to finish, with its package.
+pub fn Updates.close(mut u: Updates) needs { UpdateHost, std.sys.Fs } {
+    UpdateHost.cancel()
+    if u.doing == .System { return }
+    if u.doing == .Copy || u.doing == .Flush { u.drop_copies() }
+    u.clean_up()
+    u.discard()
+}

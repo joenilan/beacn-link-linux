@@ -14,6 +14,7 @@ const LINX_SHOWN: str = "BEACN Studio (LinX)"
 
 priv struct Running {
     memory: Memory
+    updates: Updates
     host: Vec<Host> = Vec.new()  // one while linked, else none
     wanted: bool = true
     tick_at: u64 = 0
@@ -146,26 +147,36 @@ priv fn Running.set_login(mut r: Running, on: bool, background: bool) -> bool ne
 }
 
 // True to quit.
-priv fn Running.settings(mut r: Running) -> bool needs { WindowHost, std.sys.Fs } {
+priv fn Running.settings(mut r: Running, now: u64) -> bool needs { WindowHost, UpdateHost, std.sys.Stdio, std.sys.Fs } {
     let failed: Option<bool> = .None
     if r.window[0].settings_action() is .Some(action) {
         if action == 6 { return true }
         let ok = if action == 1 { let on = !r.memory.connect; r.memory.set_connect(on) }
             else if action == 2 { let on = !r.login; let background = r.background; r.set_login(on,background) }
             else if action == 3 { let background = !r.background; r.set_login(true,background) }
-            else { false }           // updates are still the Rust LinX's
+            else if action == 4 { let on = !r.updates.notify; r.updates.set_notify(on,now) }
+            else if action == 5 { r.updates.look(now); true }
+            else if r.updates.phase == .Installed {
+                if r.updates.start_again() { return true }
+                log("LinX could not be restarted")
+                false
+            }
+            else { r.updates.install() || r.updates.download() }
         failed = .Some(!ok)
     }
+    if r.updates.take_failure() { failed = .Some(true) }
+    let installs = r.window[0].installs()
     let flags = SET_EDIT | (if r.memory.connect { SET_CONNECT } else { 0 }) | (if r.login { SET_LOGIN } else { 0 })
-        | (if r.login && r.background { SET_BACKGROUND } else { 0 })
-    r.window[0].settings(flags,0,failed)
+        | (if r.login && r.background { SET_BACKGROUND } else { 0 }) | (if r.updates.notify { SET_UPDATES } else { 0 })
+        | (if installs && r.updates.can_install() { SET_INSTALL } else { 0 })
+    r.window[0].settings(flags,r.updates.code(installs),failed)
     r.window[0].appearance(mut r.memory)
     false
 }
 
 // One look after the window. True to quit.
 priv fn Running.tend(mut r: Running, shared: std.sync.Mutex<Shared>, now: u64) -> bool
-        needs { std.sys.Stdio, BusHost, MeterHost, WindowHost, std.sys.Fs, std.sys.Clock } {
+        needs { std.sys.Stdio, BusHost, MeterHost, WindowHost, UpdateHost, std.sys.Fs, std.sys.Clock } {
     if r.window.is_empty() { return false }
     if r.window[0].ended(now) is .Some(why) {
         log(why)
@@ -190,7 +201,7 @@ priv fn Running.tend(mut r: Running, shared: std.sync.Mutex<Shared>, now: u64) -
     let readings = [Option<Reading>.None; 8]
     if !r.host.is_empty() { for n in 0u32..METERS { readings[n.to_u64()] = r.host[0].link.meter(n) } }
     if r.window[0].exchange(r.view,r.memory.hidden,readings,now,changed) is .Some(packet) { r.request(shared,packet,now) }
-    r.settings()
+    r.settings(now)
 }
 
 priv fn Running.look(r: Running) -> TrayView {
@@ -271,7 +282,7 @@ priv fn Running.pause_ms(r: Running, since: u64) -> u64 needs { std.sys.Clock } 
 }
 
 priv fn Running.loop(mut r: Running, shared: std.sync.Mutex<Shared>, mut instance: Instance, mut trays: Vec<Tray>, mut key: Shortcut, first: Request, stop: std.sys.SignalWatcher)
-        needs { std.sys.Stdio, BusHost, MeterHost, InstanceHost, TrayHost, WindowHost, ShortcutHost, std.sys.Signals, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+        needs { std.sys.Stdio, BusHost, MeterHost, InstanceHost, TrayHost, WindowHost, UpdateHost, ShortcutHost, std.sys.Signals, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let opening = true
     while std.sys.Signals.try_recv(stop)?.is_none() {
         let now = now_ms()
@@ -283,6 +294,8 @@ priv fn Running.loop(mut r: Running, shared: std.sync.Mutex<Shared>, mut instanc
         for n in key.take_notes() { log(n) }
         // Two presses between two looks cancel each other.
         if key.presses() % 2 == 1 { r.toggle_map(.None,now) }
+        r.updates.step(now)
+        for n in r.updates.take_notes() { log(n) }
         if r.tend(shared,now) { return }
         for n in r.memory.take_notes() { log(n) }
         for t in mut trays {
@@ -313,7 +326,7 @@ priv fn find_console(program: str) -> Option<str> needs { std.sys.Env, std.sys.F
 }
 
 priv fn run_linx(request: Request) -> u8
-        needs { std.sys.Env, std.sys.Stdio, BusHost, MeterHost, UsbHost, InstanceHost, TrayHost, WindowHost, ShortcutHost, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+        needs { std.sys.Env, std.sys.Stdio, BusHost, MeterHost, UsbHost, InstanceHost, TrayHost, WindowHost, UpdateHost, ShortcutHost, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
     let .Some(config) = config_dir() else { log("No user configuration directory."); return 1 }
     if !runtime.starts_with("/") { log("XDG_RUNTIME_DIR is not set."); return 1 }
@@ -338,7 +351,7 @@ priv fn run_linx(request: Request) -> u8
     let program = resolved("/proc/self/exe") ?? ""
     let entry = resolved(autostart_path(config)) ?? autostart_path(config)
     let login = read_login(entry) ?? ""
-    let r = Running { memory: memory,wanted: wanted,program: program,console: find_console(program),entry: entry,
+    let r = Running { memory: memory,updates: Updates.load(config,program,now_ms()),wanted: wanted,program: program,console: find_console(program),entry: entry,
         login: starts_at_login(login),background: starts_headless(login) }
     let trays: Vec<Tray> = Vec.new()
     if Tray.open() is .Some(t) { trays.push(t) } else { log("no tray") }
@@ -352,6 +365,7 @@ priv fn run_linx(request: Request) -> u8
         r.close(shared)
         usb.cancel()
     }
+    r.updates.close()
     let _ = shared.into_inner()
     for t in move trays { t.close() }
     key.close()

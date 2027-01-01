@@ -45,6 +45,27 @@ test "settings only echo enabled current actions from a guarded desktop" {
     assert s.settings.action == LOGIN_HIDDEN
 }
 
+test "one button downloads, installs and restarts, only for a copy that can be updated" {
+    let s = State {}
+    s.wait_for_view()
+    s.map.trial.guarded = true
+    s.map.monitor.desktop = true
+    s.apply(.MixerOptions)
+    for phase in 0u8..=8 {
+        for flags in [16u8,48] {
+            let seq = s.settings.seq+1
+            assert s.settings.accept(Settings { seq,flags,phase }.packet(),true)
+            s.apply(.Setting(UPDATE,seq))
+            let offered = flags == 48 && (phase == 3 || phase == 6 || phase == 7)
+            assert (s.settings.action == UPDATE) == offered
+        }
+    }
+    let last = s.settings.seq
+    assert !s.settings.accept(Settings { seq: last+1,flags: 16,phase: 9 }.packet(),true)
+    assert !s.settings.accept(Settings { seq: last+1,flags: 32,phase: 3 }.packet(),true)
+    assert KNOWS_UPDATE.packet()[4..] == [0u8; 12]
+}
+
 test "settings reject truncated, reserved and inconsistent snapshots" {
     let p = Settings {}
     let b = Settings { seq: 1 }.packet()

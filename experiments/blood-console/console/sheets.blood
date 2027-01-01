@@ -156,11 +156,14 @@ priv fn settings_panel(s: State, mut v: ui.View<Msg>, p: plasma.Palette) {
                     2 => "LinX ${DESKTOP_VERSION} is up to date."
                     3 => "New version available."
                     4 => "Update check failed."
-                    5 => "Update in progress."
+                    5 => if (s.settings.flags&CAN_UPDATE) != 0 { "Downloading…" } else { "Update in progress." }
+                    6 => "Ready to install."
+                    7 => "Installed. Restart to use it."
+                    8 => "Installing…"
                     _ => "LinX ${DESKTOP_VERSION}"
                 }
                 let color = if phase == 4 { 0xe58a8au32 } else if phase == 2 { if s.light { 0x2e8b57u32 } else { 0x61d889u32 } }
-                    else if phase == 3 || phase == 5 { port_ink(4,s.light,s.map.accent) } else { p.muted }
+                    else if phase == 3 || phase >= 5 { port_ink(4,s.light,s.map.accent) } else { p.muted }
                 let dot = v.style(ui.Style { radius: 3.5,bg: .Some(plasma.ink(color)) })
                 v.row("check",ui.Box { h: .Fill,align: .Center,gap: 7.0 }) { mut v =>
                     v.rect("dot",ui.Box { w: .Fixed(7.0),h: .Fixed(7.0),style: dot })
@@ -170,8 +173,11 @@ priv fn settings_panel(s: State, mut v: ui.View<Msg>, p: plasma.Palette) {
                         v.describe_live_polite()
                     }
                     let check = v.style(ui.Style { font: ui.Font.aligned(14.0,ui.FACE_REGULAR,.Center),color: .Some(plasma.ink(accent)),..plain })
-                    v.button_box("now",if phase == 1 { "Checking…" } else { "Check now" },.Fixed(84.0),.Fixed(30.0),check,.Setting(CHECK_NOW,s.settings.seq))
-                    if !s.settings.enabled(CHECK_NOW) { v.describe(ui.DISABLED,"") }
+                    let action = if s.settings.offers() { UPDATE } else { CHECK_NOW }
+                    let label = if action == UPDATE { if phase == 3 { "Download" } else if phase == 6 { "Install" } else { "Restart" } }
+                        else if phase == 1 { "Checking…" } else if phase == 5 || phase == 8 { "Please wait" } else { "Check now" }
+                    v.button_box("now",label,.Fixed(84.0),.Fixed(30.0),check,.Setting(action,s.settings.seq))
+                    if !s.settings.enabled(action) { v.describe(ui.DISABLED,"") }
                 }
                 plasma.rule(mut v,"rule",p)
                 setting_row(s,mut v,p,AUTO_CHECK,"Check automatically","Look for new releases every six hours.")

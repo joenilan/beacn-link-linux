@@ -22,10 +22,12 @@ local usb=() check="../app-core/target/release/examples/$1"
 [[ $1 != engine_host && $1 == engine_* ]] || usb=(--tmpfs /fake --ro-bind "$PWD/build/fake_usb.so" /fake/lib/libusb-1.0.so.0
     --dev-bind /dev/null /dev/bus/usb/001/007 --dev-bind /dev/null /dev/bus/usb/001/008
     --ro-bind "$PWD/../fixtures/usb-handshake.synthetic.hex" /descriptors)
-[[ $1 == engine_* ]] || usb+=(--ro-bind app_tools.py /app_tools.py --ro-bind fake_console.py /console)
+[[ $1 == engine_* ]] || usb+=(--ro-bind app_tools.py /app_tools.py --ro-bind window_tools.py /window_tools.py --ro-bind fake_console.py /console)
 [[ $1 != app || ! -x $rust ]] || usb+=(--ro-bind "$(realpath -e "$rust")" /rust)
 [[ $1 != look ]] || usb+=(--ro-bind "$(realpath -e "$window")" /window --dir /var/lib/xkb
     --ro-bind /etc/fonts /etc/fonts)
+[[ $1 != update ]] || usb+=(--uid 0 --gid 0 --cap-add CAP_NET_BIND_SERVICE --cap-add CAP_NET_ADMIN)
+[[ "$*" != "update system"* ]] || usb+=(--overlay-src /usr --overlay-src "$PWD/build/system" --ro-overlay /usr)
 shift
 bwrap --unshare-all --die-with-parent --new-session --clearenv \
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib64 /lib64 --symlink usr/lib /lib \
@@ -74,10 +76,23 @@ PW
 dbus-run-session --config-file=/tmp/bus.conf -- timeout 55 /check "$@"
 PRIVATE
 }
+# A system where LinX came from a package, with a pretend installer.
+mkdir -p build/system/bin
+cp "$engine" build/system/bin/linx
+printf '#!/bin/sh\n[ "$*" = "-qf /usr/bin/linx" ]\n' >build/system/bin/rpm
+cat >build/system/bin/pkexec <<'PKEXEC'
+#!/usr/bin/python3 -I
+import json, sys
+open("/tmp/installer", "a").write(json.dumps(sys.argv[1:]) + "\n")
+code, text = open("/tmp/installer-says").read().split("\n", 1)
+sys.stderr.write(text); sys.exit(int(code))
+PKEXEC
+chmod 755 build/system/bin/*
+version=$(sed -n 's/^const LINX_VERSION: str = "\(.*\)"$/\1/p' updates.blood)
 pids=() failed=0
 apps="rust blood"
 [[ -x $rust ]] || { apps=blood; echo "No Rust LinX at $rust: the tray is checked without it"; }
-jobs=("engine_live" "engine_host rust" "engine_host blood" "app $apps" window engine_watch)
+jobs=("engine_live" "engine_host rust" "engine_host blood" "app $apps" window "update home $version" "update system $version" engine_watch)
 [[ ! -x $window/linx-console ]] || ! command -v kwin_wayland >/dev/null || jobs+=(look)
 [[ -z ${LINX_GRAPH_JOB:-} ]] || jobs=("$LINX_GRAPH_JOB")
 for job in "${jobs[@]}"; do

@@ -352,6 +352,8 @@ pub fn Window.settings_action(mut w: Window) -> Option<u8> needs { WindowHost } 
     w.panel.action(b[0..16])
 }
 
+pub fn Window.installs(w: Window) -> bool { w.panel.installs }
+
 // A burst of edits is saved once.
 pub fn Window.appearance(mut w: Window, mut m: Memory) needs { WindowHost, std.sys.Fs } {
     let s = m.style

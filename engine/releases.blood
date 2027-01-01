@@ -1,0 +1,211 @@
+namespace engine
+
+// Which LinX release to offer, and where its package may come from. Nothing
+// the release list says is trusted further than its version, file name and
+// size. Ported from app-gpui/src/updates.rs.
+const RELEASES: str = "https://api.github.com/repos/joenilan/beacn-link-linux/releases?per_page=20"
+const DOWNLOADS: str = "https://github.com/joenilan/beacn-link-linux/releases/download"
+const SUMS: str = "SHA256SUMS"
+const MAX_HOPS: u64 = 5
+const MAX_LIST: u64 = 1048576
+const MAX_SUMS: u64 = 65536
+const MAX_PACKAGE: u64 = 268435456
+const MAX_TAG: u64 = 128
+
+// How this copy was installed, which decides the package and the installer.
+@derive(Copy, Eq)
+pub enum Installed { Rpm, Deb, Home, Other }      // Home: install.sh, in ~/.local. Other never installs.
+
+@derive(Eq)
+pub struct Package {
+    pub name: str
+    pub size: u64
+}
+
+@derive(Eq)
+pub struct Release {
+    pub version: str
+    pub package: Option<Package> = .None
+}
+
+pub struct UpdateError { pub why: str }
+
+// ---------- versions ----------
+struct Version {
+    core: [u64; 3]
+    pre: Vec<str> = Vec.new()
+}
+
+priv fn all_digits(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if b < '0' || b > '9' { return false } }
+    !s.is_empty()
+}
+
+priv fn leading_zero(s: str) -> bool { s.len() > 1 && s.starts_with("0") }
+
+priv fn identifiers(text: str, strict: bool) -> Option<Vec<str>> {
+    let out = std.text.split(text,".")
+    for part in out {
+        if part.is_empty() || (strict && all_digits(part) && leading_zero(part)) { return .None }
+        for b in std.bytes.of_str(part) {
+            if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '-') { return .None }
+        }
+    }
+    .Some(out)
+}
+
+// What comes before and after the first `mark`.
+priv fn cut(text: str, mark: str) -> (str, Option<str>) {
+    let at = std.text.find(text,mark) catch { NotFound => return (text.clone(),.None) }
+    (text[0..at].clone(),.Some(text[at+mark.len()..].clone()))
+}
+
+// Strict semantic versions only.
+fn version_of(text: str) -> Option<Version> {
+    let (rest,build) = cut(text,"+")
+    if build is .Some(b) { if identifiers(b,false).is_none() { return .None } }
+    let (numbers,pre) = cut(rest,"-")
+    let parts = std.text.split(numbers,".")
+    if parts.len() != 3 { return .None }
+    let v = Version { core: [0u64; 3] }
+    for i in 0u64..3 {
+        if !all_digits(parts[i]) || leading_zero(parts[i]) { return .None }
+        v.core[i] = std.text.parse_u64(parts[i]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    }
+    if pre is .Some(p) { if identifiers(p,true) is .Some(ids) { v.pre = ids } else { return .None } }
+    .Some(v)
+}
+
+priv fn text_after(a: str, b: str) -> bool {
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    let n = if x.len() < y.len() { x.len() } else { y.len() }
+    for i in 0..n { if x[i] != y[i] { return x[i] > y[i] } }
+    x.len() > y.len()
+}
+
+// A finished version is newer than its own betas. Build details don't count.
+fn Version.newer(a: Version, b: Version) -> bool {
+    for i in 0u64..3 { if a.core[i] != b.core[i] { return a.core[i] > b.core[i] } }
+    if a.pre.is_empty() || b.pre.is_empty() { return a.pre.is_empty() && !b.pre.is_empty() }
+    for i in 0..a.pre.len() {
+        if i >= b.pre.len() { return true }
+        let x = a.pre[i]
+        let y = b.pre[i]
+        if x == y { continue }
+        let (p,q) = (all_digits(x),all_digits(y))
+        if p != q { return q }
+        return if p && x.len() != y.len() { x.len() > y.len() } else { text_after(x,y) }
+    }
+    false
+}
+
+// ---------- packages ----------
+priv fn short_number(s: str, most: u64) -> bool { all_digits(s) && s.len() <= most }
+
+// What lies between `from` and `to`, when there is anything.
+priv fn between(name: str, from: str, to: str) -> Option<str> {
+    if name.len() <= from.len()+to.len() || !name.starts_with(from) || !name.ends_with(to) { return .None }
+    .Some(name[from.len()..name.len()-to.len()].clone())
+}
+
+fn is_package(kind: Installed, version: str, name: str) -> bool {
+    match kind {
+        .Rpm => {
+            let .Some(middle) = between(name,"linx-${version}-",".x86_64.rpm") else { return false }
+            let (release,fedora) = cut(middle,".fc")
+            short_number(release,4) && short_number(fedora ?? "",3)
+        },
+        .Deb => short_number(between(name,"linx_${version}-","_amd64.deb") ?? "",4),
+        .Home => name == "linx-${version}-x86_64-linux.tar.gz",
+        .Other => false,
+    }
+}
+
+priv fn string_in(v: std.json.Value, key: str) -> Option<str> {
+    let got = v.get(key) catch { NotFound => return .None }
+    if got is .Str { value } { .Some(value.clone()) } else { .None }
+}
+
+priv fn size_in(v: std.json.Value) -> Option<u64> {
+    let got = v.get("size") catch { NotFound => return .None }
+    let .Number { value } = got else { return .None }
+    if !all_digits(value.text) { return .None }
+    .Some(std.text.parse_u64(value.text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None })
+}
+
+// Only when its checksum is published beside it.
+priv fn package_in(release: std.json.Value, kind: Installed, version: str) -> Option<Package> {
+    let assets = release.get("assets") catch { NotFound => return .None }
+    let .List { items } = assets else { return .None }
+    let found: Option<Package> = .None
+    let sums = false
+    for i in 0..items.len() {
+        let .Some(name) = string_in(items.get(i),"name") else { continue }
+        let .Some(size) = size_in(items.get(i)) else { continue }
+        if name == SUMS { sums = true }
+        if found.is_none() && size > 0 && size <= MAX_PACKAGE && is_package(kind,version,name) { found = .Some(Package { name: name,size: size }) }
+    }
+    if sums { found } else { .None }
+}
+
+priv fn is_published(release: std.json.Value) -> bool {
+    let draft = release.get("draft") catch { NotFound => return false }
+    if draft is .Bool { value } { !value } else { false }
+}
+
+// The newest published release, when it is newer than `current`. Betas count.
+pub fn newest_release(list: [u8], kind: Installed, current: str) -> Option<Release> fails { UpdateError } {
+    let .Some(now) = version_of(current) else { fail UpdateError { why: "This build has an invalid version string." } }
+    let all = std.json.decode_value_bytes(list,64) catch { std.json.Bad { .. } => fail UpdateError { why: "The update response could not be read." } }
+    let .List { items } = all else { fail UpdateError { why: "The update response was not a release list." } }
+    let best = now
+    let at: Option<u64> = .None
+    let name: str = ""
+    for i in 0..items.len() {
+        if !is_published(items.get(i)) { continue }
+        let .Some(tag) = string_in(items.get(i),"tag_name") else { continue }
+        if !tag.starts_with("v") || tag.len() > MAX_TAG+1 { continue }
+        let .Some(v) = version_of(tag[1..]) else { continue }
+        if v.newer(best) { best = v; at = .Some(i); name = tag[1..].clone() }
+    }
+    let .Some(i) = at else { return .None }
+    .Some(Release { version: name,package: package_in(items.get(i),kind,name) })
+}
+
+// The published SHA-256 of `name`. Lines that disagree count as none.
+pub fn checksum_in(text: str, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for line in std.text.lines(text) {
+        let (sum,file) = cut(line,"  ")
+        if file != .Some(name.clone()) { continue }
+        if sum.len() != 64 { return .None }
+        for b in std.bytes.of_str(sum) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return .None } }
+        if found is .Some(other) { if other != sum { return .None } }
+        found = .Some(sum)
+    }
+    found
+}
+
+// ---------- addresses ----------
+// Built here, so the list can't send LinX anywhere.
+fn download_url(version: str, name: str) -> str { "${DOWNLOADS}/v${version}/${name}" }
+
+// GitHub hands downloads to its own file servers, and nobody else may.
+pub fn may_follow(url: str) -> bool {
+    if !url.starts_with("https://") { return false }
+    for b in std.bytes.of_str(url) { if b <= ' ' || b >= 0x7f || b == '\\' { return false } }
+    let rest = url[8..].clone()
+    let end = rest.len()
+    for mark in ["/","?","#"] { let n = cut(rest,mark).0.len(); if n < end { end = n } }
+    let host = rest[0..end].clone()
+    if host.ends_with(":443") { host = host[0..host.len()-4].clone() }
+    for h in ["github.com","api.github.com","objects.githubusercontent.com","release-assets.githubusercontent.com"] { if host == h { return true } }
+    false
+}
+
+// Sent back to GitHub to ask whether anything changed.
+pub fn safe_validator(text: str) -> bool {
+    for b in std.bytes.of_str(text) { if b < 0x20 || b >= 0x7f { return false } }
+    !text.is_empty() && text.len() <= 256
+}
