@@ -1,7 +1,15 @@
 Package {
     name: "engine"
-    caps: [.Fs, .Stdio]
+    caps: [.Env, .Fs, .Stdio]
     test_caps: [.Env, .Fs]
     toolchain: "0.0.29"
+    ffi: Ffi {
+        symbols: ["lw_*"]
+        linux: Link {
+            c_sources: ["watch.c"]
+            c_flags: ["-std=gnu11", "-D_GNU_SOURCE", "-I/usr/include/pipewire-0.3", "-I/usr/include/spa-0.2"]
+            libs: ["pipewire-0.3"]
+        }
+    }
     entry: "engine.main"
 }

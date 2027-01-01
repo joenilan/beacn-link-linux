@@ -1,0 +1,35 @@
+namespace engine
+
+// The only calls into C. None of them can change the audio graph.
+pub extern service WatchHost {
+    fn open() -> u64 = "lw_open"
+    fn refresh(watch: u64) -> i32 = "lw_refresh"
+    fn snapshot(watch: u64, mut out: [u8]) -> i32 = "lw_snapshot"
+    fn close(watch: u64) = "lw_close"
+}
+
+const SNAPSHOT_BYTES: u64 = 1048576
+
+priv fn look(watch: u64, mut buffer: [u8]) -> Graph needs { WatchHost } fails { GraphError } {
+    if WatchHost.refresh(watch) != 0 { fail GraphError { why: "PipeWire did not answer." } }
+    let n = WatchHost.snapshot(watch,mut buffer)
+    if n < 0 { fail GraphError { why: "Audio bus snapshot unavailable." } }
+    let text = std.text.from_utf8_slice(buffer[0..n.to_u64()]) catch { std.Malformed { .. } => fail GraphError { why: "Invalid bus snapshot." } }
+    parse_graph(text)?
+}
+
+// Answers each byte on standard input with what the graph looks like now.
+// app-core/examples/engine_watch.rs compares that with the Rust engine.
+priv fn watch_loop(watch: u64) needs { std.sys.Stdio, WatchHost } fails { std.sys.IoError } {
+    let buffer = std.bytes.Bytes.zeroed(SNAPSHOT_BYTES)
+    let asked = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut asked)? > 0 {
+        asked.clear()
+        let line = try {
+            let g = look(watch,mut buffer.slice_mut(0,SNAPSHOT_BYTES))?
+            let apps = applications(g.streams,std.BTreeMap.new())
+            "${graph_out(g,true)}|${apps_out(apps)}|${records_out(records_for(apps,std.BTreeMap.new()))}"
+        } catch { GraphError { why } => "! ${why}" }
+        std.sys.Stdio.write_out("${line}\n")?
+    }
+}

@@ -2,12 +2,6 @@ namespace engine
 
 // Reads cases written by app-core/examples/engine_vectors.rs and answers each
 // one, for comparison with the Rust engine. See run.sh.
-priv fn hex(bytes: [u8]) -> str {
-    let out: str = ""
-    for b in bytes { out.push_hex_u64(b.to_u64(),2) }
-    out
-}
-
 priv fn bytes_of(text: str) -> Vec<u8> fails { std.Malformed } { std.text.from_hex(text)? }
 
 priv fn text_of(hexed: str) -> str fails { std.Malformed } { std.text.from_utf8(bytes_of(hexed)?)? }
@@ -28,12 +22,6 @@ priv fn records_in(text: str) -> Vec<Record> fails { std.Malformed } {
         out.push(Record { name: bytes_of(f[0])?,channel: number(f[1])?.to_u8() })
     }
     out
-}
-
-priv fn records_out(records: [Record]) -> str {
-    let out: Vec<str> = Vec.new()
-    for r in records { out.push("${hex(r.name)}:${r.channel}") }
-    std.text.join(out,",")
 }
 
 priv fn channels_in(text: str) -> std.BTreeMap<str,u8> fails { std.Malformed } {
@@ -73,20 +61,6 @@ priv fn ids_in(text: str) -> Vec<(StreamId,u8)> fails { std.Malformed } {
 priv fn ids_out(map: std.BTreeMap<StreamId,u8>) -> str {
     let out: Vec<str> = Vec.new()
     map.for_each { id, c => out.push("${id.node}:${id.serial}:${c}") }
-    std.text.join(out,",")
-}
-
-priv fn optional(n: Option<u64>) -> str { match n { .Some(x) => "${x}", .None => "-" } }
-
-priv fn bit(on: bool) -> str { if on { "1" } else { "0" } }
-
-priv fn apps_out(apps: [App]) -> str {
-    let out: Vec<str> = Vec.new()
-    for a in apps {
-        let remembered = optional(if a.remembered is .Some(c) { .Some(c.to_u64()) } else { .None })
-        let volume = optional(if a.volume is .Some(c) { .Some(c.to_u64()) } else { .None })
-        out.push("${hex(a.key)}:${hex(a.name)}:${hex(a.wire)}:${a.channel}:${remembered}:${bit(a.running)}${bit(a.mute)}:${volume}:${hex(a.icon)}:${hex(a.binary)}:${a.streams}")
-    }
     std.text.join(out,",")
 }
 
@@ -167,10 +141,13 @@ priv fn answer(line: str) -> str fails { std.Malformed } {
         return wire_case(kind,f[1] == "1",bytes,records) catch { e => "! ${e.message()}" }
     }
     if "GCNM".contains(kind) { return rule_case(kind,f)? }
+    if kind == "B" {
+        return try { graph_out(parse_graph(text_of(f[1])?)?,false) } catch { GraphError { .. } => "!", std.Malformed { at } => fail std.Malformed { at: at } }
+    }
     settings_case(kind,text_of(f[1])?)
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+priv fn answer_cases() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let input = std.sys.Stdio.read_all_bytes(1u64 << 30)?
     let text = input.to_str()?
     let out: str = ""
@@ -179,5 +156,25 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError, std.Malform
         out.push("\n")
     }
     std.sys.Stdio.write_out(out)?
+}
+
+priv fn watch_graph() -> u8 needs { std.sys.Stdio, WatchHost } fails { std.sys.IoError } {
+    let watch = WatchHost.open()
+    if watch == 0 {
+        std.sys.Stdio.eprintln("Cannot watch PipeWire.")
+        return 1
+    }
+    defer WatchHost.close(watch)
+    watch_loop(watch)?
     0
+}
+
+// `engine` answers comparison cases. `engine watch` looks at the audio graph.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    if args.is_empty() || args[args.len()-1] != "watch" {
+        answer_cases()?
+        return 0
+    }
+    provide { WatchHost } { watch_graph()? }
 }

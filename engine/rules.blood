@@ -13,6 +13,7 @@ pub struct StreamId {
 pub struct Stream {
     pub node: u32 = 0
     pub serial: u64 = 0
+    pub client: u64 = 0
     pub pid: u64 = 0
     pub running: bool = false
     pub channel: u8 = 0          // Link In it plays to now, or 0
@@ -21,6 +22,7 @@ pub struct Stream {
     pub info: bool = false       // its application identity has arrived
     pub app: str = ""
     pub binary: str = ""
+    pub media: str = ""
     pub node_name: str = ""
     pub icon: str = ""
     pub volume: Option<u16> = .None

@@ -1,0 +1,60 @@
+namespace engine
+
+// One plain line for comparing two engines, never shown to users.
+priv fn hex(bytes: [u8]) -> str {
+    let out: str = ""
+    for b in bytes { out.push_hex_u64(b.to_u64(),2) }
+    out
+}
+
+priv fn records_out(records: [Record]) -> str {
+    let out: Vec<str> = Vec.new()
+    for r in records { out.push("${hex(r.name)}:${r.channel}") }
+    std.text.join(out,",")
+}
+
+priv fn optional(n: Option<u64>) -> str { match n { .Some(x) => "${x}", .None => "-" } }
+
+priv fn bit(on: bool) -> str { if on { "1" } else { "0" } }
+
+priv fn apps_out(apps: [App]) -> str {
+    let out: Vec<str> = Vec.new()
+    for a in apps {
+        let remembered = optional(if a.remembered is .Some(c) { .Some(c.to_u64()) } else { .None })
+        let volume = optional(if a.volume is .Some(c) { .Some(c.to_u64()) } else { .None })
+        out.push("${hex(a.key)}:${hex(a.name)}:${hex(a.wire)}:${a.channel}:${remembered}:${bit(a.running)}${bit(a.mute)}:${volume}:${hex(a.icon)}:${hex(a.binary)}:${a.streams}")
+    }
+    std.text.join(out,",")
+}
+
+priv fn words_out(text: Option<str>) -> str { if text is .Some(t) { hex(t) } else { "-" } }
+
+priv fn volume_out(v: Option<f32>) -> str { if v is .Some(x) { "${x.to_bits()}" } else { "-" } }
+
+priv fn transport_out(t: Transport) -> str {
+    match t { .Off => "0", .Starting => "1", .Ready => "2", .Running => "3", .Error => "4" }
+}
+
+// A watcher can't see what only the owner knows: the Studio card, transport
+// and its own links. `watching` leaves those out.
+priv fn graph_out(g: Graph, watching: bool) -> str {
+    let out: Vec<str> = Vec.new()
+    let s = g.status
+    out.push("B ${bit(s.healthy)} ${bit(s.metadata)} ${s.sinks}")
+    if !watching {
+        let card = optional(if s.card is .Some(c) { .Some(c.to_u64()) } else { .None })
+        out.push("T ${card} ${transport_out(s.transport)} ${s.links} ${s.generation} ${words_out(s.error)}")
+        let o = g.out
+        out.push("O ${o.sources} ${transport_out(o.transport)} ${o.links} ${bit(o.profile_owned)} ${hex(o.profile)} ${words_out(o.error)}")
+    }
+    for l in g.levels { out.push("L ${bit(l.known)} ${l.volume.to_bits()} ${bit(l.mute)}") }
+    for s in g.streams {
+        let volume = optional(if s.volume is .Some(v) { .Some(v.to_u64()) } else { .None })
+        out.push("S ${s.node} ${s.serial} ${s.client} ${s.pid} ${bit(s.running)} ${s.channel} ${bit(s.movable)} ${s.target} ${bit(s.info)} ${hex(s.app)} ${hex(s.binary)} ${hex(s.media)} ${hex(s.node_name)} ${hex(s.icon)} ${volume} ${bit(s.mute)}")
+    }
+    out.push("D ${words_out(g.default_output)} ${words_out(g.configured_output)}")
+    for o in g.outputs {
+        out.push("U ${o.node} ${o.serial} ${hex(o.name)} ${hex(o.description)} ${hex(o.icon)} ${hex(o.form)} ${o.device} ${hex(o.device_description)} ${volume_out(o.volume)} ${bit(o.mute)}")
+    }
+    std.text.join(out,";")
+}

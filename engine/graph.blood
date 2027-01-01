@@ -1,0 +1,146 @@
+namespace engine
+
+// The audio graph as PipeWire shows it, ported from src/link_bus.rs. The C
+// side writes one tab-separated record per line.
+pub struct GraphError { pub why: str }
+
+@derive(Copy, Eq)
+pub enum Transport { Off, Starting, Ready, Running, Error }
+
+@derive(Copy)
+pub struct Level {
+    pub known: bool = false
+    pub volume: f32 = 0.0
+    pub mute: bool = false
+}
+
+pub struct LinkOut {
+    pub sources: u64 = 0
+    pub transport: Transport = .Off
+    pub links: u64 = 0
+    pub profile_owned: bool = false
+    pub profile: str = ""
+    pub error: Option<str> = .None
+}
+
+pub struct Status {
+    pub healthy: bool = false
+    pub metadata: bool = false
+    pub sinks: u64 = 0
+    pub card: Option<u32> = .None
+    pub transport: Transport = .Off
+    pub links: u64 = 0
+    pub generation: u64 = 0
+    pub error: Option<str> = .None
+}
+
+pub struct Output {
+    pub node: u32
+    pub serial: u64
+    pub name: str
+    pub description: str
+    pub icon: str
+    pub form: str
+    pub device: u64
+    pub device_description: str
+    pub volume: Option<f32>
+    pub mute: bool
+}
+
+pub struct Graph {
+    pub status: Status = Status {}
+    pub levels: [Level; 4] = [Level {}; 4]
+    pub out: LinkOut = LinkOut {}
+    pub streams: Vec<Stream> = Vec.new()
+    pub outputs: Vec<Output> = Vec.new()
+    pub default_output: Option<str> = .None
+    pub configured_output: Option<str> = .None
+}
+
+priv fn count(text: str) -> u64 fails { GraphError } {
+    std.text.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => fail GraphError { why: "Invalid bus number." } }
+}
+
+priv fn bounded(text: str, most: u64) -> u64 fails { GraphError } {
+    let n = count(text)?
+    if n > most { fail GraphError { why: "Invalid bus number." } }
+    n
+}
+
+priv fn decimal(text: str) -> Option<f32> {
+    let n = std.num.parse_f32(text) catch { std.Malformed { .. } => return .None }
+    if n.is_finite() { .Some(n) } else { .None }
+}
+
+priv fn words(text: str) -> str fails { GraphError } {
+    let bytes = std.text.from_hex(text) catch { std.Malformed { .. } => fail GraphError { why: "Invalid bus text." } }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn some_words(text: str) -> Option<str> fails { GraphError } {
+    let out = words(text)?
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+priv fn transport_of(code: str) -> Transport {
+    if code == "1" { .Starting } else if code == "2" { .Ready } else if code == "3" { .Running }
+    else if code == "4" { .Error } else { .Off }
+}
+
+priv fn card_of(text: str) -> Option<u32> fails { GraphError } {
+    let n = std.text.parse_i64(text) catch { std.Malformed { .. } | std.Overflow { .. } => fail GraphError { why: "Invalid bus number." } }
+    if n >= 0 && n <= 4294967295 { .Some(n.to_u32()) } else { .None }
+}
+
+priv fn thousandths(text: str) -> Option<u16> {
+    let .Some(v) = decimal(text) else { return .None }
+    if v < 0.0 { return .None }
+    .Some((v*1000.0).round().min(65535.0).to_u16())
+}
+
+pub fn parse_graph(text: str) -> Graph fails { GraphError } {
+    let g = Graph {}
+    let seen = false
+    for line in std.text.lines(text) {
+        if line.is_empty() { continue }
+        let f = std.text.split(line,"\t")
+        let kind = f[0]
+        let n = f.len()
+        if kind == "bus" && n == 9 {
+            g.status = Status { healthy: f[1] == "1",metadata: f[2] == "1",sinks: count(f[3])?,card: card_of(f[4])?,
+                transport: transport_of(f[5]),links: count(f[6])?,generation: count(f[7])?,error: some_words(f[8])? }
+            seen = true
+        } else if kind == "out" && n == 7 {
+            g.out = LinkOut { sources: count(f[1])?,transport: transport_of(f[2]),links: count(f[3])?,
+                profile_owned: f[4] == "1",profile: words(f[5])?,error: some_words(f[6])? }
+        } else if kind == "level" && n == 5 {
+            let channel = count(f[1])?
+            let .Some(volume) = decimal(f[3]) else { fail GraphError { why: "Invalid level record." } }
+            if channel < 1 || channel > 4 { fail GraphError { why: "Invalid level record." } }
+            g.levels[channel-1] = Level { known: f[2] == "1",volume: volume.clamp(0.0,1.0),mute: f[4] == "1" }
+        } else if kind == "stream" && n == 17 {
+            g.streams.push(Stream { node: bounded(f[1],4294967295)?.to_u32(),serial: count(f[2])?,client: count(f[3])?,
+                pid: count(f[4])?,running: f[5] == "3",channel: bounded(f[6],255)?.to_u8(),movable: f[7] != "1",
+                target: bounded(f[8],255)?.to_u8(),info: f[9] == "1",app: words(f[10])?,binary: words(f[11])?,
+                media: words(f[12])?,node_name: words(f[13])?,icon: words(f[14])?,volume: thousandths(f[15]),mute: f[16] == "1" })
+        } else if kind == "default" && n == 3 {
+            g.default_output = some_words(f[1])?
+            g.configured_output = some_words(f[2])?
+        } else if kind == "output" && n == 11 {
+            let volume = decimal(f[9])
+            g.outputs.push(Output { node: bounded(f[1],4294967295)?.to_u32(),serial: count(f[2])?,name: words(f[3])?,
+                description: words(f[4])?,icon: words(f[5])?,form: words(f[6])?,device: count(f[7])?,
+                device_description: words(f[8])?,
+                volume: if volume is .Some(v) { if v < 0.0 { .None } else { .Some(v.min(1.0)) } } else { .None },
+                mute: f[10] == "1" })
+        } else { fail GraphError { why: "Unexpected bus record." } }
+    }
+    if !seen { fail GraphError { why: "Bus status absent." } }
+    g.streams.sort_by_key { s => s.id() }
+    // The desktop's own outputs by name, then LinX's channels in order.
+    g.outputs.sort_by_key { o => {
+        let linx = o.name.starts_with("linx_link_in_")
+        (linx,if linx { o.name.clone() } else { std.text.lower(o.description) })
+    } }
+    g
+}

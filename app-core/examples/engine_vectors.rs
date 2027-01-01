@@ -3,8 +3,8 @@
 //! USB or LinX settings are touched.
 use beacn_link_protocol::{
     decode_frame, decode_received_records, decode_records, encode_frame, encode_records,
-    link_bus::Stream,
-    link_engine::{self, App, DesktopMove},
+    link_bus::{self, Stream},
+    link_engine::{self, DesktopMove},
     session::{self, PollPolicy, PollReply, ReceivedNamePolicy},
     Assignment, Frame, Record,
 };
@@ -14,6 +14,10 @@ use beacn_linx_core::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::{fmt::Write, fs, path::Path};
+
+#[path = "support/graph_out.rs"]
+mod graph_out;
+use graph_out::{apps, hex, joined, records};
 
 struct Rng(u64);
 impl Rng {
@@ -35,18 +39,6 @@ impl Rng {
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut s, b| {
-        let _ = write!(s, "{b:02x}");
-        s
-    })
-}
-fn joined<T>(items: impl IntoIterator<Item = T>, f: impl Fn(T) -> String) -> String {
-    items.into_iter().map(f).collect::<Vec<_>>().join(",")
-}
-fn records(r: &[Record]) -> String {
-    joined(r, |r| format!("{}:{}", hex(&r.name), r.assignment.byte()))
-}
 fn channels(m: &BTreeMap<String, u8>) -> String {
     joined(m, |(k, c)| format!("{}:{c}", hex(k.as_bytes())))
 }
@@ -103,15 +95,6 @@ fn some_channels(r: &mut Rng, s: &[Stream]) -> BTreeMap<String, u8> {
     s.iter().filter(|_| !r.one_in(2)).map(|s| s.app_key()).collect::<Vec<_>>()
         .into_iter().map(|k| (k, 1 + r.below(4) as u8)).collect()
 }
-fn apps(a: &[App]) -> String {
-    let dash = |n: Option<u64>| n.map_or("-".into(), |n| n.to_string());
-    joined(a, |a| format!(
-        "{}:{}:{}:{}:{}:{}{}:{}:{}:{}:{}",
-        hex(a.key.as_bytes()), hex(a.name.as_bytes()), hex(&a.wire_name), a.channel, dash(a.remembered.map(u64::from)),
-        a.running as u8, a.mute as u8, dash(a.volume.map(u64::from)), hex(a.icon.as_bytes()), hex(a.binary.as_bytes()), a.streams.len(),
-    ))
-}
-
 fn wire(r: &mut Rng) -> (String, String) {
     let answer = |x: Result<String, beacn_link_protocol::Error>| x.unwrap_or_else(|e| format!("! {e}"));
     let list: Vec<Record> = (0..r.below(6)).map(|_| {
@@ -276,13 +259,53 @@ fn settings(r: &mut Rng, dir: &Path) -> (String, String) {
     }
 }
 
+// Snapshot text as native/link_bus.c writes it, sometimes damaged.
+fn graph(r: &mut Rng) -> (String, String) {
+    const LEVELS: &[&str] = &["-1.000000", "0.000000", "0.333333", "1.000000", "1.500000", "0.000500", "80.000000", "x", ""];
+    let h = |t: String| hex(t.as_bytes());
+    let level = |r: &mut Rng| if r.one_in(2) { format!("{:.6}", r.below(1_600_000) as f64 / 1e6) } else { (*r.pick(LEVELS)).into() };
+    let error = |r: &mut Rng| if r.one_in(3) { hex(name(r).as_bytes()) } else { String::new() };
+    let mut lines = vec![
+        format!("bus\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}", r.below(2), r.below(2), r.below(5), r.below(6) as i64 - 1, r.below(6), r.below(9), r.next(), error(r)),
+        format!("out\t{}\t{}\t{}\t{}\t{}\t{}", r.below(5), r.below(6), r.below(9), r.below(2), h(name(r)), error(r)),
+    ];
+    for i in 1..=4 {
+        lines.push(format!("level\t{i}\t{}\t{:.6}\t{}", r.below(2), r.below(1_200_000) as f64 / 1e6, r.below(2)));
+    }
+    for s in some_streams(r).iter().take(12) {
+        lines.push(format!("stream\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            s.node, s.serial, r.below(99), s.pid, r.below(5) as i64 - 1, s.channel, r.below(2), s.target_channel, r.below(2),
+            h(s.app.clone()), h(s.binary.clone()), h(name(r)), h(s.node_name.clone()), h(s.icon.clone()), level(r), r.below(2)));
+    }
+    lines.push(format!("default\t{}\t{}", error(r), error(r)));
+    for i in 0..r.below(7) {
+        let node = if r.one_in(3) { format!("linx_link_in_{}", 1 + r.below(4)) } else { name(r) };
+        lines.push(format!("output\t{i}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            r.below(1 << 40), h(node), h(name(r)), h(name(r)), h(name(r)), r.below(90), h(name(r)), level(r), r.below(2)));
+    }
+    if r.one_in(3) {
+        let i = r.below(lines.len() as u64) as usize;
+        match r.below(7) {
+            0 => { lines.remove(i); }
+            1 => { let l = lines[i].clone(); lines.push(l) }
+            2 => lines.push(String::new()),
+            3 => lines[i].push_str("\tmore"),
+            4 => { let n = lines[i].len() as u64; lines[i].truncate(r.below(n + 1) as usize) }
+            5 => lines[i] = lines[i].replacen('1', *r.pick(&["4294967296", "256", "-1", "zz", "ff", "f"]), 1),
+            _ => lines.swap(0, i),
+        }
+    }
+    let t = lines.join("\n") + "\n";
+    (format!("B\t{}", hex(t.as_bytes())), link_bus::parse(&t).map_or("!".into(), |g| graph_out::graph(&g, false)))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let [_, seed, count, dir] = &args[..] else { panic!("usage: engine_vectors SEED COUNT DIR") };
     let (mut r, dir) = (Rng(seed.parse().unwrap()), Path::new(dir));
     let (mut cases, mut expected) = (String::new(), String::new());
     for i in 0..count.parse::<u64>().unwrap() {
-        let (case, answer) = match i % 3 { 0 => wire(&mut r), 1 => rules(&mut r), _ => settings(&mut r, dir) };
+        let (case, answer) = match i % 4 { 0 => wire(&mut r), 1 => rules(&mut r), 2 => settings(&mut r, dir), _ => graph(&mut r) };
         cases += &case; cases.push('\n');
         expected += &answer; expected.push('\n');
     }
