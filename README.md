@@ -1,3 +1,8 @@
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/brand/linx-dark.svg">
+  <img src="assets/brand/linx-light.svg" alt="LinX, desktop written in Blood with Plasma UI" width="480">
+</picture>
+
 # LinX
 
 ### Unofficial BEACN Link app for Linux
