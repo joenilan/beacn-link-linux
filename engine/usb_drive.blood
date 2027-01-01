@@ -1,0 +1,124 @@
+namespace engine
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+}
+
+// Two test modes, only for run-usb.sh and check-graph.sh, where the Studio is
+// fake_usb.c. They refuse to run anywhere else, so neither opens a real one.
+priv fn pretend() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let private = std.sys.Env.var("LINX_PRIVATE_GRAPH") ?? ""
+    if private == "1" && there("/fake/seed") { return true }
+    std.sys.Stdio.eprintln("Run engine/run-usb.sh or engine/check-graph.sh instead.")
+    false
+}
+
+priv fn failure_out(e: SessionError) -> str {
+    match e {
+        .Open { code } => if code <= -9001 { "no" } else { "open ${code}" },
+        .Transfer { step, .. } => "transfer ${step.label()}",
+        .Length { step, expected, actual } => "length ${step.label()} ${expected} ${actual}",
+        .Unexpected { word } => "unexpected ${word}",
+        .Reply { error } => "reply ${error.message()}",
+        .Encode { error } => "encode ${error.message()}",
+    }
+}
+
+priv fn usb_step(mut session: Option<Control>, mut found: Option<Studio>, f: [str]) -> str
+        needs { UsbHost, std.sys.Fs, std.sys.Clock } fails { SessionError, std.Malformed } {
+    if f[0] == "F" {
+        found = find_studio()
+        let .Some(s) = found else { return "-" }
+        let card = if s.card is .Some(n) { "${n}" } else { "-" }
+        return "${s.path} ${s.bus} ${s.address} ${hex(s.descriptors)} ${card}"
+    }
+    if f[0] == "O" {
+        let .Some(s) = found else { return "no Studio" }
+        session = .Some(Control.open(s)?)
+        return "open"
+    }
+    let .Some(c) = session else { return "closed" }
+    if f[0] == "P" {
+        c.publish(records_in(f[1])?)?
+        return "sent"
+    }
+    match c.poll()? {
+        .Rejected { tail } => "R ${tail}",
+        .Empty { tail } => "E ${tail}",
+        .Records { records, tail } => "L ${tail} ${records_out(records)}",
+    }
+}
+
+// F finds the Studio, O opens it, P sends a list, K reads changes, C closes.
+priv fn usb_live() -> u8 needs { std.sys.Env, std.sys.Stdio, UsbHost, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    if !pretend() { return 1 }
+    let session: Option<Control> = .None
+    let found: Option<Studio> = .None
+    let asked = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut asked)? > 0 {
+        if asked.byte(asked.len()-1) != '\n' { continue }   // the rest is still coming
+        let f = std.text.split(asked.to_str()?.trim(),"\t")
+        asked.clear()
+        let over = f[0] == "C" || f[0] == "O"
+        if over { if std.mem.replace(mut session,.None) is .Some(c) { c.close() } }
+        let said = ""
+        if f[0] != "C" {
+            try { said = usb_step(mut session,mut found,f)? } catch {
+                std.Malformed { at } => fail std.Malformed { at: at },
+                e => {
+                    said = "! ${failure_out(e)}"
+                    if std.mem.replace(mut session,.None) is .Some(c) { c.close() }
+                },
+            }
+        }
+        std.sys.Stdio.write_out("${said}\n")?
+    }
+    if session is .Some(c) { c.close() }
+    0
+}
+
+priv fn Host.out(h: Host) -> str {
+    let apps: Vec<str> = Vec.new()
+    for a in h.link.apps { apps.push("${hex(a.key)}:${a.channel}") }
+    let asked: Vec<str> = Vec.new()
+    for a in h.asked { asked.push("${hex(a.key)}:${a.channel}:${bit(a.error.is_some())}") }
+    let channel = match h.channel { .Absent => "absent", .Connecting => "connecting", .Connected => "connected", .Retrying => "retrying" }
+    "${bit(h.link.studio)} ${channel} ${bit(h.answers)} ${std.text.join(apps,",")} ${records_out(h.published)} ${records_out(h.received)} ${std.text.join(asked,",")}"
+}
+
+// Rounds until /fake/stop exists. Says when something changed, and at the end
+// how long the slowest round took.
+priv fn host_rounds(mut h: Host, shared: std.sync.Mutex<Shared>) needs { std.sys.Stdio, BusHost, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, LinkError } {
+    let last = ""
+    let slowest = 0u64
+    while !there("/fake/stop") {
+        let now = now_ms()
+        h.tick(shared,now)?
+        for note in h.link.take_notes() { std.sys.Stdio.eprintln(note) }
+        slowest = std.num.max(slowest,now_ms()-now)
+        let line = h.out()
+        if line != last { std.sys.Stdio.write_out("${line}\n")? }
+        last = line
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    std.sys.Stdio.write_out("slowest ${slowest}\n")?
+}
+
+priv fn host_live() -> u8 needs { std.sys.Env, std.sys.Stdio, BusHost, UsbHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if !pretend() { return 1 }
+    let remembered: std.BTreeMap<str,u8> = std.BTreeMap.new()
+    let link = Link.open(1,remembered,Saved {}) catch { LinkError { why } => { std.sys.Stdio.eprintln(why); return 1 } }
+    let h = Host { link: link }
+    let shared = std.sync.Mutex.new(Shared {})
+    let lost: Option<str> = .None
+    scope {
+        let usb = fork { control_loop(shared) }
+        try { host_rounds(mut h,shared)? } catch { LinkError { why } => { lost = .Some(why.clone()) }, std.sys.IoError { .. } => { lost = .Some("output closed") } }
+        usb.cancel()
+    }
+    let _ = shared.into_inner()
+    let Host { link: used, .. } = move h
+    used.close()
+    if lost is .Some(why) { std.sys.Stdio.eprintln(why); return 1 }
+    0
+}

@@ -1,17 +1,24 @@
 #!/usr/bin/env bash
 # On private PipeWires with fake outputs: compare what both engines see, and
-# let the Blood engine make changes, checked with PipeWire's own tools.
+# let the Blood engine make changes, checked with PipeWire's own tools. Then
+# give each engine a pretend Studio (fake_usb.c) that comes and goes.
 # No real audio, devices, settings, network or desktop session is reachable.
 set -euo pipefail
 cd "$(dirname "$0")"
-(cd ../app-core && cargo build --release --locked --features link --example engine_watch --example engine_live)
+mkdir -p build "$HOME/.cache"
+(cd ../app-core && flock "$HOME/.cache/blood-heavy.lock" cargo build --release --locked --features link --example engine_watch --example engine_live --example engine_host)
 engine=$(realpath -e "${1:-build/engine}")
 cc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror $(pkg-config --cflags libpipewire-0.3) \
     watch_probe.c -o build/watch-probe -lpipewire-0.3
-sandbox() {
+cc -std=gnu11 -O2 -shared -fPIC -Wall -Wextra -Werror -Wl,-soname,libusb-1.0.so.0 $(pkg-config --cflags libusb-1.0) \
+    fake_usb.c -o build/fake_usb.so
+sandbox() { # example, its argument
+local usb=()
+[[ $1 != engine_host ]] || usb=(--tmpfs /fake --ro-bind "$PWD/build/fake_usb.so" /fake/lib/libusb-1.0.so.0
+    --dev-bind /dev/null /dev/bus/usb/001/007 --dev-bind /dev/null /dev/bus/usb/001/008)
 bwrap --unshare-all --die-with-parent --new-session --clearenv \
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib64 /lib64 --symlink usr/lib /lib \
-    --proc /proc --dev /dev --dir /sys --tmpfs /etc --tmpfs /run --tmpfs /tmp --chdir /tmp \
+    --proc /proc --dev /dev --dir /sys "${usb[@]}" --tmpfs /etc --tmpfs /run --tmpfs /tmp --chdir /tmp \
     --ro-bind "$(realpath -e "../app-core/target/release/examples/$1")" /check \
     --ro-bind "$engine" /engine --ro-bind "$(realpath -e build/watch-probe)" /probe \
     --setenv PATH /usr/bin --setenv LANG C.UTF-8 --setenv HOME /tmp/home \
@@ -20,7 +27,7 @@ bwrap --unshare-all --die-with-parent --new-session --clearenv \
     --setenv XDG_RUNTIME_DIR /run/linx --setenv PIPEWIRE_RUNTIME_DIR /run/linx \
     --setenv PIPEWIRE_REMOTE linx-m6 --setenv LINX_PRIVATE_GRAPH 1 \
     --setenv DBUS_SYSTEM_BUS_ADDRESS unix:path=/run/missing-system-bus \
-    /usr/bin/bash -se <<'PRIVATE'
+    /usr/bin/bash -se -- "${2:-}" <<'PRIVATE'
 set -o pipefail
 ulimit -c 0
 umask 077
@@ -53,11 +60,14 @@ context.objects = [
   $(sink linx_test_secondary "Ärger headset" 1000)
 ]
 PW
-dbus-run-session --config-file=/tmp/bus.conf -- timeout 50 /check
+dbus-run-session --config-file=/tmp/bus.conf -- timeout 55 /check "$1"
 PRIVATE
 }
-sandbox engine_live >build/live.log 2>&1 & live=$!
-sandbox engine_watch && watch=0 || watch=$?
-wait "$live" && live=0 || live=$?
-cat build/live.log
-(( watch == 0 && live == 0 ))
+pids=() failed=0
+for job in "engine_live" "engine_host rust" "engine_host blood"; do
+    sandbox $job >"build/${job/ /-}.log" 2>&1 & pids+=($!)
+done
+sandbox engine_watch || failed=1
+for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+cat build/engine_live.log build/engine_host-{rust,blood}.log
+(( failed == 0 ))

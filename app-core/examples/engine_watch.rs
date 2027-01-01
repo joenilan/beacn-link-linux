@@ -18,7 +18,7 @@ mod graph_out;
 
 #[path = "support/private.rs"]
 mod private;
-use private::{desktop, play, query, until, Running};
+use private::{defaults, desktop, play, query, until, Running};
 
 struct Watcher {
     _child: Running,
@@ -75,7 +75,12 @@ impl Check {
 fn untouched() -> String {
     let nodes = query("pw-cli", &["ls", "Node"]);
     assert!(nodes.contains("linx_link_in_1") && nodes.contains("track_a"));
-    format!("{nodes}{}{}", query("pw-link", &["-l", "-I"]), query("pw-metadata", &["-n", "default"]))
+    format!("{nodes}{}{}", query("pw-link", &["-l", "-I"]), defaults(&[]))
+}
+
+fn difference(before: &str, now: &str) -> Option<String> {
+    let only = |a: &str, b: &str| a.lines().filter(|l| !b.lines().any(|o| o == *l)).collect::<Vec<_>>().join("\n");
+    (before != now).then(|| format!("gone:\n{}\nnew:\n{}", only(before, now), only(now, before)))
 }
 
 fn main() {
@@ -89,17 +94,19 @@ fn main() {
     });
     sleep(Duration::from_millis(300));
     let before = untouched();
+    sleep(Duration::from_millis(300));
+    if let Some(d) = difference(&before, &untouched()) { panic!("still settling before the watcher started: {d}") }
     let mut c = Check { bus, watcher: Watcher::start(), passed: 0 };
     c.agree("channels, outputs and one playing app", |g| g.status.sinks_ready == 4 && g.outputs.len() == 6);
     for _ in 0..20 {
         c.watcher.look();
     }
-    assert_eq!(before, untouched(), "watching changed the graph");
+    assert_eq!(difference(&before, &untouched()), None, "watching changed the graph");
     c.passed += 1;
     eprintln!("PASS watching left every node, link and setting alone");
     let probe = Command::new("timeout").args(["10", "/probe"]).status().unwrap();
     assert!(probe.success(), "the watcher's connection could change something: {probe}");
-    assert_eq!(before, untouched(), "the watcher's connection changed the graph");
+    assert_eq!(difference(&before, &untouched()), None, "the watcher's connection changed the graph");
     c.passed += 1;
     eprintln!("PASS PipeWire refused the watcher routing, volume, mute and default output changes");
 

@@ -1,0 +1,277 @@
+namespace engine
+
+// The Studio on USB: finding it, and the message exchange with BEACN App.
+// Ported from src/usb_descriptors.rs, src/session.rs, and the control channel
+// parts of src/native_usb.rs and src/link_engine.rs.
+pub shareable extern service UsbHost {
+    fn open(@ptr root: [u8], bus: u32, address: u32, expected: [u8], mut device: u64) -> i32 = "lu_open"
+    fn close(device: u64) = "lu_close"
+    fn claim(device: u64) -> i32 = "lu_claim"
+    fn select(device: u64, alternate: u32) -> i32 = "lu_select"
+    fn clear_input(device: u64) -> i32 = "lu_clear_input"
+    fn write(device: u64, bytes: [u8], ms: u32) -> i32 = "lu_write"
+    fn read(device: u64, mut bytes: [u8], ms: u32) -> i32 = "lu_read"
+}
+
+const MAX_DESCRIPTOR_BYTES: u64 = 262144
+const REFUSED: i32 = -9002
+const FOREIGN: i32 = -9001
+
+@derive(Copy)
+priv struct Plug {
+    address: u8
+    attributes: u8
+    packet: u64
+}
+
+priv struct Face {
+    number: u8
+    alternate: u8
+    class: u64                   // class, subclass and protocol together
+    declared: u64
+    plugs: Vec<Plug>
+}
+
+priv fn le16(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at+1].to_u64() << 8) }
+
+// Exactly the confirmed Studio: one configuration, three audio interfaces and
+// a vendor one with the two control pipes. Anything unclear is refused.
+pub fn is_studio(b: [u8]) -> bool {
+    if b.len() > MAX_DESCRIPTOR_BYTES || b.len() < 18 || b[0] != 18 || b[1] != 1 { return false }
+    if le16(b,2) != 0x0200 || le16(b,8) != 0x33AE || le16(b,10) != 0x4003 || le16(b,12) != 0x0100 || b[17] != 1 { return false }
+    let faces: Vec<Face> = Vec.new()
+    let configured = false
+    let interfaces = 0u64
+    let at = 18u64
+    let seen = 1u64
+    while at < b.len() {
+        seen += 1
+        if seen > 4096 || b.len()-at < 2 { return false }
+        let size = b[at].to_u64()
+        if size < 2 || size > b.len()-at { return false }
+        let kind = b[at+1]
+        if kind == 2 {
+            if size != 9 || configured || b[at+5] != 1 || le16(b,at+2) != b.len()-at { return false }
+            configured = true
+            interfaces = b[at+4].to_u64()
+        } else if kind == 4 {
+            if size != 9 || !configured { return false }
+            for f in faces { if f.number == b[at+2] && f.alternate == b[at+3] { return false } }
+            faces.push(Face { number: b[at+2],alternate: b[at+3],declared: b[at+4].to_u64(),plugs: Vec.new(),
+                class: (b[at+5].to_u64() << 16) | (b[at+6].to_u64() << 8) | b[at+7].to_u64() })
+        } else if kind == 5 {
+            if (size != 7 && size != 9) || faces.is_empty() { return false }
+            let address = b[at+2]
+            if (address & 0x70) != 0 || (address & 0x0F) == 0 { return false }
+            let last = faces.len()-1
+            for p in faces[last].plugs { if p.address == address { return false } }
+            faces[last].plugs.push(Plug { address: address,attributes: b[at+3],packet: le16(b,at+4) })
+        } else if kind == 1 || kind == 3 || kind == 6 || kind == 7 || kind == 15 || !configured { return false }
+        at += size
+    }
+    if !configured || interfaces != 4 { return false }
+    let base = 0u64
+    let idle = false
+    let control = false
+    for f in faces {
+        if f.plugs.len() != f.declared || f.number > 3 { return false }
+        let first = for g in faces { if g.number == f.number && g.alternate == 0 { break true } } else { false }
+        if !first { return false }
+        if f.number < 3 {
+            if f.alternate == 0 && (f.class >> 16) == 1 { base += 1 }
+            for p in f.plugs { if p.address == 0x03 || p.address == 0x83 { return false } }
+        } else if f.alternate == 0 { idle = f.class == 0xFF0000 && f.plugs.is_empty() }
+        else if f.alternate == 1 {
+            control = f.class == 0xFF0000 && f.plugs.len() == 2
+            for p in f.plugs { if (p.address != 0x03 && p.address != 0x83) || p.attributes != 2 || p.packet != 512 { control = false } }
+        }
+    }
+    base == 3 && idle && control
+}
+
+@derive(Eq)
+pub struct Studio {
+    pub path: str                // real path in sysfs
+    pub bus: u32                 // these two change on every replug
+    pub address: u32
+    pub descriptors: Vec<u8>
+    pub card: Option<u32>        // its sound card
+}
+
+pub fn Studio.same_device(a: Studio, b: Studio) -> bool {
+    a.path == b.path && a.bus == b.bus && a.address == b.address && a.descriptors == b.descriptors
+}
+
+priv fn sysfs_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    .Some(trimmed(text))
+}
+
+priv fn sysfs_number(path: str) -> Option<u32> needs { std.sys.Fs } {
+    let .Some(text) = sysfs_text(path) else { return .None }
+    let n = std.text.parse_u64(text) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if n > 65535 { .None } else { .Some(n.to_u32()) }
+}
+
+priv fn resolved(path: str) -> Option<str> needs { std.sys.Fs } {
+    .Some(std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return .None })
+}
+
+// Names in a directory, or none when it can't be read.
+priv fn names_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let found = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return out }
+    for e in found { out.push(e.name.clone()) }
+    out
+}
+
+priv fn card_of_device(path: str) -> Option<u32> needs { std.sys.Fs } {
+    let found: Option<u32> = .None
+    for name in names_in("/sys/class/sound") {
+        if !name.starts_with("card") { continue }
+        let n = std.text.parse_u64(name[4..]) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        if n > 4294967295 { continue }
+        let .Some(device) = resolved("/sys/class/sound/${name}/device") else { continue }
+        if device != path && !device.starts_with("${path}/") { continue }
+        if found.is_some() { return .None }
+        found = .Some(n.to_u32())
+    }
+    found
+}
+
+// None unless exactly one is plugged in.
+pub fn find_studio() -> Option<Studio> needs { std.sys.Fs } {
+    let found: Option<str> = .None
+    for name in names_in("/sys/bus/usb/devices") {
+        let at = "/sys/bus/usb/devices/${name}"
+        if sysfs_text("${at}/idVendor") != .Some("33ae") || sysfs_text("${at}/idProduct") != .Some("4003") { continue }
+        let .Some(path) = resolved(at) else { continue }
+        if found.is_some() { return .None }
+        found = .Some(path)
+    }
+    let .Some(path) = found else { return .None }
+    let .Some(bus) = sysfs_number("${path}/busnum") else { return .None }
+    let .Some(address) = sysfs_number("${path}/devnum") else { return .None }
+    let descriptors = std.sys.Fs.read("${path}/descriptors") catch { std.sys.IoError { .. } => return .None }
+    .Some(Studio { bus: bus,address: address,descriptors: descriptors,card: card_of_device(path),path: path })
+}
+
+@derive(Copy, Eq)
+pub enum Stage { A0, A1, A2, Publish, Ask, Answer }
+
+fn Stage.label(s: Stage) -> str {
+    match s { .A0 => "first hello", .A1 => "second hello", .A2 => "hello reply", .Publish => "sending the list",
+        .Ask => "asking for changes", .Answer => "reading changes" }
+}
+
+@derive(Copy, Eq)
+pub enum SessionError {
+    Open { code: i32 }
+    Transfer { step: Stage, code: i32 }
+    Length { step: Stage, expected: u64, actual: u64 }
+    Unexpected { word: u32 }
+    Reply { error: WireError }
+    Encode { error: WireError }
+}
+
+pub fn SessionError.message(e: SessionError) -> str {
+    match e {
+        .Open { code } => if code == REFUSED { "the Studio's USB device was refused" } else { "could not open the Studio's USB control channel (${code})" },
+        .Transfer { step, code } => "USB transfer failed while ${step.label()} (${code})",
+        .Length { step, expected, actual } => "${step.label()}: ${actual} of ${expected} bytes",
+        .Unexpected { word } => "unexpected reply 0x${hex_word(word)}",
+        .Reply { error } => "bad reply: ${error.message()}",
+        .Encode { error } => "could not encode the list: ${error.message()}",
+    }
+}
+
+// One open control channel. After any failure it must be closed.
+pub struct Control {
+    priv device: u64
+    pub studio: Studio
+}
+
+priv fn opened(code: i32) fails { SessionError } { if code < 0 { fail .Open { code: code } } }
+
+// Same order as BEACN Link on Windows. Alternate 0 comes first even if it is
+// selected already, because a crashed session can leave alternate 1 behind.
+priv fn start_channel(device: u64, path: str) needs { UsbHost, std.sys.Fs, std.sys.Clock } fails { SessionError } {
+    opened(UsbHost.claim(device))?
+    opened(UsbHost.select(device,0))?
+    std.sys.Clock.sleep(std.time.millis(1))
+    opened(UsbHost.select(device,1))?
+    let parts = path.split("/")
+    let name = parts[parts.len()-1]
+    let folder = "${path}/${name}:1.3"
+    if sysfs_number("${folder}/bInterfaceNumber") != .Some(3) || sysfs_number("${folder}/bAlternateSetting") != .Some(1) {
+        fail .Open { code: FOREIGN }
+    }
+    opened(UsbHost.clear_input(device))?
+}
+
+pub fn Control.open(studio: Studio) -> Control needs { UsbHost, std.sys.Fs, std.sys.Clock } fails { SessionError } {
+    // Read again: after a replug the old address may be another device.
+    let bus = sysfs_number("${studio.path}/busnum") ?? 0
+    let address = sysfs_number("${studio.path}/devnum") ?? 0
+    if !is_studio(studio.descriptors) || !studio.path.starts_with("/sys/devices/") || bus == 0 || bus > 255
+        || address == 0 || address > 127 || resolved("${studio.path}/subsystem") != .Some("/sys/bus/usb") {
+        fail .Open { code: REFUSED }
+    }
+    let root = Vec.new<u8>()
+    root.push_str(studio.path)
+    root.push(0)
+    let device = 0u64
+    let code = UsbHost.open(root,bus,address,studio.descriptors,mut device)
+    if device == 0 { fail .Open { code: if code == 0 { FOREIGN } else { code } } }
+    let c = Control { device: device,studio: studio.clone() }
+    let failed: Option<SessionError> = .None
+    try { start_channel(device,studio.path)?; c.greet()? } catch { e => { failed = .Some(e) } }
+    if failed is .Some(e) {
+        UsbHost.close(device)
+        fail e
+    }
+    c
+}
+
+pub fn Control.close(move c: Control) needs { UsbHost } { UsbHost.close(c.device) }
+
+priv fn Control.send(c: Control, step: Stage, bytes: [u8]) needs { UsbHost } fails { SessionError } {
+    let n = UsbHost.write(c.device,bytes,500)
+    if n < 0 { fail .Transfer { step: step,code: n } }
+    if n.to_u64() != bytes.len() { fail .Length { step: step,expected: bytes.len(),actual: n.to_u64() } }
+}
+
+priv fn Control.send_word(c: Control, step: Stage, word: u32) needs { UsbHost } fails { SessionError } {
+    let bytes = Vec.new<u8>()
+    bytes.push_u32_le(word)
+    c.send(step,bytes)?
+}
+
+// The reply's other 508 bytes may describe the device. They aren't kept.
+priv fn Control.greet(c: Control) needs { UsbHost } fails { SessionError } {
+    c.send_word(.A0,0xA0000000)?
+    c.send_word(.A1,0xA1000000)?
+    let reply: [u8; 512] = [0u8; 512]
+    let n = UsbHost.read(c.device,mut reply,2000)
+    if n < 0 { fail .Transfer { step: .A2,code: n } }
+    if n != 512 { fail .Length { step: .A2,expected: 512,actual: n.to_u64() } }
+    if word_at(reply) != 0xA2000000 { fail .Unexpected { word: word_at(reply) } }
+}
+
+// The whole list is encoded before anything is sent.
+pub fn Control.publish(c: Control, records: [Record]) needs { UsbHost } fails { SessionError } {
+    let body = encode_records(records) catch { e => fail .Encode { error: e } }
+    let frame = encode_frame(body) catch { e => fail .Encode { error: e } }
+    c.send(.Publish,frame)?
+}
+
+pub fn Control.poll(c: Control) -> Reply needs { UsbHost } fails { SessionError } {
+    c.send_word(.Ask,0xAC010000)?
+    let bytes: [u8; 512] = [0u8; 512]
+    let n = UsbHost.read(c.device,mut bytes,500)
+    if n < 0 { fail .Transfer { step: .Answer,code: n } }
+    decode_reply(bytes[0..n.to_u64()],true) catch { e => {
+        if e is .UnexpectedReply { word } { fail .Unexpected { word: word } }
+        fail .Reply { error: e }
+    } }
+}

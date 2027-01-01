@@ -1,8 +1,8 @@
 namespace engine
 
 // One LinX connection: remembers where each application plays and puts new
-// streams there. Ported from LinkService in src/link_engine.rs. The Studio's
-// USB side stays in Rust for now, so the caller says whether one is there.
+// streams there. Ported from LinkService in src/link_engine.rs. host.blood says
+// whether a Studio is there.
 const LINX_OUTPUT: str = "linx_link_in_1"
 const ROUTE_ATTEMPTS: u8 = 3
 // A local choice is published for this long before the graph confirms it.
@@ -36,6 +36,7 @@ pub struct Link {
     pub graph: Graph = Graph {}
     pub apps: Vec<App> = Vec.new()
     pub studio: bool = false
+    pub busy: bool = false       // PipeWire was too busy for the last round
     priv notes: Vec<str> = Vec.new()   // what went wrong, for the log
 }
 
@@ -142,7 +143,8 @@ priv fn Link.settle(mut l: Link, id: StreamId, done: bool) {
 // One round: repair the channels, then give new streams their place. It fails
 // only when PipeWire itself is gone. False when the graph couldn't be read.
 pub fn Link.tick(mut l: Link) -> bool needs { BusHost } fails { LinkError } {
-    if !l.bus.maintain()? { return true }
+    l.busy = !l.bus.maintain()?
+    if l.busy { return true }
     l.observe() catch { GraphError { why } => { l.note(why); return false } }
     if l.graph.status.sinks != 4 || !l.graph.status.metadata { return true }
     let streams = l.streams_of(.None)

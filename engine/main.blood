@@ -160,6 +160,7 @@ priv fn answer(line: str) -> str fails { std.Malformed } {
         return wire_case(kind,f[1] == "1",bytes,records) catch { e => "! ${e.message()}" }
     }
     if "GCNM".contains(kind) { return rule_case(kind,f)? }
+    if kind == "U" { return bit(is_studio(bytes_of(f[1])?)) }
     if kind == "B" {
         return try { graph_out(parse_graph(text_of(f[1])?)?,false) } catch { GraphError { .. } => "!", std.Malformed { at } => fail std.Malformed { at: at } }
     }
@@ -194,7 +195,8 @@ priv fn watch_graph() -> u8 needs { std.sys.Stdio, WatchHost } fails { std.sys.I
 
 // `engine` answers comparison cases, `engine watch` looks at the audio graph
 // and `engine drive` runs scripted actions. `engine live` takes them one by one.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+// `engine usb` and `engine host` do the same for the Studio, on a pretend one.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     let mode = if args.is_empty() { "" } else { args[args.len()-1].clone() }
     if mode == "watch" { return provide { WatchHost } { watch_graph()? } }
@@ -203,6 +205,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError
         return 0
     }
     if mode == "live" { return provide { BusHost } { drive_live()? } }
+    if mode == "usb" { return provide { UsbHost } { usb_live()? } }
+    if mode == "host" {
+        return provide { BusHost, UsbHost, std.tasks.Tasks = std.tasks.PoolTasks } { host_live() }
+    }
     answer_cases()?
     0
 }

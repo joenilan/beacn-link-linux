@@ -10,7 +10,7 @@ use std::{
 
 #[path = "support/private.rs"]
 mod private;
-use private::{desktop, play, query, until, Running};
+use private::{defaults, desktop, play, query, until, Running};
 
 const ONE: &str = "linx_test_primary";
 const TWO: &str = "linx_test_secondary";
@@ -94,7 +94,7 @@ fn volume(name: &str) -> String {
     query("wpctl", &["get-volume", &node(name)]).trim().to_owned()
 }
 fn chosen() -> String {
-    let all = query("pw-metadata", &["-n", "default", "0", "default.configured.audio.sink"]);
+    let all = defaults(&["0", "default.configured.audio.sink"]);
     all.rsplit('"').nth(1).unwrap_or("automatic").to_owned()
 }
 

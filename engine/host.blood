@@ -1,0 +1,184 @@
+namespace engine
+
+// Keeps the Studio connected and BEACN App informed. USB runs on its own task,
+// so a sleeping streaming PC never delays audio. Ported from the control
+// thread and `tick` in src/link_engine.rs.
+const CADENCE_MS: u64 = 500
+const RETRY_MS: u64 = 3000
+const SCAN_MS: u64 = 2000
+const HOST_TIMEOUT_MS: u64 = 5000
+const REMOTE_LOG: u64 = 8
+
+@derive(Copy, Eq)
+pub enum Channel { Absent, Connecting, Connected, Retrying }
+
+// What the USB task tells the main one.
+priv enum Event {
+    State { channel: Channel, error: Option<str> }
+    Answer { rejected: bool, empty: bool }        // BEACN App is there unless rejected
+    Remote { published: Vec<Record>, received: Vec<Record> }
+}
+
+pub struct Shared {
+    priv studio: Option<Studio> = .None
+    priv records: Vec<Record> = Vec.new()
+    priv events: Vec<Event> = Vec.new()
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now()/1000000 }
+
+priv fn say(shared: std.sync.Mutex<Shared>, move event: Event) { shared.with { mut s => s.events.push(event) } }
+
+priv fn nap(ms: u64) needs { std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    std.tasks.sleep(std.time.millis(ms.to_i64()))?
+}
+
+priv fn exchange_once(c: Control, shared: std.sync.Mutex<Shared>) needs { UsbHost, std.tasks.Tasks } fails { SessionError, std.tasks.Cancelled } {
+    let list = shared.with { mut s => s.records.clone() }
+    c.publish(list)?
+    nap(100)?
+    match c.poll()? {
+        .Empty(_) => say(shared,.Answer { rejected: false,empty: true }),
+        .Rejected(_) => say(shared,.Answer { rejected: true,empty: false }),
+        .Records { records, .. } => {
+            say(shared,.Remote { published: list,received: records })
+            say(shared,.Answer { rejected: false,empty: false })
+        },
+    }
+}
+
+// Runs until its task is cancelled, then closes the device. Any failure closes
+// the channel and opens it again after three seconds.
+pub fn control_loop(shared: std.sync.Mutex<Shared>) needs { UsbHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let session: Option<Control> = .None
+    let stopped = false
+    let last: Channel = .Absent
+    let retry = 0u64
+    try {
+        while !stopped {
+            let current = shared.with { mut s => s.studio.clone() }
+            let kept = match (session,current) {
+                (.Some(c),.Some(now)) => c.studio.same_device(now),
+                (.Some(_),.None) => false,
+                _ => true,
+            }
+            if !kept {
+                if std.mem.replace(mut session,.None) is .Some(c) { UsbHost.close(c.device) }
+                retry = 0
+            }
+            let .Some(device) = current else {
+                if last != .Absent { last = .Absent; say(shared,.State { channel: last,error: .None }) }
+                nap(CADENCE_MS)?
+                continue
+            }
+            if session.is_none() {
+                if now_ms() < retry { nap(100)?; continue }
+                if last != .Connecting { last = .Connecting; say(shared,.State { channel: last,error: .None }) }
+                let failed: Option<SessionError> = .None
+                try { session = .Some(Control.open(device)?) } catch { e => { failed = .Some(e) } }
+                if failed is .Some(e) {
+                    last = .Retrying
+                    say(shared,.State { channel: last,error: .Some(e.message()) })
+                    retry = now_ms()+RETRY_MS
+                    continue
+                }
+                last = .Connected
+                say(shared,.State { channel: last,error: .None })
+            }
+            let started = now_ms()
+            let failed: Option<SessionError> = .None
+            if session is .Some(c) {
+                try { exchange_once(c,shared)? } catch { std.tasks.Cancelled => fail std.tasks.Cancelled {}, e => { failed = .Some(e) } }
+            }
+            if failed is .Some(e) {
+                if std.mem.replace(mut session,.None) is .Some(c) { UsbHost.close(c.device) }
+                last = .Retrying
+                say(shared,.State { channel: last,error: .Some(e.message()) })
+                retry = now_ms()+RETRY_MS
+                continue
+            }
+            let spent = now_ms()-started
+            if spent < CADENCE_MS { nap(CADENCE_MS-spent)? }
+        }
+    } catch { std.tasks.Cancelled => { stopped = true } }
+    if session is .Some(c) { UsbHost.close(c.device) }
+}
+
+// A change BEACN App asked for, for diagnostics.
+pub struct Asked {
+    pub at_ms: u64
+    pub key: str
+    pub channel: u8
+    pub error: Option<str>
+}
+
+pub struct Host {
+    pub link: Link
+    pub channel: Channel = .Absent
+    pub error: Option<str> = .None
+    pub exchanges: u64 = 0
+    pub answers: bool = false    // BEACN App answered in the last five seconds
+    pub published: Vec<Record> = Vec.new()
+    pub received: Vec<Record> = Vec.new()
+    pub asked: Vec<Asked> = Vec.new()
+    priv studio: Option<Studio> = .None
+    priv scan_at: u64 = 0
+    priv seen_ms: Option<u64> = .None
+}
+
+priv fn Host.scan(mut h: Host, shared: std.sync.Mutex<Shared>, now: u64) needs { BusHost, std.sys.Fs } {
+    if now < h.scan_at { return }
+    h.scan_at = now+SCAN_MS
+    let found = find_studio()
+    if found == h.studio { return }
+    let card = if found is .Some(s) { s.card } else { Option<u32>.None }
+    h.link.set_studio(found.is_some(),card)
+    shared.with { mut s => s.studio = found.clone() }
+    h.studio = found
+}
+
+priv fn Host.exchange(mut h: Host, shared: std.sync.Mutex<Shared>, now: u64) -> Vec<Assign> {
+    let list = h.link.records(now)
+    let events = shared.with { mut s => {
+        s.records = list.clone()
+        std.mem.take(mut s.events)
+    } }
+    h.published = list
+    let commands: Vec<Assign> = Vec.new()
+    for e in move events {
+        match e {
+            .State { channel, error } => {
+                h.channel = channel
+                if channel != .Connected { h.seen_ms = .None }
+                if error.is_some() || channel == .Connected { h.error = error.clone() }
+            },
+            .Answer { rejected, .. } => {
+                h.exchanges += 1
+                if !rejected { h.seen_ms = .Some(now) }
+            },
+            .Remote { published, received } => {
+                for c in remote_commands(h.link.apps,published,received) {
+                    let again = for o in commands { if o.key == c.key { break true } } else { false }
+                    if !again { commands.push(Assign { key: c.key.clone(),channel: c.channel }) }
+                }
+                h.received = received.clone()
+            },
+        }
+    }
+    h.answers = if h.seen_ms is .Some(at) { now-at < HOST_TIMEOUT_MS } else { false }
+    commands
+}
+
+// One round of everything. Fails only when PipeWire is gone.
+pub fn Host.tick(mut h: Host, shared: std.sync.Mutex<Shared>, now: u64) needs { BusHost, std.sys.Fs } fails { LinkError } {
+    h.scan(shared,now)
+    if !h.link.tick()? { return }
+    let commands = h.exchange(shared,now)
+    if h.link.busy { return }    // BEACN App repeats what it wants
+    for c in commands {
+        let failed: Option<str> = .None
+        h.link.assign(c.key,c.channel,now) catch { LinkError { why } => { failed = .Some(why.clone()) } }
+        h.asked.push(Asked { at_ms: now,key: c.key.clone(),channel: c.channel,error: failed })
+        if h.asked.len() > REMOTE_LOG { h.asked = h.asked[1..].to_vec() }
+    }
+}

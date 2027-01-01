@@ -19,6 +19,9 @@ use std::{fmt::Write, fs, path::Path};
 mod graph_out;
 use graph_out::{apps, hex, joined, records};
 
+#[path = "support/studio.rs"]
+#[allow(dead_code)]
+mod studio;
 #[path = "support/rng.rs"]
 mod rng;
 use rng::Rng;
@@ -339,13 +342,47 @@ fn routing(r: &mut Rng) -> (String, String) {
     (format!("Y\t{}", hex(t.as_bytes())), answer)
 }
 
+/// A Studio's USB description, whole or damaged.
+fn usb(r: &mut Rng) -> (String, String) {
+    let mut d = studio::descriptors();
+    for _ in 0..r.below(4) {
+        // Most damage keeps whole entries, so it gets past the length checks.
+        let mut starts = Vec::new();
+        let mut at = 18;
+        while at < d.len() && d[at] > 0 { starts.push(at); at += d[at] as usize }
+        if starts.is_empty() { break }
+        let i = *r.pick(&starts);
+        let end = (i + d[i] as usize).min(d.len());
+        match r.below(9) {
+            // One more pipe on an interface, counted properly.
+            8 if end - i == 9 && d[i + 1] == 4 => {
+                d[i + 4] = d[i + 4].wrapping_add(1);
+                d.splice(end..end, [7, 5, *r.pick(&[0x03, 0x83, 0x81, 0x02]), 2, 0, 2, 0]);
+            }
+            0 => { let i = r.below(d.len() as u64) as usize; d[i] = r.next() as u8 }
+            1 | 2 => { let k = i + r.below((end - i) as u64) as usize; d[k] = *r.pick(&[0, 1, 2, 3, 4, 7, 9, 0x83, 0x81, 0xff]) }
+            3 => { let copy = d[i..end].to_vec(); let to = *r.pick(&starts); d.splice(to..to, copy); }
+            4 => { d.drain(i..end); }
+            5 => { let copy = vec![2 + r.below(8) as u8, *r.pick(&[1, 3, 5, 6, 7, 11, 15, 0x24, 0x25])]; let mut copy = copy; copy.resize(copy[0] as usize, r.below(4) as u8); d.splice(i..i, copy); }
+            6 => d.truncate(r.below(d.len() as u64 + 1) as usize),
+            _ => { let k = r.below(d.len() as u64) as usize; d[k] ^= 1 << r.below(8) }
+        }
+        if d.len() >= 22 && !r.one_in(8) {
+            let n = (d.len() - 18) as u16;
+            d[20..22].copy_from_slice(&n.to_le_bytes());
+        }
+    }
+    let good = beacn_link_protocol::usb_handshake::check_descriptors(&d).is_ok();
+    (format!("U\t{}", hex(&d)), (good as u8).to_string())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let [_, seed, count, dir] = &args[..] else { panic!("usage: engine_vectors SEED COUNT DIR") };
     let (mut r, dir) = (Rng(seed.parse().unwrap()), Path::new(dir));
     let (mut cases, mut expected) = (String::new(), String::new());
     for i in 0..count.parse::<u64>().unwrap() {
-        let (case, answer) = match i % 5 { 0 => wire(&mut r), 1 => rules(&mut r), 2 => settings(&mut r, dir), 3 => graph(&mut r), _ => routing(&mut r) };
+        let (case, answer) = match i % 6 { 5 => usb(&mut r), 0 => wire(&mut r), 1 => rules(&mut r), 2 => settings(&mut r, dir), 3 => graph(&mut r), _ => routing(&mut r) };
         cases += &case; cases.push('\n');
         expected += &answer; expected.push('\n');
     }
