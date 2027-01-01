@@ -1,4 +1,4 @@
-// Included only in LinX's staged Blood 0.0.28 Linux host. Read the
+// Included only in LinX's staged Blood 0.0.29 Linux host. Read the
 // compositor's acknowledged state, never the requested fullscreen flag.
 // Called during opening only, before any focus ticket can be requested.
 int32_t linx_monitor_map_ready(uint64_t handle, float x, float y, float w, float h) {

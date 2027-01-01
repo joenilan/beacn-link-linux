@@ -22,12 +22,14 @@ case ${LINX_MAP_GPU_REUSE:-0} in
         ;;
     *) echo "LINX_MAP_GPU_REUSE must be 0 or 1" >&2; exit 2 ;;
 esac
-export PATH="$PATH:$HOME/.blood/bin" BLOOD_TOOLCHAIN_AUTO=0 BLOOD_TOOLCHAIN=0.0.28
+export PATH="$PATH:$HOME/.blood/bin" BLOOD_TOOLCHAIN_AUTO=0 BLOOD_TOOLCHAIN=0.0.29
 plasma=${PLASMA_DIR:-"$PWD/../../../plasma-ui"}
 sdk=${BLOOD_SOURCE:-"$plasma/build/blood-$BLOOD_TOOLCHAIN"}
 if [[ ! -f $sdk/pkg/ui/package.blood ]] ||
-    ! grep -Eq '^[[:space:]]*version: "0\.3\.0"$' "$plasma/plasma/package.blood"; then
-    echo "Set PLASMA_DIR and BLOOD_SOURCE to the Plasma UI 0.3.0 and Blood $BLOOD_TOOLCHAIN source roots." >&2
+    ! grep -Eq '^[[:space:]]*version: "0\.4\.0"$' "$plasma/plasma/package.blood" ||
+    ! grep -Fq "Blood $BLOOD_TOOLCHAIN " "$plasma/scripts/stage-activation"; then
+    # The v0.4.0 tag has the same package version but targets Blood 0.0.28.
+    echo "Set PLASMA_DIR to Plasma UI main at d8216f9 or newer and BLOOD_SOURCE to the Blood $BLOOD_TOOLCHAIN source root." >&2
     exit 1
 fi
 if [[ -z ${BLOOD_CC:-} && -x $HOME/git/blood-lab/tools/bin/wgpu-cc ]]; then
@@ -73,8 +75,8 @@ else
     # the read-only configure query to a private copy of this exact host.
     linux="$stage/pkg/ui/linux"
     (cd "$linux" && sha256sum --check --status <<'HASHES'
-a9a6ecb5958a144a07a59190b95a594dfd40ad03ebd98a634c2bd0cc1a82f799  shell_linux.c
-ea3749efcf7cfe0839461aa74d0008ce1d1b82fd9d5b3a4b341e4b32afbb57c8  shell_linux.h
+1c810868660e3078486dae456fd91c467411927f53f597f8a9e4c3db4e2a4a0a  shell_linux.c
+5dd2ecd955d6de3fa4ae162cb1d87956d011da44806ecc4d412aea7749949fd5  shell_linux.h
 HASHES
     ) || { echo "Unsupported Blood Linux host for Sound Map geometry" >&2; exit 1; }
     # Honor the offline mixer's IDLE_POLL_MS on the verified window host.
@@ -90,8 +92,8 @@ HASHES
     # Stage the unified toolbar on the verified Linux host only. Its
     # Wayland source may already include Plasma's activation adapter.
     (cd "$sdk/pkg/ui/linux" && sha256sum --check --status <<'HASHES'
-5ac4f8fa989ed091b19b5e998c45afe12ba8d88432c09e71329581de154c9d0c  wayland_linux.c
-c44e33a498e9f99d5a065eab60aa4c5bd8e4bccb5f07a91943df07ee81fb949f  x11_linux.c
+3dae538062725fd546ff6377f243a57b6b513c20783d374a32fd65c3e8c7de52  wayland_linux.c
+e0c2083f8967c94ae3298a19e558219376927ee59dca772be75716a352bc6a11  x11_linux.c
 HASHES
     ) || { echo "Unsupported Blood Linux host for window controls" >&2; exit 1; }
     python3 -B adapters/stage_window.py "$stage"
@@ -105,7 +107,7 @@ HASHES
         adapter+=(pkg/ui/linux/{ui_linux.h,wgpu_linux.c,wayland_linux.c,linx-map-device.inc,linx-map-parent.inc})
         echo "Staged Sound Map device reuse"
     fi
-    # 0.0.28 has a text-input-v3 implementation but omits its optional
+    # 0.0.29 has a text-input-v3 implementation but omits its optional
     # bindings. Generate both files together, only inside the temporary UI.
     protocol=text-input-unstable-v3
     xml=${LINX_TEXT_INPUT_XML:-}

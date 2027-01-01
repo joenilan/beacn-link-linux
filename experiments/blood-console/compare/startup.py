@@ -4,7 +4,7 @@ from pathlib import Path
 import statistics
 import sys
 
-GPU_SHA = "1f11d9bb31898c650e35298c1d50113e1968fa70fc6e447b5fa5ffe32689ce92"
+GPU_SHA = "7dedba8107602987fc8f1f6aa7805bce5100cd2d0f02ec713e951b79197f0dd7"
 PREFIX = "LINX_OPEN_V1 "
 # Marks are taken immediately before these statements. Store them in the
 # renderer until present returns so no file I/O delays the timed work.

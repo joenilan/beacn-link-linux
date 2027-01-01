@@ -1,8 +1,11 @@
 # LinX Blood port milestones
 
-**0.2.0 Beta 2 · 2026-12-30.** The console, meter and preview builder
-use Blood 0.0.28. The console and Wayland activation adapter use Plasma UI
-0.3.0. The [private checks](../experiments/blood-console/README.md#validation)
+**Current source · 2026-12-31.** The console, meter and preview builder
+use Blood 0.0.29 and Plasma UI main `4fbe069e`. This is newer than the
+published Beta 2 and has not been released.
+
+**0.2.0 Beta 2 · 2026-12-30.** This release uses Blood 0.0.28. Its console
+and Wayland activation adapter use Plasma UI 0.3.0. The [private checks](../experiments/blood-console/README.md#validation)
 cover the new viewer. The [optional Orca integration](../integrations/orca)
 keeps gain announcements in dB on the separate reader build.
 
@@ -1304,6 +1307,7 @@ dependency versions, environment, outcome and any remaining gap below.
 
 | Date | Scope | Evidence | Remaining gap |
 | --- | --- | --- | --- |
+| 2026-12-31 | M6/M9 · Blood 0.0.29 SDK `e81cbcb1`, Plasma UI main `4fbe069e`, Rust 1.100.1 | 151 console tests passed on Fedora 44, with and without GPU reuse. Seven meter tests, 20 private PipeWire checks, 19 KWin checks, Settings and Orca passed. Japanese composition, commit, copy and Backspace passed in the picker with IBus Anthy on private KWin. Fractional scaling checked at 125%, 150% and 200%. | No Debian build, physical Studio test, hardware GPU run, install or publication. |
 | 2026-12-30 | M4 · LinX script for Orca 50.3, private Xvfb, reader `a77c0d49` | All four faders announced one gain value without a percentage. Eleven adjustments, refocus at both bounds, mute, search and both Sound Map layouts passed. App volume percentages remained intact. | Requires the optional reader build and Orca script. Synthesizer commands checked, no audio captured. |
 | 2026-12-30 | M6/M9 · Blood 0.0.28 SDK `c3b7430d`, Plasma UI 0.3.0 `dccb42dd`, Rust 1.100.1 | 151 console tests passed on Fedora 44 and Debian 13. Seven meter tests, private Xvfb Settings, Orca, Sway input and KWin desktop checks passed. Debian viewer requires glibc 2.38. | No physical Studio test, install or publication. |
 | 2026-12-28 | M7/M9 · Approved viewer refresh, Blood 0.0.25 `7da9b11c`, Plasma `285ed251` | The installed viewer and the viewer reopened from the tray matched the tested binary. Verified the KWin identity, five private channels, menu and login commands. The same Rust `b38679fd` process kept the session. Both comparisons matched all 34 links, 21 nodes, one stream, 18 endpoints, four profiles, two defaults and eight saved file hashes. | No live fader movement or volume changes during the refresh. |

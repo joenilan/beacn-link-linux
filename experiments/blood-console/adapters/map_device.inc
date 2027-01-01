@@ -36,6 +36,7 @@ bool linx_copy_device(UiGpu *map, UiGpu *mixer) {
     LINX_RETAIN(quad_pso, RenderPipeline);
     LINX_RETAIN(vibrancy_pso, RenderPipeline);
     LINX_RETAIN(glyph_pso, RenderPipeline);
+    LINX_RETAIN(color_glyph_pso, RenderPipeline);
     LINX_RETAIN(tri_pso, RenderPipeline);
     LINX_RETAIN(stroke_pso, RenderPipeline);
     LINX_RETAIN(image_pso, RenderPipeline);

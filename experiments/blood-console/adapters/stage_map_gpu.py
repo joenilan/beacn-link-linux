@@ -23,16 +23,16 @@ def stage(root):
             or any(p.resolve() != p for p in (gpu, header, wayland, shell, main))):
         raise ValueError("expected a private LinX build workspace")
     for path, digest in (
-        (gpu, "1f11d9bb31898c650e35298c1d50113e1968fa70fc6e447b5fa5ffe32689ce92"),
-        (header, "15266c81676d56b7cce196cd58dca6e3eb26b587a06a8dbcaa6b40c7f332971c"),
+        (gpu, "7dedba8107602987fc8f1f6aa7805bce5100cd2d0f02ec713e951b79197f0dd7"),
+        (header, "3d8797a03c00c89498f1308ec3109e5b4de44b9123117d46a2c94ff7bc003aff"),
     ):
         if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-            raise ValueError(f"unsupported Blood 0.0.28 host file {path.name}")
+            raise ValueError(f"unsupported Blood 0.0.29 host file {path.name}")
 
     # The launcher already pins the Wayland host before staging activation.
     # Mark only an actual layer-shell overlay, never the xdg or X11 fallback.
     h = replace_once(header.read_text(), "} UiSurface;", "    bool linx_overlay;\n} UiSurface;")
-    opening = "    s->gpu = ui_gpu_create(&sd, gw, gh, es);"
+    opening = "    s->gpu = ui_gpu_create(&sd, s->w_pt, s->h_pt, effective_scale(s));"
     wl = replace_once(wayland.read_text(), opening, """
     sd.linx_overlay = reg->surface && reg->request.layer == ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
 """ + opening)

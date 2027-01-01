@@ -219,7 +219,7 @@ processes connected by a private Unix socket.
   Rust version
 
 To try the interface with sample data (no BEACN hardware or audio needed), set up
-the [Blood 0.0.28 and Plasma UI 0.3.0 prerequisites](experiments/blood-console/README.md#local-trial),
+the [Blood 0.0.29 and Plasma UI prerequisites](experiments/blood-console/README.md#local-trial),
 then run:
 
 ```sh

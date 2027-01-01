@@ -249,7 +249,7 @@ fn mixer(s: State, mut v: ui.View<Msg>) {
             v.describe_live_polite()
             if !s.map.monitor.enabled { accent_button(s,mut v,p) }
             else if s.map.unsaved { v.text("unsaved","Appearance is session-only",foot) }
-            else { v.text("runtime","Blood 0.0.28   /   Plasma UI 0.3.0",foot) }
+            else { v.text("runtime","Blood 0.0.29   /   Plasma UI 0.4.0",foot) }
         }
     }
 }
