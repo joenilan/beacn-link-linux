@@ -70,3 +70,6 @@ pub fn set_autostart(path: str, on: bool, program: str, args: [str]) needs { std
         std.sys.Fs.remove(path) catch { e => fail .Store { error: .Io { error: e.clone() } } }
     }
 }
+
+// LinX's own entry, in the same folder as its other settings.
+pub fn autostart_path(config: str) -> str { "${config}/../autostart/io.github.linx.desktop" }

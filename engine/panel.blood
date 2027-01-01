@@ -1,0 +1,73 @@
+namespace engine
+
+// The window's settings (LXS1) and appearance (LXP1). Ported from
+// app-gpui/src/link_ui/settings.rs and preferences/appearance/companion.rs.
+const SET_CONNECT: u8 = 1
+const SET_LOGIN: u8 = 2
+const SET_BACKGROUND: u8 = 4
+const SET_UPDATES: u8 = 8
+const SET_EDIT: u8 = 16
+
+pub struct Panel {
+    priv last: Vec<u8> = Vec.new()
+    priv count: u64 = 0
+    priv waiting: bool = false
+}
+
+// The message to send, when something changed or an action finished.
+fn Panel.message(mut p: Panel, flags: u8, updates: u8, failed: Option<bool>) -> Option<Vec<u8>> {
+    if failed.is_some() || p.last.is_empty() || p.last[5] != flags || p.last[6] != updates {
+        p.count += 1
+        let b = Vec.new<u8>()
+        b.push_str("LXS1")
+        for x in [0u8,flags,updates,bit8(failed == .Some(true))] { b.push(x) }
+        push_le(mut b,p.count,8)
+        p.last = b
+        p.waiting = true
+    }
+    if p.waiting { .Some(p.last.clone()) } else { .None }
+}
+
+// 1 connects at start or not, 2 starts at login or not, 3 with or without the
+// window, 4 looks for updates by itself, 5 looks now, 6 quits. It must quote
+// the last message exactly.
+fn Panel.action(p: Panel, b: [u8]) -> Option<u8> {
+    if p.waiting || b.len != 16 || p.last.is_empty() { return .None }
+    let quoted = b.to_vec()
+    quoted[4] = 0
+    if quoted != p.last { return .None }
+    let flags = p.last[5]
+    let allowed = match b[4] {
+        1 | 2 | 4 | 6 => true,
+        3 => (flags & SET_LOGIN) != 0,
+        5 => p.last[6] != 1 && p.last[6] != 5,
+        _ => false,
+    }
+    if allowed && (flags & SET_EDIT) != 0 { .Some(b[4]) } else { .None }
+}
+
+// ---------- appearance ----------
+pub struct Look {
+    priv heard: u64 = 0
+    priv last: Vec<u8> = Vec.new()
+}
+
+fn Look.message(mut k: Look, s: Style, unsaved: bool) -> Option<Vec<u8>> {
+    let b = Vec.new<u8>()
+    b.push_str("LXP1")
+    for x in [128 | bit8(unsaved),bit8(s.light) | (bit8(s.minimal) << 1) | (s.accent << 2),0u8,0u8] { b.push(x) }
+    push_le(mut b,k.heard,8)
+    if b == k.last { .None } else { .Some(b) }
+}
+
+// Only what was edited, so an older window can't undo another choice.
+fn Look.edit(mut k: Look, now: Style, b: [u8]) -> Style {
+    if b.len != 16 || b[0..4] != std.bytes.of_str("LXP1") || b[4] < 1 || b[4] > 7 || b[6] != 0 || b[7] != 0
+        || (b[5] >> 2) > 4 || std.bytes.load_u64_le(b,8) != k.heard+1 { return now }
+    k.heard += 1
+    Style {
+        light: if (b[4] & 1) != 0 { (b[5] & 1) != 0 } else { now.light },
+        minimal: if (b[4] & 2) != 0 { (b[5] & 2) != 0 } else { now.minimal },
+        accent: if (b[4] & 4) != 0 { b[5] >> 2 } else { now.accent }
+    }
+}

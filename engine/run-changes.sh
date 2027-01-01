@@ -16,13 +16,13 @@ for call in $(grep -o '^[a-z].*\blb_[a-z_]*(struct link_bus\|^struct link_bus \*
 done
 cc -std=gnu11 -D_GNU_SOURCE -O2 -fPIC -Wall -Wextra -Werror "${rename[@]}" -c fake_bus.c -o build/fake_bus.o
 # The same engine with the fake in place of link_bus.c.
-cp -- *.blood fake_bus.c usb.c meters.c instance.c tray.c "$work/engine/"
-sed -i 's/c_sources: \["watch.c", "usb.c", "meters.c", "instance.c", "tray.c"\]/c_sources: ["fake_bus.c", "usb.c", "meters.c", "instance.c", "tray.c"]/' "$work/engine/package.blood"
-grep -q 'c_sources: \["fake_bus.c", "usb.c", "meters.c", "instance.c", "tray.c"\]' "$work/engine/package.blood"
+cp -- *.blood fake_bus.c usb.c meters.c instance.c tray.c fake_window.c shortcut.c "$work/engine/"
+sed -i 's/c_sources: \["watch.c", "usb.c", "meters.c", "instance.c", "tray.c", "window.c", "shortcut.c"\]/c_sources: ["fake_bus.c", "usb.c", "meters.c", "instance.c", "tray.c", "fake_window.c", "shortcut.c"]/' "$work/engine/package.blood"
+grep -q 'c_sources: \["fake_bus.c", "usb.c", "meters.c", "instance.c", "tray.c", "fake_window.c", "shortcut.c"\]' "$work/engine/package.blood"
 exec 9>"$HOME/.cache/blood-heavy.lock"
 flock 9
 (cd "$work/engine" && blood build engine.main --release -o "$PWD/../blood")
-(cd ../app-core && cargo rustc --release --locked --features guarded-map --example engine_drive \
+(cd ../app-core && cargo rustc --release --locked --features blood-control,perf-harness --example engine_drive \
     -- "${wrap[@]}" -C link-arg="$PWD/../engine/build/fake_bus.o")
 flock -u 9
 rust=$(realpath -e ../app-core/target/release/examples/engine_drive)
@@ -59,8 +59,13 @@ for i in "${!pids[@]}"; do
     at=$(( seed * 1000000 + i * each + ${line:-1} - 1 ))
     echo "Different: seed $at, studio $(( i % 4 != 0 ))" >&2
     compare "$i-full" $(( i % 4 != 0 )) "$at" 1 full || true
-    diff <(head -n 400 "$work/$i-full/expected") <(head -n 400 "$work/$i-full/got") | head -n 4 | cut -c1-3000 >&2 || true
+    [[ -z ${LINX_KEEP:-} ]] || cp -r -- "$work/$i-full" "$LINX_KEEP/$at"
+    diff <(head -n 400 "$work/$i-full/expected") <(head -n 400 "$work/$i-full/got") | head -n 4 | cut -c1-9000 >&2 || true
 done
 (( failed == 0 )) || exit 1
-[[ -z ${LINX_ENGINE_STATS:-} ]] || cat "$work"/[0-9]*/expected | tr ';' '\n' | sed -E 's/ [0-9]+$//' | sort | uniq -c | sort -rn | head -40
+if [[ -n ${LINX_ENGINE_STATS:-} ]]; then # what the actions came to, in one readable batch
+    compare stats 1 "$seed" 300 full
+    awk '/^C,/ {tag = substr($1, 11, 2)} /^[CE]/ && $3 ~ /^4c584131/ {print "request", tag, "answer", substr($3, 9, 2)}
+        !/^[CEK]/ {print substr($1, 1, 1), $2}' "$work/stats/expected" | sort | uniq -c | sort -k2,5 -k1,1rn
+fi
 echo "PASS $(( each * jobs )) random sessions of about $ops actions, seed $seed: identical results, states and native calls"

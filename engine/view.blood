@@ -1,0 +1,454 @@
+namespace engine
+
+// What the window shows, and the message that carries it there (LXV2). Ported
+// from app-core/src/link/monitor.rs and the index in link/map.rs.
+@derive(Copy, Eq)
+pub enum Phase { Starting, Running, Paused, Retrying }
+
+@derive(Eq)
+pub struct Row {
+    pub id: u32
+    pub streams: Vec<StreamId>   // in order
+}
+
+@derive(Copy, Eq)
+pub struct Device {
+    pub id: u32
+    pub object: SinkId
+}
+
+// Numbers the window uses for what it shows. One is never used twice, so a
+// late request can't reach another application or output.
+pub struct Index {
+    pub epoch: u64 = 0           // counts connections to PipeWire
+    pub generation: u64 = 0
+    priv next: u32 = 0
+    pub apps: std.BTreeMap<str,Row> = std.BTreeMap.new()
+    pub outputs: std.BTreeMap<str,Device> = std.BTreeMap.new()
+}
+
+pub struct Shown {
+    pub name: str                // node.name
+    pub description: str
+    pub object: Option<SinkId>   // none for the Studio, which is four channels
+}
+
+pub struct View {
+    pub phase: Phase = .Starting
+    pub epoch: u64 = 0
+    pub studio: bool = false
+    pub ready: bool = false      // all channels can carry sound
+    pub host: bool = false       // BEACN App answers
+    pub levels: [Level; 4] = [Level {}; 4]
+    pub outputs: Vec<Shown> = Vec.new()
+    pub default_output: Option<str> = .None
+    pub local: bool = false
+    pub volume: Option<f32> = .None
+    pub mute: bool = false
+    pub apps: Vec<App> = Vec.new()
+    pub index: Index = Index {}
+    pub origin: Origin = Origin {}
+    pub streams: std.BTreeMap<StreamId,(u16,bool)> = std.BTreeMap.new()   // their own volume and mute
+    pub undo: Option<u64> = .None
+}
+
+// 0 once the numbers run out, which nothing accepts.
+priv fn Index.mint(mut i: Index) -> u32 {
+    if i.next == 4294967295 { return 0 }
+    i.next += 1
+    i.next
+}
+
+pub fn Index.row(i: Index, key: str) -> u32 { if i.apps.get_cloned(key) is .Some(r) { r.id } else { 0 } }
+
+pub fn Index.output(i: Index, name: str) -> u32 { if i.outputs.get_cloned(name) is .Some(o) { o.id } else { 0 } }
+
+priv fn Index.updated(old: Index, v: View, generation: u64, apps: [(str,Vec<StreamId>)]) -> Index {
+    let same = old.epoch == v.epoch
+    let now = Index { epoch: v.epoch,generation: generation,next: old.next }
+    if v.phase != .Running { return now }
+    for a in apps {
+        let ids = a.1.clone()
+        ids.sort_by_key { id => id }
+        let known: Option<u32> = if old.apps.get_cloned(a.0) is .Some(r) { if same && r.streams == ids { .Some(r.id) } else { .None } } else { .None }
+        let id = if known is .Some(n) { n } else { now.mint() }
+        now.apps.insert(a.0.clone(),Row { id: id,streams: ids })
+    }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for o in v.outputs {
+        // Two with one name can't be told apart, so neither gets a number.
+        if !seen.insert(o.name.clone()) { let _ = now.outputs.remove(o.name); continue }
+        let .Some(object) = o.object else { continue }
+        if object.serial == 0 || o.name.is_empty() { continue }
+        let known: Option<u32> = if old.outputs.get_cloned(o.name) is .Some(d) { if same && d.object == object { .Some(d.id) } else { .None } } else { .None }
+        let id = if known is .Some(n) { n } else { now.mint() }
+        now.outputs.insert(o.name.clone(),Device { id: id,object: object })
+    }
+    now
+}
+
+// The same rows, places and choices, whatever the volumes are. A place can
+// change without changing what is shown, and an older request is then refused.
+pub fn View.same_routes(a: View, b: View) -> bool {
+    if a.phase != b.phase || a.undo != b.undo || a.epoch != b.epoch || a.index.epoch != b.index.epoch
+        || a.index.generation != b.index.generation || a.origin != b.origin || a.index.apps != b.index.apps
+        || a.index.outputs != b.index.outputs || a.default_output != b.default_output || a.local != b.local
+        || a.apps.len() != b.apps.len() { return false }
+    for i in 0..a.apps.len() {
+        if a.apps[i].key != b.apps[i].key || a.apps[i].channel != b.apps[i].channel || a.apps[i].pinned != b.apps[i].pinned
+            || a.apps[i].remembered != b.apps[i].remembered { return false }
+    }
+    true
+}
+
+// Everything but the undo and whether BEACN App answers, from one look.
+pub fn View.follow(mut v: View, l: Link) {
+    v.phase = .Running
+    v.studio = l.studio
+    v.ready = l.graph.status.complete()
+    v.levels = l.graph.levels
+    v.local = l.local
+    v.outputs.clear()
+    let linx: Option<str> = .None
+    for o in l.graph.outputs {
+        if !is_linx_output(o.name) { v.outputs.push(Shown { name: o.name.clone(),description: o.description.clone(),object: .Some(o.id()) }) }
+        else if linx.is_none() { linx = .Some(o.name.clone()) }
+    }
+    // The four channels are one choice: the whole LinX setup.
+    if linx is .Some(name) { v.outputs.push(Shown { name: name.clone(),description: LINX_SHOWN,object: .None }) }
+    v.volume = .None
+    v.mute = false
+    v.default_output = l.graph.default_output.clone()
+    if l.graph.default_output is .Some(name) {
+        for o in l.graph.outputs { if o.name == name { v.volume = o.volume; v.mute = o.mute; break } }
+        if is_linx_output(name) { v.default_output = linx }
+    }
+    v.apps = l.apps.clone()
+    v.streams.clear()
+    let members: std.BTreeMap<str,Vec<StreamId>> = std.BTreeMap.new()
+    for s in l.graph.streams {
+        let key = s.app_key()
+        let ids = members.get_cloned(key) ?? Vec.new<StreamId>()
+        ids.push(s.id())
+        members.insert(key,ids)
+        if s.volume is .Some(volume) { v.streams.insert(s.id(),(volume,s.mute)) }
+    }
+    let list: Vec<(str,Vec<StreamId>)> = Vec.new()
+    for a in v.apps { list.push((a.key.clone(),members.get_cloned(a.key) ?? Vec.new<StreamId>())) }
+    v.index = v.index.updated(v,l.graph.status.generation,list)
+    v.origin = l.origin_now()
+}
+
+// With no connection there is nothing to show. The numbers stay used.
+pub fn View.empty(mut v: View, phase: Phase) {
+    let index = std.mem.replace(mut v.index,Index {})
+    let origin = std.mem.replace(mut v.origin,Origin {})
+    let streams = std.mem.take(mut v.streams)
+    v = View { phase: phase,epoch: v.epoch,index: index,origin: origin,streams: streams,undo: v.undo }
+}
+
+// ---------- pages ----------
+const BADGES: u64 = 4
+const MAX_PAGES: u64 = 64
+
+struct Bank {
+    devices: Vec<str> = Vec.new()
+    apps: Vec<(u64,u8)> = Vec.new()   // which one, and where it is on this page
+}
+
+struct Layout {
+    banks: Vec<Bank> = Vec.new()
+    truncated: bool = false
+    counts: [u16; 4] = [0u16; 4]
+    active: u8 = 0
+}
+
+priv fn link_in(n: u8) -> u8 { if n >= 1 && n <= 4 { n } else { 0 } }
+
+priv fn View.present(v: View, name: str) -> bool {
+    for o in v.outputs { if o.name == name && o.object.is_some() { return true } }
+    false
+}
+
+priv fn View.here(v: View) -> Option<str> {
+    let .Some(name) = v.default_output.clone() else { return .None }
+    if v.present(name) { .Some(name) } else { .None }
+}
+
+// Where a row is drawn: a channel or 0, and a device of this PC. What the
+// graph confirms wins over what was saved.
+fn View.place_shown(v: View, a: App) -> (u8, Option<str>) {
+    if v.index.apps.get_cloned(a.key) is .Some(row) {
+        match v.origin.observed(row.streams) {
+            .Some(.Device(id)) => for o in v.outputs {
+                if o.object == .Some(id) && v.index.output(o.name) != 0 { return (0,.Some(o.name.clone())) }
+            },
+            .Some(.Link(n)) => return (link_in(n),.None),
+            .Some(.Default) => return (0,.None),
+            .None => (),
+        }
+    }
+    match a.pinned {
+        .Some(.Channel(n)) => return (link_in(n),.None),
+        .Some(.Device(name)) => if v.present(name) { return (0,.Some(name.clone())) },
+        .None => (),
+    }
+    if v.local { return (0,v.here()) }
+    if a.pinned.is_some() { (link_in(a.remembered ?? 0),.None) } else { (link_in(a.remembered ?? a.channel),.None) }
+}
+
+priv fn index_of(list: [str], name: str) -> Option<u64> {
+    for i in 0..list.len { if list[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn Bank.takes(b: Bank, device: Option<str>) -> bool {
+    if b.apps.len() >= BADGES { return false }
+    if device is .Some(d) { b.devices.len() < 2 || index_of(b.devices,d).is_some() } else { true }
+}
+
+// Four applications and two devices on a page, an application always beside
+// its device. Requests are checked against exactly these pages.
+fn View.layout(v: View) -> Layout {
+    let out = Layout {}
+    out.banks.push(Bank {})
+    for n in 0..v.apps.len() {
+        let (route,device) = v.place_shown(v.apps[n])
+        if route != 0 {
+            let i = route.to_u64()-1
+            if out.counts[i] < 65535 { out.counts[i] += 1 }
+            if v.apps[n].running && !v.apps[n].mute && v.apps[n].volume != .Some(0) && v.apps[n].channel == route { out.active = out.active | (1u8 << i.to_u8()) }
+        }
+        let at = out.banks.len()
+        for i in 0..out.banks.len() { if out.banks[i].takes(device) { at = i; break } }
+        if at == out.banks.len() {
+            if at == MAX_PAGES { out.truncated = true; continue }
+            out.banks.push(Bank {})
+        }
+        let key = route
+        if device is .Some(d) {
+            if index_of(out.banks[at].devices,d).is_none() { out.banks[at].devices.push(d.clone()) }
+            key = 5+(index_of(out.banks[at].devices,d) ?? 0).to_u8()
+        }
+        out.banks[at].apps.push((n,key))
+    }
+    for o in v.outputs {
+        if o.object.is_none() { continue }
+        let at = MAX_PAGES
+        let placed = for i in 0..out.banks.len() {
+            if index_of(out.banks[i].devices,o.name).is_some() { break true }
+            if at == MAX_PAGES && out.banks[i].devices.len() < 2 { at = i }
+        } else { false }
+        if placed { continue }
+        if at == MAX_PAGES {
+            if out.banks.len() == MAX_PAGES { out.truncated = true; break }
+            out.banks.push(Bank {})
+            at = out.banks.len()-1
+        }
+        out.banks[at].devices.push(o.name.clone())
+    }
+    out
+}
+
+// ---------- the message ----------
+const HEADER: u64 = 216
+const PAGE: u64 = 512
+const OUTPUT_RECORD: u64 = 48
+const APP_RECORD: u64 = 104
+const PERIOD_MS: u64 = 33
+const HAS_OUTPUT_INFO: u8 = 4
+const HAS_STUDIO: u8 = 8
+const STUDIO_CURRENT: u8 = 16
+const STUDIO_HIDDEN: u8 = 32
+const STUDIO_READY: u8 = 64
+const HAS_MIXER_INFO: u8 = 128
+
+// Whole characters only, leaving a zero at the end.
+priv fn put_text(mut b: Vec<u8>, at: u64, room: u64, text: str) {
+    let used = 0u64
+    for c in text.chars() {
+        if c < 0x20 || (c >= 0x7F && c <= 0x9F) { continue }
+        let one: str = ""
+        one.push_char(c)
+        let bytes = std.bytes.of_str(one)
+        if used+bytes.len() >= room { break }
+        for x in bytes { b[at+used] = x; used += 1 }
+    }
+}
+
+priv fn put_u32(mut b: Vec<u8>, at: u64, n: u32) { for i in 0u64..4 { b[at+i] = ((n >> (i*8).to_u32()) & 255).to_u8() } }
+
+priv fn put_u64(mut b: Vec<u8>, at: u64, n: u64) { for i in 0u64..8 { b[at+i] = ((n >> (i*8)) & 255).to_u8() } }
+
+priv fn put_u16(mut b: Vec<u8>, at: u64, n: u16) {
+    b[at] = (n & 255).to_u8()
+    b[at+1] = (n >> 8).to_u8()
+}
+
+fn push_le(mut b: Vec<u8>, n: u64, bytes: u64) { for i in 0..bytes { b.push(((n >> (i*8)) & 255).to_u8()) } }
+
+priv fn icon_name(a: App) -> str {
+    for name in [a.icon.clone(),a.binary.clone()] {
+        if name.is_empty() || name.len() >= 48 || name.starts_with(".") { continue }
+        let plain = true
+        for c in std.bytes.of_str(name) {
+            let letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            if !letter && c != '.' && c != '_' && c != '-' { plain = false }
+        }
+        if plain { return name.clone() }
+    }
+    ""
+}
+
+// The one Studio entry, unless something else has its name.
+priv fn View.studio_entry(v: View) -> Option<str> {
+    let found: Option<str> = .None
+    for o in v.outputs {
+        if o.object.is_some() { continue }
+        if found.is_some() { return .None }
+        found = .Some(o.name.clone())
+    }
+    let .Some(name) = found else { return .None }
+    let same = 0u64
+    for o in v.outputs { if o.name == name { same += 1 } }
+    if name.is_empty() || same != 1 { .None } else { .Some(name) }
+}
+
+priv fn View.levels_known(v: View, key: str) -> bool {
+    let .Some(row) = v.index.apps.get_cloned(key) else { return false }
+    for id in row.streams { if !v.streams.contains(id) { return false } }
+    !row.streams.is_empty()
+}
+
+priv fn View.head(v: View, hidden: std.BTreeSet<str>, l: Layout) -> Vec<u8> {
+    let b = Vec.new<u8>()
+    for _ in 0..HEADER { b.push(0) }
+    put_text(mut b,0,5,"LXV2")
+    b[4] = match v.phase { .Starting => 1, .Running => 2, .Paused => 3, .Retrying => 4 }
+    b[5] = bit8(v.local) | HAS_OUTPUT_INFO | HAS_MIXER_INFO | (bit8(l.truncated) << 1)
+    b[6] = l.banks.len().to_u8()
+    b[7] = l.active
+    b[49] = if v.host { 3 } else if v.studio { 2 } else { 1 }
+    let linked = 0u16
+    for a in v.apps { if a.channel > 0 && linked < 65535 { linked += 1 } }
+    put_u16(mut b,50,linked)
+    if v.phase == .Running && v.local {
+        if v.volume is .Some(volume) { if volume.is_finite() && volume >= 0.0 {
+            put_u16(mut b,18,(volume.min(1.0)*65535.0).round().to_u16())
+            b[26] = 1 | (bit8(v.mute) << 1)
+        } }
+    }
+    if v.studio_entry() is .Some(name) {
+        b[5] = b[5] | HAS_STUDIO
+        if v.default_output == .Some(name.clone()) { b[5] = b[5] | STUDIO_CURRENT }
+        else if hidden.contains(name) { b[5] = b[5] | STUDIO_HIDDEN }
+        if v.studio && v.ready { b[5] = b[5] | STUDIO_READY }
+    }
+    for i in 0u64..4 {
+        let level = v.levels[i]
+        put_u16(mut b,8+i*2,l.counts[i])
+        if v.phase != .Running || !level.known || !level.volume.is_finite() || level.volume < 0.0 { continue }
+        b[16+i*8] = 1
+        b[17+i*8] = bit8(level.mute)
+        put_u32(mut b,20+i*8,level.volume.min(1.0).to_bits())
+    }
+    b
+}
+
+priv fn bit8(on: bool) -> u8 { if on { 1 } else { 0 } }
+
+fn View.message(v: View, hidden: std.BTreeSet<str>) -> Vec<u8> {
+    let l = v.layout()
+    let b = v.head(hidden,l)
+    for bank in l.banks {
+        let page = b.len()
+        for _ in 0..PAGE { b.push(0) }
+        for i in 0..bank.devices.len() {
+            let at = page+i*OUTPUT_RECORD
+            let name = bank.devices[i].clone()
+            let id = v.index.output(name)
+            for o in v.outputs {
+                if o.name != name || o.object.is_none() { continue }
+                put_text(mut b,at,42,o.description)
+                if b[at] == 0 { put_text(mut b,at,42,"Output") }
+                break
+            }
+            // One that can't be told apart isn't marked as anything.
+            if id != 0 && v.default_output == .Some(name.clone()) { b[at+42] = 1 }
+            else if id != 0 && hidden.contains(name) { b[at+42] = 2 }
+            put_u32(mut b,at+44,id)
+        }
+        for i in 0..bank.apps.len() {
+            let at = page+96+i*APP_RECORD
+            let a = v.apps[bank.apps[i].0].clone()
+            b[at] = bank.apps[i].1
+            b[at+1] = 1 | (bit8(a.running) << 1) | (bit8(a.mute) << 2)
+            // Only when every stream told its volume may all be set at once.
+            b[at+2] = 255
+            if a.volume is .Some(n) { if v.levels_known(a.key) { b[at+2] = ((std.num.min(n,1000)+5)/10).to_u8() } }
+            b[at+3] = link_in(a.remembered ?? 0)
+            put_u32(mut b,at+4,v.index.row(a.key))
+            put_text(mut b,at+8,48,a.name)
+            put_text(mut b,at+56,48,icon_name(a))
+        }
+    }
+    b
+}
+
+// ---------- one window's messages ----------
+pub struct Encoder {
+    priv last: Option<View> = .None
+    priv frame: Vec<u8> = Vec.new()
+    pub revision: u64 = 0
+    priv ready: bool = false     // the window can be drawn, so it may pause and connect
+    priv fresh: [Fresh; 8] = [Fresh {}; 8]
+    priv hidden: std.BTreeSet<str> = std.BTreeSet.new()
+    priv stale: bool = true
+}
+
+pub fn Encoder.set_ready(mut e: Encoder) { if !e.ready { e.ready = true; e.stale = true } }
+
+pub fn Encoder.set_hidden(mut e: Encoder, hidden: std.BTreeSet<str>) { if e.hidden != hidden { e.hidden = hidden.clone(); e.stale = true } }
+
+priv fn Encoder.changed(e: Encoder, next: [u8]) -> bool {
+    if e.frame.len() != next.len || e.frame[0..48] != next[0..48] { return true }
+    e.frame[HEADER..e.frame.len()] != next[HEADER..next.len]
+}
+
+// Call this whenever the view may differ. The number only moves when something
+// did, so a request that quotes it is about what the user really saw.
+pub fn Encoder.show(mut e: Encoder, v: View, parity: u8) {
+    let next = v.message(e.hidden)
+    next[27] = bit8(v.undo.is_some())
+    next[34] = if e.ready { 3 } else { 1 }
+    next[35] = 1
+    next[42] = 2
+    next[43] = if e.frame.len() > 43 { e.frame[43] } else { 0 }
+    let moved = if e.last is .Some(old) { !old.same_routes(v) || old.streams != v.streams || old.volume != v.volume } else { false }
+    if moved || e.changed(next) { e.revision += 1 }
+    put_u64(mut next,208,e.revision)
+    if e.last is .Some(old) { if old.epoch != v.epoch || old.phase != v.phase { e.fresh = [Fresh {}; 8] } }
+    e.frame = next
+    e.frame[43] = parity
+    e.last = .Some(v.clone())
+    e.stale = false
+}
+
+pub fn Encoder.needs_show(e: Encoder) -> bool { e.stale }
+
+// The message as it goes out now, with live levels in it.
+pub fn Encoder.bytes(mut e: Encoder, parity: u8, readings: [Option<Reading>; 8], now_ms: u64) -> [u8] {
+    e.frame[43] = parity
+    for n in 0u64..8 {
+        let at = 48+n*20
+        let listen = if e.last is .Some(v) {
+            v.phase == .Running && (n >= 4 || !v.local || ((e.frame[7] >> n.to_u8()) & 1) != 0)
+        } else { false }
+        let got = e.fresh[n].accept(if listen { readings[n] } else { Option<Reading>.None },now_ms)
+        // Bytes 1 to 3 belong to the header.
+        e.frame[at] = bit8(got.is_some())
+        let values = if got is .Some(r) { [r.peak[0],r.peak[1],r.rms[0],r.rms[1]] } else { [0.0f32; 4] }
+        for i in 0u64..4 { put_u32(mut e.frame,at+4+i*4,values[i].to_bits()) }
+    }
+    e.frame[0..e.frame.len()]
+}

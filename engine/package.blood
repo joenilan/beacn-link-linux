@@ -4,9 +4,9 @@ Package {
     test_caps: [.Env, .Fs]
     toolchain: "0.0.29"
     ffi: Ffi {
-        symbols: ["lb_*", "li_*", "lm_*", "st_*", "lu_*", "lw_*"]
+        symbols: ["lb_*", "li_*", "lm_*", "st_*", "lu_*", "lw_*", "lv_*", "lk_*"]
         linux: Link {
-            c_sources: ["watch.c", "usb.c", "meters.c", "instance.c", "tray.c"]
+            c_sources: ["watch.c", "usb.c", "meters.c", "instance.c", "tray.c", "window.c", "shortcut.c"]
             c_flags: ["-std=gnu11", "-D_GNU_SOURCE", "-DBCL_GUARDED_MAP", "-I/usr/include/pipewire-0.3", "-I/usr/include/spa-0.2", "-I/usr/include/libusb-1.0"]
             libs: ["pipewire-0.3", "usb-1.0", "systemd"]
         }

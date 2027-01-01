@@ -1,0 +1,44 @@
+namespace engine
+
+// The Sound map's keyboard shortcut. The desktop owns the key: it asks once,
+// and its settings can change it. See shortcut.c.
+pub extern service ShortcutHost {
+    fn open() -> u64 = "lk_open"
+    fn close(shortcut: u64) = "lk_close"
+    fn poll(shortcut: u64) -> i32 = "lk_poll"
+    fn text(shortcut: u64, mut text: [u8]) -> i32 = "lk_text"
+}
+
+pub struct Shortcut {
+    priv raw: u64                // 0 once there is none
+    priv told: bool = false
+    priv notes: Vec<str> = Vec.new()
+}
+
+pub fn Shortcut.open() -> Shortcut needs { ShortcutHost } {
+    let k = Shortcut { raw: ShortcutHost.open() }
+    if k.raw == 0 { k.notes.push("no Sound map shortcut: the desktop's bus can't be reached") }
+    k
+}
+
+pub fn Shortcut.close(move k: Shortcut) needs { ShortcutHost } { ShortcutHost.close(k.raw) }
+
+// How often it was pressed since the last look. Never waits.
+pub fn Shortcut.presses(mut k: Shortcut) -> u64 needs { ShortcutHost } {
+    if k.raw == 0 { return 0 }
+    let n = ShortcutHost.poll(k.raw)
+    if k.told && n >= 0 { return n.to_u64() }
+    let text: [u8; 128] = [0u8; 128]
+    let used = ShortcutHost.text(k.raw,mut text)
+    let words = std.text.from_utf8_lossy(text[0..used.to_u64()].to_vec())
+    if n >= 0 {
+        if used > 0 { k.told = true; k.notes.push("the Sound map shortcut is ${words}") }
+        return n.to_u64()
+    }
+    k.notes.push("no Sound map shortcut: ${words}")
+    ShortcutHost.close(k.raw)
+    k.raw = 0
+    0
+}
+
+pub fn Shortcut.take_notes(mut k: Shortcut) -> Vec<str> { std.mem.take(mut k.notes) }

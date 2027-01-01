@@ -12,7 +12,7 @@ const CLOSED: u8 = 3;
 const FAILED: u8 = 4;
 
 #[derive(Default)]
-enum Peer {
+pub(super) enum Peer {
     #[default]
     Starting,
     Ready,
@@ -22,25 +22,25 @@ enum Peer {
 }
 
 #[derive(Default)]
-struct State {
-    peer: Peer,
+pub(super) struct State {
+    pub(super) peer: Peer,
     surface: bool,
-    parity: u8,
+    pub(super) parity: u8,
     pending: bool,
     again: bool,
-    button: bool,
-    turn: u64,
+    pub(super) button: bool,
+    pub(super) turn: u64,
     wait_for_host: bool,
-    activation: activation::Activation,
+    pub(super) activation: activation::Activation,
     fallback: Option<activation::Ticket>,
 }
 
 impl State {
-    fn active(&self) -> bool {
+    pub(super) fn active(&self) -> bool {
         self.surface || self.pending
     }
 
-    fn route(&mut self, token: &mut Option<String>, running: bool, now: Instant) -> bool {
+    pub(super) fn route(&mut self, token: &mut Option<String>, running: bool, now: Instant) -> bool {
         if self.wait_for_host && !self.activation.ready() {
             return false;
         }
@@ -83,7 +83,7 @@ impl State {
         true
     }
 
-    fn report(&mut self, kind: u8, parity: u8) {
+    pub(super) fn report(&mut self, kind: u8, parity: u8) {
         if parity > 1 {
             return;
         }
@@ -138,7 +138,7 @@ pub(in crate::link) struct Shortcut {
 }
 
 #[derive(Default)]
-pub(super) struct Endpoint(Arc<Mutex<State>>);
+pub(super) struct Endpoint(pub(super) Arc<Mutex<State>>);
 
 impl Shortcut {
     pub(super) fn pair() -> (Self, Endpoint) {
@@ -153,7 +153,7 @@ impl Shortcut {
         )
     }
 
-    fn with(&self, f: impl FnOnce(&mut State) -> bool) -> bool {
+    pub(super) fn with(&self, f: impl FnOnce(&mut State) -> bool) -> bool {
         let Some(shared) = self.state.upgrade() else {
             return false;
         };

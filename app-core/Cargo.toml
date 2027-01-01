@@ -27,3 +27,8 @@ beacn-link-protocol = { path = "..", features = ["synthetic-meter"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "=0.3.9", optional = true, features = ["blocking"] }
 [workspace]
+
+# Also drives the window, for comparing with the Blood engine.
+[[example]]
+name = "engine_drive"
+required-features = ["blood-control", "perf-harness"]

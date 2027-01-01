@@ -13,6 +13,9 @@ priv struct Drive {
     pending: Pending = .Nothing
     done: Option<Change> = .None
     sent: Vec<Record> = Vec.new()
+    window: Vec<Window> = Vec.new()
+    memory: Memory
+    view: View = View { epoch: 1 }
     now_ms: u64 = 0
 }
 
@@ -150,6 +153,94 @@ priv fn Drive.checked(mut d: Drive, f: [str]) -> str needs { BusHost } fails { s
     "sent"
 }
 
+// The window's end of a socket, which only fake_window.c has.
+priv const FAR: u32 = 8
+
+priv fn Drive.heard(d: Drive, which: u32) -> Vec<str> needs { WindowHost } {
+    let out: Vec<str> = Vec.new()
+    let b = Vec.new<u8>()
+    for _ in 0u64..70000 { b.push(0) }
+    while true {
+        let n = WindowHost.receive(d.window[0].raw,which+FAR,mut b)
+        if n < 0 { return out }
+        out.push(hex(b[0..n.to_u64()]))
+    }
+    out
+}
+
+priv fn Drive.new_window(mut d: Drive) needs { WindowHost, std.sys.Fs } {
+    for w in std.mem.take(mut d.window) { WindowHost.close(w.raw) }
+    d.memory = Memory.load("/work/none")
+    let _ = d.memory.hidden.insert(OUTPUTS[5].clone())
+    d.view = View { epoch: 1 }
+    if Window.open("",d.memory,0) is .Some(w) { d.window.push(w) }
+}
+
+priv fn Drive.focus(mut d: Drive) -> str {
+    let f = d.window[0].focus.take_button()
+    let w = d.window[0].focus
+    let map = match w.map { .Starting => "0", .Ready => "1", .Broken => "2" }
+    "${bit(w.shown)}${bit(w.map_open())}${map}${w.parity}${bit(f)}"
+}
+
+// One round of Running.tend, with this link.
+priv fn Drive.window_step(mut d: Drive) -> str needs { BusHost, WindowHost, std.sys.Clock } {
+    let _ = d.window[0].settle(mut d.link)
+    let changed = d.window[0].working.is_empty()
+    if changed {
+        d.view.follow(d.link)
+        d.window[0].check_undo(d.link)
+        d.view.undo = d.window[0].undo_id()
+        d.window[0].publish(d.view,true)
+    }
+    let now = now_ms()
+    let silent = [Option<Reading>.None; 8]
+    if d.window[0].exchange(d.view,d.memory.hidden,silent,now,changed) is .Some(packet) {
+        if d.window[0].accept(packet,d.memory.hidden) is .Some((id,ask)) {
+            match ask {
+                .Hide { name, on } => {
+                    let code = if d.memory.hidden.contains(name) == on { SAME } else { DONE }
+                    let _ = if on { d.memory.hidden.insert(name.clone()) } else { d.memory.hidden.remove(name) }
+                    d.window[0].answer.push(Answer { id: id,code: code,undo: d.window[0].undo_id(),
+                        about: .Hide { name: name.clone(),on: on,asked: packet,view: d.view.clone() } })
+                },
+                .Link { on } => d.window[0].answer.push(Answer { id: id,code: DONE,about: .Power { on: on,epoch: 1 } }),
+                .Move { .. } | .Undo { .. } | .Edit { .. } => d.window[0].begin(mut d.link,d.view,id,ask,now),
+            }
+        }
+    }
+    let frames = d.heard(FEED)
+    "${frames[frames.len()-1]} ${std.text.join(d.heard(CONTROL),"+")}"
+}
+
+priv fn Drive.windowed(mut d: Drive, f: [str]) -> str needs { BusHost, WindowHost, std.sys.Clock, std.sys.Fs } fails { std.Malformed } {
+    if f[0] == "O" { d.new_window(); return "ok" }
+    if f[0] == "Kr" {
+        d.window[0].focus.report(number(f[1])?.to_u8(),number(f[2])?.to_u8())
+        return d.focus()
+    }
+    if f[0].starts_with("K") {
+        let now = now_ms()+number(f[f.len()-1])?
+        let token: Option<str> = if f[1].is_empty() { .None } else { .Some(f[1].clone()) }
+        if f[0] == "Kt" { return "${bit(d.window[0].focus.toggle_map(token,f[2] == "1",now))} ${d.focus()}" }
+        if f[0] == "Ks" {
+            let can = d.window[0].focus.shown
+            if can { d.window[0].focus.show(token,now) }
+            return "${bit(can)} ${d.focus()}"
+        }
+        let _ = WindowHost.send(d.window[0].raw,FOCUS+FAR,focus_head(number(f[1])?.to_u8(),number(f[2])?.to_u8(),number(f[3])?))
+        let _ = d.window[0].listen(now)
+        if d.window[0].focus.shown { d.window[0].encoder.set_ready() }
+        return "${std.text.join(d.heard(FOCUS),"+")} ${d.focus()}"
+    }
+    // Rust looked once more before it wrote this request down.
+    if f[0] == "C" {
+        let _ = d.window_step()
+        let _ = WindowHost.send(d.window[0].raw,CONTROL+FAR,bytes_of(f[1])?)
+    }
+    d.window_step()
+}
+
 priv fn goal_out(g: Option<Goal>) -> str {
     match g { .None => "?", .Some(.Default) => "-", .Some(.Link(n)) => "c${n}", .Some(.Device(id)) => "${id.node}.${id.serial}" }
 }
@@ -187,7 +278,7 @@ priv fn digest(text: str) -> u64 {
     h
 }
 
-priv fn drive_case(line: str, owner: u64, full: bool) -> str needs { BusHost, MeterHost } fails { std.Malformed } {
+priv fn drive_case(line: str, owner: u64, full: bool) -> str needs { BusHost, MeterHost, WindowHost, std.sys.Fs, std.sys.Clock } fails { std.Malformed } {
     let f = std.text.split(line,"\t")
     let saved = Saved {}
     for item in items(f[2]) {
@@ -198,13 +289,23 @@ priv fn drive_case(line: str, owner: u64, full: bool) -> str needs { BusHost, Me
     let remembered = channels_in(f[1])?
     let link = Link.open(owner,remembered,saved) catch { LinkError { why } => return why }
     if f[0] == "1" { link.set_studio(true,.Some(0)) }
-    let d = Drive { link: link }
+    let d = Drive { link: link,memory: Memory.load("/work/none") }
+    d.new_window()
     let out: str = ""
     for op in std.text.split(f[4]," ") {
-        let r = d.step(op)?
+        let a = std.text.split(op,",")
+        let inside = a[0] == "C" || a[0] == "E" || a[0] == "O" || a[0].starts_with("K")
+        if (!inside || a[0] == "O") && !d.window[0].working.is_empty() { d.window[0].interrupt(mut d.link) }
+        let r = if inside {
+            d.now_ms += 1
+            let said = d.windowed(a)?
+            let offer = if d.done is .Some(c) { bit(c.can_undo(d.link)) } else { "-" }
+            Step { said: "${if full { said } else { "${digest(said)}" }} ${offer}",state: d.state(),lost: false }
+        } else { d.step(op)? }
         if full { out.push("${op} ${r.said} ${r.state}\n") } else { out.push("${r.said} ${digest(r.state)};") }
         if r.lost { break }
     }
+    for w in std.mem.take(mut d.window) { WindowHost.close(w.raw) }
     d.stop()
     out
 }
@@ -250,7 +351,7 @@ priv fn Drive.stop(move d: Drive) needs { BusHost, MeterHost } {
 
 // The same actions on the PipeWire this process can reach, one per line.
 // engine/check-graph.sh gives it a private one. Anything else is refused.
-priv fn drive_live() -> u8 needs { std.sys.Env, std.sys.Stdio, BusHost, MeterHost } fails { std.sys.IoError, std.Malformed } {
+priv fn drive_live() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, BusHost, MeterHost } fails { std.sys.IoError, std.Malformed } {
     let private = std.sys.Env.var("LINX_PRIVATE_GRAPH") ?? ""
     if private != "1" {
         std.sys.Stdio.eprintln("Run engine/check-graph.sh instead.")
@@ -258,7 +359,7 @@ priv fn drive_live() -> u8 needs { std.sys.Env, std.sys.Stdio, BusHost, MeterHos
     }
     let remembered: std.BTreeMap<str,u8> = std.BTreeMap.new()
     let link = Link.open(1,remembered,Saved {}) catch { LinkError { why } => { std.sys.Stdio.eprintln(why); return 1 } }
-    let d = Drive { link: link }
+    let d = Drive { link: link,memory: Memory.load("/tmp/none") }
     let asked = std.bytes.Bytes.new()
     while std.sys.Stdio.read_in(mut asked)? > 0 {
         if asked.byte(asked.len()-1) != '\n' { continue }   // the rest is still coming
@@ -272,7 +373,7 @@ priv fn drive_live() -> u8 needs { std.sys.Env, std.sys.Stdio, BusHost, MeterHos
     0
 }
 
-priv fn drive(full: bool) needs { std.sys.Stdio, BusHost, MeterHost } fails { std.sys.IoError, std.Malformed } {
+priv fn drive(full: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, BusHost, MeterHost, WindowHost } fails { std.sys.IoError, std.Malformed } {
     let text = std.sys.Stdio.read_all_bytes(1u64 << 30)?.to_str()?
     let owner = 0u64
     for line in std.text.lines(text) {

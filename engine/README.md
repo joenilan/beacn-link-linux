@@ -19,15 +19,21 @@ The Rust engine still runs everything.
 | `host.blood` | Keeps the Studio connected beside the audio work | `control_loop` and `tick` in `src/link_engine.rs` |
 | `meters.blood`, `meters.c` | Level meters | `src/metering.rs` |
 | `autostart.blood` | Start at login | `app-core/src/autostart.rs` |
-| `run.blood` | LinX without a window: link, tray and saved places | `app-gpui/src/headless.rs`, `run` in `app-core/src/link.rs` |
+| `run.blood` | LinX itself: link, tray, window, shortcut and saved places | `app-gpui/src/headless.rs`, `run` in `app-core/src/link.rs` |
 | `tray.blood`, `tray.c`, `icon.blood` | Tray icon and menu, through systemd's bus library | `app-core/src/tray.rs`, `icon.rs` |
 | `instance.blood`, `instance.c` | One LinX at a time, shared with the Rust one | `app-gpui/src/single_instance.rs` |
 | `memory.blood` | Loads and saves LinX's files | the stores in `app-core/src/link.rs` |
+| `window.blood`, `window.c` | Starts the window's program and answers it | `app-core/src/link/map/guarded/client.rs` |
+| `view.blood`, `request.blood` | What the window is shown, and what it may ask for | `app-core/src/link/map/guarded.rs`, `guarded/client` |
+| `focus.blood`, `panel.blood` | The Sound map's opening and closing; settings and appearance | `guarded/client/shortcut.rs`, `menu.rs` |
+| `shortcut.blood`, `shortcut.c` | The Sound map's keyboard shortcut, through the desktop's portal | `app-gpui/src/hotkey.rs` |
 | `watch.blood`, `watch.c` | Looks at the audio graph, never changes it | `native/link_bus.c`, reused as is |
 | `report.blood` | Prints what was seen, for comparing | |
 | `main.blood`, `drive.blood`, `usb_drive.blood` | Comparison cases and scripted actions | |
 | `fake_bus.c` | Test only: a made-up desktop behind the same calls | |
 | `fake_usb.c` | Test only: a made-up Studio in place of libusb | |
+| `fake_window.c`, `fake_console.py` | Test only: a made-up window | |
+| `app_tools.py` | Test only: a pretend tray, shortcut portal and Studio for the `*_check.py` files | |
 
 The older planner and executor modules in `src/` aren't used by the running
 app, so they aren't ported.
@@ -51,7 +57,8 @@ has its own test. No real audio, USB device or LinX setting is touched.
 `run-changes.sh` runs both engines over `fake_bus.c`, which invents a desktop:
 applications come and go, devices are unplugged, somebody else moves things, and
 calls stall or fail halfway. Every result, state and call to C must be identical.
-This is also where moves to a Link channel with a Studio are checked.
+This is also where moves to a Link channel with a Studio are checked, and where a
+made-up window asks for changes, settings and the Sound map, rightly and wrongly.
 
 `run-usb.sh` lets both engines find, open and talk to a pretend Studio. Half of
 them have something wrong: bad files in `/sys`, a second Studio, failed or short
@@ -72,13 +79,23 @@ sandbox, and runs these checks side by side:
   must never hold up the audio work, even on one processor.
 
 - An installed Rust LinX and the Blood one each run without a window. Both must
-  show the same tray icon and menu, save the same files, refuse to run beside
+  show the same tray icon and menu, set up the same shortcut, save the same files, refuse to run beside
   each other and close properly. `LINX_RUST` names the Rust one. Without it,
   only the Blood one is checked.
+- A scripted window moves applications, undoes, pauses, changes settings, crashes
+  and stops responding. Shortcut, tray and launch options are checked with it.
+- LinX's real window opens on a private KWin, which is asked what is on the screen.
+  `LINX_WINDOW` names the folder with `linx-console`. Without it, this is skipped.
+
+`LINX_GRAPH_JOB=window ./check-graph.sh` runs one of them: `engine_live`,
+`engine_host rust`, `engine_host blood`, `app blood`, `window`, `look` or
+`engine_watch`.
 
 They also need PipeWire, WirePlumber, D-Bus, PyGObject and Bubblewrap.
 
-`build/engine run` is LinX without a window. Its tray can't open one yet.
+`build/engine --studio` is LinX with its window, and `build/engine --headless` only
+the tray. The window's program is `linx-console` beside the engine, or the one
+named by `LINX_BLOOD_CONTROL`. Close the installed LinX first.
 
 `build/engine trial` uses the real Studio and real audio for the number of
 seconds in `LINX_TRIAL_SECONDS`. Close LinX first. It reads LinX's saved places
@@ -89,8 +106,9 @@ and never writes them.
 1. Done: messages, rules and saved settings.
 2. Done on a private PipeWire: watch the audio graph and compare with Rust.
 3. Done on a private PipeWire: routing, volume, mute and undo.
-4. Done with a pretend Studio: USB setup and reconnecting. A first look with a
-   real one connected, but BEACN App wasn't answering.
-5. Started: level meters, start at login, tray, single window and saved places.
-   Still to do: shortcut, updates and opening the window.
+4. Done: USB setup and reconnecting. With a real Studio, BEACN App moved an
+   application between Link channels six times in a one-minute trial. Unplugging
+   is only checked with a pretend one.
+5. Started: level meters, start at login, tray, single window, saved places,
+   shortcut, window and its settings. Still to do: updates.
 6. Switch over in a beta, with the Rust engine kept as the fallback.

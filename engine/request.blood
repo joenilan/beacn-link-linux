@@ -1,0 +1,393 @@
+namespace engine
+
+// What the window asks for (LXC1), checked against exactly what it showed.
+// Ported from app-core/src/link/map.rs and the parts below it. A request names
+// numbers and a page, never a device or stream, and it changes nothing here.
+const REQUEST_BYTES: u64 = 44
+
+// ---------- moves ----------
+@derive(Copy, Eq)
+enum Place {
+    Unlink
+    Link { channel: u8 }
+    Studio
+    Output { id: u32 }
+}
+
+@derive(Eq)
+struct PageIds {
+    rows: std.BTreeSet<u32>
+    outputs: std.BTreeSet<u32>
+}
+
+// Where the chosen rows were, so that a move made meanwhile wins.
+@derive(Eq)
+struct Was {
+    local: bool
+    default_output: Option<str>
+    origin: Origin
+    apps: std.BTreeMap<u32,(u8,Option<u8>,Option<Target>)>
+}
+
+pub struct Drop {
+    priv epoch: u64
+    priv generation: u64
+    priv page: u64
+    priv contents: PageIds
+    priv rows: std.BTreeSet<u32>
+    priv homes: std.BTreeMap<u32,u8>     // the channels a return to the Studio means
+    priv was: Was
+    priv scope: Scope
+    priv to: Place
+}
+
+fn View.page(v: View, page: u64) -> PageIds fails { Refusal } {
+    if v.phase != .Running { fail Refusal.Unavailable }
+    let l = v.layout()
+    if l.truncated || v.index.apps.len() != v.apps.len() || page >= l.banks.len() { fail Refusal.Stale }
+    let out = PageIds { rows: std.BTreeSet.new(),outputs: std.BTreeSet.new() }
+    for a in l.banks[page].apps {
+        let id = v.index.row(v.apps[a.0].key)
+        if id == 0 || !out.rows.insert(id) { fail Refusal.Stale }
+    }
+    for d in l.banks[page].devices { let _ = out.outputs.insert(v.index.output(d)) }
+    out
+}
+
+priv fn View.origin_of(v: View, rows: std.BTreeSet<u32>, o: Origin) -> Origin {
+    let ids: Vec<StreamId> = Vec.new()
+    v.index.apps.for_each { _, r => if rows.contains(r.id) { for id in r.streams { ids.push(id) } } }
+    o.selected(ids)
+}
+
+priv fn View.was(v: View, rows: std.BTreeSet<u32>) -> Was {
+    let apps: std.BTreeMap<u32,(u8,Option<u8>,Option<Target>)> = std.BTreeMap.new()
+    for a in v.apps {
+        let id = v.index.row(a.key)
+        if rows.contains(id) { apps.insert(id,(a.channel,a.remembered,a.pinned.clone())) }
+    }
+    Was { local: v.local,default_output: v.default_output.clone(),origin: v.origin_of(rows,v.origin),apps: apps }
+}
+
+// No chosen rows means everything there is, on all pages.
+priv fn View.capture(v: View, page: u64, chosen: [u32], to: Place, menu: bool) -> Drop fails { Refusal } {
+    let contents = v.page(page)?
+    let rows: std.BTreeSet<u32> = std.BTreeSet.new()
+    if chosen.is_empty() {
+        for r in v.index.apps.entries_cloned() { if r.1.id == 0 || !rows.insert(r.1.id) { fail Refusal.Stale } }
+        if (rows.is_empty() && !menu) || rows.len() != v.apps.len() { fail Refusal.Stale }
+    } else {
+        for id in chosen { if !contents.rows.contains(id) || !rows.insert(id) { fail Refusal.Stale } }
+    }
+    if to is .Output(id) { if id == 0 || !contents.outputs.contains(id) { fail Refusal.Stale } }
+    let homes: std.BTreeMap<u32,u8> = std.BTreeMap.new()
+    if to == .Studio {
+        for a in v.apps {
+            let id = v.index.row(a.key)
+            if a.remembered is .Some(home) { if rows.contains(id) {
+                if home < 1 || home > 4 { fail Refusal.Stale }
+                homes.insert(id,home)
+            } }
+        }
+    }
+    let was = v.was(rows)
+    Drop { epoch: v.epoch,generation: v.index.generation,page: page,contents: contents,rows: rows,homes: homes,was: was,
+        scope: if menu { .OutputMenu } else if chosen.is_empty() { .Everything } else { .Rows },to: to }
+}
+
+priv fn View.capture_drop(v: View, b: [u8]) -> Drop fails { Refusal } {
+    if b[5] > 4 { fail Refusal.Stale }
+    let output = std.bytes.load_u32_le(b,24)
+    let to: Place = if b[4] == 0 && output == 0 { .Unlink }
+        else if b[4] >= 1 && b[4] <= 4 && output == 0 { .Link(b[4]) }
+        else if b[4] == 5 && output != 0 { .Output(output) }
+        else if b[4] == 7 && output == 0 { .Studio }
+        else { fail Refusal.Stale }
+    let rows: Vec<u32> = Vec.new()
+    for i in 0u64..4 {
+        let id = std.bytes.load_u32_le(b,28+i*4)
+        if i < b[5].to_u64() { rows.push(id) } else if id != 0 { fail Refusal.Stale }
+    }
+    v.capture(b[6].to_u64(),rows,to,false)?
+}
+
+// Still the same page, rows and places in this newer view?
+priv fn Drop.holds(d: Drop, v: View) fails { Refusal } {
+    if v.phase != .Running { fail Refusal.Unavailable }
+    if d.epoch != v.epoch || d.epoch != v.index.epoch || d.generation != v.index.generation { fail Refusal.Stale }
+    if d.to is .Studio | .Link(_) { if !v.studio || !v.ready { fail Refusal.Unavailable } }
+    if v.page(d.page)? != d.contents { fail Refusal.Stale }
+    if d.to == .Studio {
+        for a in v.apps {
+            let id = v.index.row(a.key)
+            if d.rows.contains(id) && d.homes.get_cloned(id) != a.remembered { fail Refusal.Stale }
+        }
+    }
+    if v.was(d.rows) != d.was { fail Refusal.Stale }
+}
+
+priv fn View.sink(v: View, id: u32) -> (str, SinkId) fails { Refusal } {
+    for o in v.index.outputs.entries_cloned() { if o.1.id == id { return (o.0.clone(),o.1.object) } }
+    fail Refusal.Stale
+}
+
+// What it means in a fresh look at the graph. All of it, or nothing.
+fn Drop.plan(d: Drop, v: View, r: Routing) -> (std.BTreeSet<str>, Destination) fails { Refusal } {
+    d.holds(v)?
+    let status = r.graph.status.clone()
+    if !status.healthy || !status.metadata { fail Refusal.Unavailable }
+    if d.generation != status.generation { fail Refusal.Stale }
+    let dest: Destination = match d.to {
+        .Unlink => .Unlink,
+        .Studio => .Studio,
+        .Link(n) => .Link(n),
+        .Output(id) => {
+            let (name,object) = v.sink(id)?
+            let found: Vec<SinkId> = Vec.new()
+            for o in r.graph.outputs { if o.name == name { found.push(o.id()) } }
+            if found.len() != 1 || found[0] != object { fail Refusal.Stale }
+            .Device(object)
+        },
+    }
+    if d.to is .Studio | .Link(_) { if !status.complete() { fail Refusal.Unavailable } }
+    let live: std.BTreeMap<str,Vec<StreamId>> = std.BTreeMap.new()
+    for s in r.graph.streams {
+        let key = s.app_key()
+        if d.scope == .Rows && !d.rows.contains(v.index.row(key)) { continue }
+        if s.serial == 0 || !s.info || !s.movable { fail Refusal.Stale }
+        let ids = live.get_cloned(key) ?? Vec.new<StreamId>()
+        ids.push(s.id())
+        live.insert(key,ids)
+    }
+    if live.len() != d.rows.len() || (d.scope != .Rows && v.index.apps.len() != d.rows.len()) { fail Refusal.Stale }
+    let keys: std.BTreeSet<str> = std.BTreeSet.new()
+    for (key,ids) in live.entries_cloned() {
+        let .Some(row) = v.index.apps.get_cloned(key) else { fail Refusal.Stale }
+        let now = ids.clone()
+        now.sort_by_key { id => id }
+        if !d.rows.contains(row.id) || row.streams != now { fail Refusal.Stale }
+        let _ = keys.insert(key.clone())
+    }
+    if v.origin_of(d.rows,Origin.capture(r)) != d.was.origin { fail Refusal.Stale }
+    let .Some(now) = r.default_sink() else { fail Refusal.Unavailable }
+    if v.local {
+        let .Some(name) = v.default_output.clone() else { fail Refusal.Stale }
+        let .Some(output) = v.index.outputs.get_cloned(name) else { fail Refusal.Stale }
+        if output.object != now { fail Refusal.Stale }
+    } else if r.channel(1) != .Some(now) { fail Refusal.Stale }
+    (keys,dest)
+}
+
+// ---------- the output menu ----------
+// The output a menu row stands for: 9 and 10 hide or show one, 13 chooses it.
+// 11, 12 and 14 are the same for the Studio, which has no number.
+fn View.output_choice(v: View, b: [u8]) -> str fails { Refusal } {
+    let token = std.bytes.load_u32_le(b,24)
+    let studio = b[4] == 11 || b[4] == 12 || b[4] == 14
+    if b[5] != 0 || b[7] != 0 || studio != (token == 0) || (studio && b[6] != 0) { fail Refusal.Stale }
+    for x in b[28..REQUEST_BYTES] { if x != 0 { fail Refusal.Stale } }
+    let page = v.page(b[6].to_u64())?
+    if !studio && !page.outputs.contains(token) { fail Refusal.Stale }
+    let found: Option<str> = .None
+    for o in v.outputs {
+        let it = if studio { o.object.is_none() } else { v.index.output(o.name) == token }
+        if !it { continue }
+        if found.is_some() { fail Refusal.Stale }
+        found = .Some(o.name.clone())
+    }
+    let .Some(name) = found else { fail Refusal.Stale }
+    let same = 0u64
+    for o in v.outputs { if o.name == name { same += 1 } }
+    if name.is_empty() || same != 1 || v.default_output == .Some(name.clone()) { fail Refusal.Stale }
+    name
+}
+
+// ---------- levels ----------
+@derive(Eq)
+priv enum Subject {
+    Send { channel: u8 }
+    Local { name: str }
+    App { key: str }
+}
+
+priv struct Dial {
+    subject: Subject
+    volume: Option<f32>
+    mute: bool
+}
+
+pub struct Edit {
+    priv epoch: u64
+    priv generation: u64
+    priv tag: u8
+    priv page: u64
+    priv token: u32
+    priv before: Dial
+    priv target: LevelTarget
+    priv origin: Origin
+    priv edit: LevelEdit
+}
+
+priv fn Dial.same(a: Dial, b: Dial) -> bool { a.subject == b.subject && a.volume == b.volume && a.mute == b.mute }
+
+priv fn sane(v: Option<f32>) -> bool { if v is .Some(n) { n.is_finite() && n >= 0.0 } else { false } }
+
+// What one fader or mute button shows in this view.
+priv fn View.control(v: View, tag: u8, page: u64, token: u32) -> Dial fails { Refusal } {
+    let ids = v.page(page)?
+    if tag <= 16 {
+        if page != 0 || token < 1 || token > 4 || v.local { fail Refusal.Stale }
+        let level = v.levels[token.to_u64()-1]
+        if !v.studio || !v.ready || !level.known || !sane(.Some(level.volume)) { fail Refusal.Unavailable }
+        return Dial { subject: .Send(token.to_u8()),volume: .Some(level.volume),mute: level.mute }
+    }
+    if tag <= 18 {
+        let .Some(name) = v.default_output.clone() else { fail Refusal.Stale }
+        if !v.local || v.index.output(name) != token || !ids.outputs.contains(token) { fail Refusal.Stale }
+        let same = 0u64
+        for o in v.outputs { if o.name == name { same += 1; if same == 1 && o.object.is_none() { fail Refusal.Stale } } }
+        if same != 1 { fail Refusal.Stale }
+        if !sane(v.volume) { fail Refusal.Unavailable }
+        return Dial { subject: .Local(name),volume: v.volume,mute: v.mute }
+    }
+    if !ids.rows.contains(token) { fail Refusal.Stale }
+    for a in v.apps {
+        if v.index.row(a.key) != token { continue }
+        if a.streams == 0 { fail Refusal.Stale }
+        if tag == 19 && a.volume.is_none() { fail Refusal.Unavailable }
+        let volume: Option<f32> = if a.volume is .Some(n) { .Some(n.to_f32()/1000.0) } else { .None }
+        return Dial { subject: .App(a.key.clone()),volume: volume,mute: a.mute }
+    }
+    fail Refusal.Stale
+}
+
+priv fn View.level_target(v: View, s: Subject) -> LevelTarget fails { Refusal } {
+    match s {
+        .Send(n) => .Send { channel: n,was: v.levels[n.to_u64()-1] },
+        .Local(name) => {
+            let .Some(output) = v.index.outputs.get_cloned(name) else { fail Refusal.Stale }
+            let .Some(volume) = v.volume else { fail Refusal.Unavailable }
+            .Local { id: output.object,was: Level { known: true,volume: volume,mute: v.mute } }
+        },
+        .App(key) => {
+            let .Some(row) = v.index.apps.get_cloned(key) else { fail Refusal.Stale }
+            let streams: Vec<AppLevel> = Vec.new()
+            for id in row.streams {
+                let .Some(now) = v.streams.get_cloned(id) else { fail Refusal.Unavailable }
+                streams.push(AppLevel { id: id,volume: now.0,mute: now.1 })
+            }
+            if streams.is_empty() { fail Refusal.Stale }
+            .App { key: key.clone(),streams: streams }
+        },
+    }
+}
+
+priv fn same_level(a: Level, b: Level) -> bool { a.known == b.known && a.volume == b.volume && a.mute == b.mute }
+
+priv fn LevelTarget.same(a: LevelTarget, b: LevelTarget) -> bool {
+    match a {
+        .Send { channel, was } => if b is .Send { channel: other, was: now } { channel == other && same_level(was,now) } else { false },
+        .Local { id, was } => if b is .Local { id: other, was: now } { id == other && same_level(was,now) } else { false },
+        .App { key, streams } => if b is .App { key: other, streams: now } {
+            if key != other || streams.len() != now.len() { return false }
+            for i in 0..streams.len() {
+                if streams[i].id != now[i].id || streams[i].volume != now[i].volume || streams[i].mute != now[i].mute { return false }
+            }
+            true
+        } else { false },
+    }
+}
+
+// 15 and 16 are a channel's volume and mute, 17 and 18 this PC's output's,
+// 19 and 20 an application's.
+priv fn View.capture_edit(v: View, b: [u8]) -> Edit fails { Refusal } {
+    let token = std.bytes.load_u32_le(b,24)
+    if token == 0 || b[7] != 0 { fail Refusal.Stale }
+    for x in b[28..REQUEST_BYTES] { if x != 0 { fail Refusal.Stale } }
+    let tag = b[4]
+    let value = b[5]
+    let edit: LevelEdit = if (tag == 15 || tag == 17) && value <= 60 {
+        // Decibels from -60, where the lowest step is silence.
+        .Gain(if value == 0 { 0.0 } else { std.f32.pow(10.0,(value.to_f32()-60.0)/20.0) })
+    } else if tag == 19 && value <= 100 { .Gain(value.to_f32()/100.0) }
+    else if tag % 2 == 0 && value <= 1 { .Mute(value == 1) }
+    else { fail Refusal.Stale }
+    let before = v.control(tag,b[6].to_u64(),token)?
+    let target = v.level_target(before.subject)?
+    Edit { epoch: v.epoch,generation: v.index.generation,tag: tag,page: b[6].to_u64(),token: token,before: before,
+        target: target,origin: v.origin.clone(),edit: edit }
+}
+
+priv fn Edit.same_graph(e: Edit, v: View) -> bool {
+    e.epoch == v.epoch && e.epoch == v.index.epoch && e.generation == v.index.generation
+}
+
+fn Edit.plan(e: Edit, v: View) -> (LevelTarget, LevelEdit) fails { Refusal } {
+    if !e.same_graph(v) || !v.control(e.tag,e.page,e.token)?.same(e.before) || e.origin != v.origin
+        || !e.target.same(v.level_target(e.before.subject)?) { fail Refusal.Stale }
+    (e.target.clone(),e.edit)
+}
+
+// Is this view the one right after the change, and does it show it?
+fn Edit.shown(e: Edit, done: View, latest: View) -> bool {
+    if !done.same_routes(latest) || !e.same_graph(latest) { return false }
+    try {
+        let now = latest.control(e.tag,e.page,e.token)?
+        let agrees = match e.edit {
+            .Mute(on) => now.mute == on && now.volume == e.before.volume,
+            .Gain(v) => now.mute == e.before.mute && (if now.volume is .Some(n) { if v == 0.0 { n == 0.0 } else { (v-n).abs() <= 0.000001 } } else { false }),
+        }
+        now.subject == e.before.subject && agrees
+            && done.level_target(now.subject)?.same(latest.level_target(now.subject)?)
+    } catch { Refusal.Stale | Refusal.Unavailable | Refusal.Unchanged | Refusal.Expired | Refusal.Incomplete => false }
+}
+
+// ---------- any request ----------
+pub enum Ask {
+    Move { drop: Drop }
+    Undo { id: u64 }
+    Edit { edit: Edit }
+    Link { on: bool }                    // connect, or pause
+    Hide { name: str, on: bool }
+}
+
+// What the window saw, by the number it quotes.
+pub struct Showed {
+    pub revision: u64
+    pub view: View
+}
+
+priv fn zeros(b: [u8]) -> bool { for x in b { if x != 0 { return false } }; true }
+
+// `showed` ends with the latest. Undo is checked by the caller.
+fn read_request(b: [u8], showed: [Showed], ready: bool, hidden: std.BTreeSet<str>) -> Ask fails { Refusal } {
+    if showed.is_empty() { fail Refusal.Stale }
+    let last = showed[showed.len-1].clone()
+    let quoted = std.bytes.load_u64_le(b,16)
+    let tag = b[4]
+    if tag >= 9 && tag <= 22 && quoted != last.revision { fail Refusal.Stale }
+    if tag >= 9 && tag <= 12 { return .Hide { name: last.view.output_choice(b)?,on: tag % 2 == 1 } }
+    if tag == 13 || tag == 14 {
+        let name = last.view.output_choice(b)?
+        if hidden.contains(name) { fail Refusal.Stale }
+        let drop = last.view.capture(b[6].to_u64(),[],if tag == 14 { .Studio } else { .Output(last.view.index.output(name)) },true)?
+        drop.holds(last.view)?
+        return .Move(drop)
+    }
+    if tag >= 15 && tag <= 20 { return .Edit(last.view.capture_edit(b)?) }
+    if tag == 21 || tag == 22 {
+        if !ready || !zeros(b[5..8]) || !zeros(b[24..REQUEST_BYTES]) { fail Refusal.Stale }
+        let phase = last.view.phase
+        if if tag == 21 { phase != .Running } else { phase != .Paused && phase != .Retrying } { fail Refusal.Stale }
+        return .Link(tag == 22)
+    }
+    // With no rows chosen, this says that everything is really meant.
+    if b[7] != bit8(b[5] == 0) { fail Refusal.Stale }
+    for s in showed {
+        if s.revision != quoted { continue }
+        let drop = s.view.capture_drop(b)?
+        drop.holds(last.view)?
+        return .Move(drop)
+    }
+    fail Refusal.Stale
+}

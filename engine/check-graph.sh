@@ -14,13 +14,18 @@ cc -std=gnu11 -O2 -shared -fPIC -Wall -Wextra -Werror -Wl,-soname,libusb-1.0.so.
     fake_usb.c -o build/fake_usb.so
 # An installed Rust LinX, to put beside the Blood one.
 rust=${LINX_RUST:-$HOME/.local/lib/linx-blood-preview/linx}
+# The window's own program, next to its libraries.
+window=${LINX_WINDOW:-$HOME/.local/lib/linx-blood-preview}
 sandbox() { # example or app, its arguments
 local usb=() check="../app-core/target/release/examples/$1"
-[[ $1 != app ]] || check=app_check.py
-[[ $1 != engine_host && $1 != app ]] || usb=(--tmpfs /fake --ro-bind "$PWD/build/fake_usb.so" /fake/lib/libusb-1.0.so.0
+[[ $1 == engine_* ]] || check=$1_check.py
+[[ $1 != engine_host && $1 == engine_* ]] || usb=(--tmpfs /fake --ro-bind "$PWD/build/fake_usb.so" /fake/lib/libusb-1.0.so.0
     --dev-bind /dev/null /dev/bus/usb/001/007 --dev-bind /dev/null /dev/bus/usb/001/008
     --ro-bind "$PWD/../fixtures/usb-handshake.synthetic.hex" /descriptors)
+[[ $1 == engine_* ]] || usb+=(--ro-bind app_tools.py /app_tools.py --ro-bind fake_console.py /console)
 [[ $1 != app || ! -x $rust ]] || usb+=(--ro-bind "$(realpath -e "$rust")" /rust)
+[[ $1 != look ]] || usb+=(--ro-bind "$(realpath -e "$window")" /window --dir /var/lib/xkb
+    --ro-bind /etc/fonts /etc/fonts)
 shift
 bwrap --unshare-all --die-with-parent --new-session --clearenv \
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib64 /lib64 --symlink usr/lib /lib \
@@ -72,10 +77,12 @@ PRIVATE
 pids=() failed=0
 apps="rust blood"
 [[ -x $rust ]] || { apps=blood; echo "No Rust LinX at $rust: the tray is checked without it"; }
-for job in "engine_live" "engine_host rust" "engine_host blood" "app $apps"; do
+jobs=("engine_live" "engine_host rust" "engine_host blood" "app $apps" window engine_watch)
+[[ ! -x $window/linx-console ]] || ! command -v kwin_wayland >/dev/null || jobs+=(look)
+[[ -z ${LINX_GRAPH_JOB:-} ]] || jobs=("$LINX_GRAPH_JOB")
+for job in "${jobs[@]}"; do
     sandbox $job >"build/${job// /-}.log" 2>&1 & pids+=($!)
 done
-sandbox engine_watch || failed=1
-for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
-cat build/engine_live.log build/engine_host-{rust,blood}.log "build/app-${apps// /-}.log"
+for i in "${!pids[@]}"; do wait "${pids[i]}" || { failed=1; echo "FAILED ${jobs[i]}" >&2; }; done
+for job in "${jobs[@]}"; do cat "build/${job// /-}.log"; done
 (( failed == 0 ))

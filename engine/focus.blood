@@ -1,0 +1,146 @@
+namespace engine
+
+// Opening and closing the Sound map over the window, and letting the desktop
+// raise either one (LXF1, LXK2). Ported from client/shortcut.rs and its
+// activation.rs in app-core. A desktop's permission is used once, if at all.
+const TICKET_MS: u64 = 2000
+const FOCUS_SHOW: u8 = 1
+const FOCUS_MAP: u8 = 2
+
+priv struct Ticket {
+    id: u64
+    until: u64
+    token: str
+}
+
+@derive(Copy, Eq)
+enum MapState { Starting, Ready, Broken }
+
+pub struct Focus {
+    pub shown: bool = false      // the window has drawn itself
+    pub map: MapState = .Starting
+    pub parity: u8 = 0           // flips to ask for the map to open or close
+    priv surface: bool = false
+    priv pending: bool = false
+    priv again: bool = false     // pressed once more before the window answered
+    priv button: bool = false    // the window's own Sound map button
+    priv turn: u64 = 0
+    priv map_ticket: Option<Ticket> = .None
+    priv show_ticket: Option<Ticket> = .None
+    priv show_id: u64 = 0
+    priv show_turn: u64 = 0
+    priv offer: bool = false
+    priv ordered: bool = false
+    priv sent: [Option<u64>; 2] = [Option<u64>.None; 2]
+    priv notes: Vec<str> = Vec.new()
+}
+
+priv fn usable(token: Option<str>) -> Option<str> { if token is .Some(t) { if valid_token(t) { .Some(t.clone()) } else { .None } } else { .None } }
+
+pub fn Focus.map_open(f: Focus) -> bool { f.surface || f.pending }
+
+priv fn Focus.flip(mut f: Focus) {
+    f.turn += 1
+    f.parity = f.parity ^ 1
+    f.pending = true
+}
+
+// Opens the map, or closes an open one. False when that can't happen now.
+pub fn Focus.toggle_map(mut f: Focus, token: Option<str>, linked: bool, now: u64) -> bool {
+    let fresh = !f.map_open()
+    if !f.shown || f.map != .Ready || (fresh && !linked) { return false }
+    if f.pending { f.again = !f.again } else { f.flip() }
+    // Closing it, or a second press, cancels the first one's permission.
+    f.map_ticket = .None
+    if fresh {
+        f.offer = false
+        f.show_ticket = .None
+        if usable(token) is .Some(t) { f.map_ticket = .Some(Ticket { id: f.turn,until: now+TICKET_MS,token: t }) }
+    }
+    true
+}
+
+pub fn Focus.show(mut f: Focus, token: Option<str>, now: u64) {
+    f.show_id += 1
+    f.show_turn = f.turn
+    f.offer = true
+    f.show_ticket = if usable(token) is .Some(t) { .Some(Ticket { id: f.show_id,until: now+TICKET_MS,token: t }) } else { .None }
+}
+
+// 0 ready, 1 its button, 2 open until it has really gone, 3 closed, 4 failed.
+fn Focus.report(mut f: Focus, kind: u8, parity: u8) {
+    if parity > 1 { return }
+    if f.map == .Starting {
+        if kind == 0 && parity == 0 { f.map = .Ready }
+        return
+    }
+    if kind == 1 { f.button = !f.button; return }
+    if f.map != .Ready || parity != f.parity { return }
+    if kind == 2 && f.pending { f.surface = true }
+    else if kind == 3 { f.surface = false; f.map_ticket = .None }
+    else if kind == 4 && f.pending {
+        f.surface = false
+        f.map = .Broken
+        f.again = false
+        f.map_ticket = .None
+        f.notes.push("the Sound map can't open on this desktop")
+    } else { return }
+    f.pending = false
+    if f.again { f.again = false; f.flip() }
+}
+
+pub fn Focus.take_button(mut f: Focus) -> bool { std.mem.replace(mut f.button,false) }
+
+pub fn Focus.take_notes(mut f: Focus) -> Vec<str> { std.mem.take(mut f.notes) }
+
+priv fn focus_head(kind: u8, target: u8, id: u64) -> Vec<u8> {
+    let b = Vec.new<u8>()
+    b.push_str("LXF1")
+    for x in [kind,target,0u8,0u8] { b.push(x) }
+    push_le(mut b,id,8)
+    b
+}
+
+// What to send for one message from the window.
+fn Focus.hear(mut f: Focus, b: [u8], now: u64) -> Option<Vec<u8>> {
+    if b.len != 16 { return .None }
+    if !f.shown && b == focus_head(8,FOCUS_SHOW,0) { f.ordered = true; return .None }
+    if b == focus_head(1,FOCUS_SHOW,0) { f.shown = true; return .None }
+    if !f.shown || b[0..4] != std.bytes.of_str("LXF1") || b[6] != 0 || b[7] != 0 { return .None }
+    let id = std.bytes.load_u64_le(b,8)
+    let target = b[5]
+    if target != FOCUS_SHOW && target != FOCUS_MAP { return .None }
+    let at = target.to_u64()-1
+    if (b[4] == 6 || b[4] == 7) && f.sent[at] == .Some(id) {
+        f.sent[at] = .None
+        if b[4] == 7 { f.notes.push("the desktop didn't let the window come forward") }
+    }
+    if b[4] != 3 { return .None }
+    // Used up before it is sent, so it can't go out twice.
+    let ticket: Option<Ticket> = .None
+    if target == FOCUS_MAP { if f.map_ticket is .Some(t) { if t.id == id { ticket = std.mem.replace(mut f.map_ticket,.None) } } }
+    else if !f.offer { if f.show_ticket is .Some(t) { if t.id == id { ticket = std.mem.replace(mut f.show_ticket,.None) } } }
+    let .Some(t) = ticket else { return .None }
+    if now >= t.until { return .None }
+    f.sent[at] = .Some(id)
+    let out = focus_head(4,target,id)
+    out.push_str(t.token)
+    .Some(out)
+}
+
+priv fn expired(t: Option<Ticket>, now: u64) -> bool { if t is .Some(x) { now >= x.until } else { false } }
+
+fn Focus.expire(mut f: Focus, now: u64) {
+    if expired(f.map_ticket,now) { f.map_ticket = .None }
+    if expired(f.show_ticket,now) { f.show_ticket = .None }
+}
+
+// Asks the window to come forward, once it can.
+fn Focus.take_offer(mut f: Focus) -> Option<Vec<u8>> {
+    if !f.shown || !f.offer { return .None }
+    f.offer = false
+    let out = focus_head(if f.show_ticket.is_some() { 2 } else { 5 },FOCUS_SHOW,f.show_id)
+    // The map opens over another socket. This says which opening came before.
+    if f.ordered { push_le(mut out,f.show_turn,8) }
+    .Some(out)
+}

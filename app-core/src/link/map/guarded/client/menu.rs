@@ -134,7 +134,7 @@ impl OutputOwner {
         }
     }
 
-    fn poll(
+    pub(super) fn poll(
         &self,
         current: &mut BTreeSet<String>,
         view: impl FnOnce() -> Arc<LinkView>,

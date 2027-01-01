@@ -14,6 +14,8 @@ use std::{
 
 #[cfg(feature = "blood-control")]
 mod client;
+#[cfg(all(feature = "blood-control", feature = "perf-harness"))]
+pub use client::probe;
 #[cfg(feature = "blood-control")]
 pub(in crate::link) use client::{OutputOwner, Shortcut};
 #[cfg(feature = "blood-control")]

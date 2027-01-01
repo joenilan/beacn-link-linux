@@ -9,8 +9,11 @@ pub struct Memory {
     pub saved: Saved = Saved {}
     pub hidden: std.BTreeSet<str> = std.BTreeSet.new()
     pub connect: bool = true             // link up when LinX starts
+    pub style: Style = Style {}
+    pub style_kept: bool = false         // the style on disk isn't LinX's, so this one lasts until LinX closes
     priv kept: std.BTreeSet<str> = std.BTreeSet.new()   // unreadable, so never replaced
     priv written: std.BTreeMap<str,str> = std.BTreeMap.new()
+    priv unsaved: std.BTreeSet<str> = std.BTreeSet.new()
     priv notes: Vec<str> = Vec.new()
 }
 
@@ -48,18 +51,25 @@ pub fn Memory.load(dir: str) -> Memory needs { std.sys.Fs } {
         if parse_auto_connect(preferences) is .Some(on) { m.connect = on }
         else { m.notes.push("LinX preferences have an unsupported format. They are left unchanged.") }
     }
+    let look = m.text("appearance")
+    if Style.decode(look) is .Some(s) { m.style = s }
+    else if !look.is_empty() { m.notes.push("LinX appearance has an unsupported format. It is left unchanged.") }
+    m.style_kept = m.kept.contains("appearance") || (!look.is_empty() && look != m.style.encode())
     m.written.insert("channels",format_channels(m.channels))
     m.written.insert("placements",format_placements(m.saved))
     m
 }
 
 priv fn Memory.write(mut m: Memory, name: str, text: str) needs { std.sys.Fs } {
-    if m.kept.contains(name) || m.written.get_cloned(name) == .Some(text.clone()) { return }
+    if m.written.get_cloned(name) == .Some(text.clone()) { return }
+    let _ = m.unsaved.insert(name.clone())
     // Tried once for each change, so a full disk isn't written to all the time.
     m.written.insert(name.clone(),text.clone())
+    if m.kept.contains(name) { return }
     try {
         let file = open_file(m.dir,name)?
         file.replace(std.bytes.of_str(text))?
+        let _ = m.unsaved.remove(name)
     } catch {
         StoreError.Unsafe | StoreError.Changed | StoreError.Io { .. } => m.notes.push("Could not save ${name}."),
     }
@@ -71,6 +81,47 @@ pub fn Memory.keep(mut m: Memory, l: Link) needs { std.sys.Fs } {
     m.channels = l.remembered.clone()
     m.saved = Saved { placed: l.pinned.clone(),released: l.released.clone() }
     m.write("placements",format_placements(m.saved))
+}
+
+// What to start from next time the link is made, written already.
+pub fn Memory.keep_last(mut m: Memory, l: Link) {
+    m.channels = l.remembered.clone()
+    m.saved = Saved { placed: l.pinned.clone(),released: l.released.clone() }
+}
+
+// A place that isn't on disk would be lost, so the window is told.
+pub fn Memory.places_saved(m: Memory) -> bool { !m.unsaved.contains("channels") && !m.unsaved.contains("placements") }
+
+// Try those again at the next `keep`, such as after another confirmed move.
+pub fn Memory.try_again(mut m: Memory) {
+    for name in ["channels","placements"] { if m.unsaved.contains(name) { let _ = m.written.remove(name) } }
+}
+
+// A choice made in the window. Nothing changes unless it was saved.
+priv fn Memory.save(mut m: Memory, name: str, text: str) -> bool needs { std.sys.Fs } {
+    let _ = m.written.remove(name)
+    m.write(name,text)
+    !m.unsaved.remove(name)
+}
+
+pub fn Memory.set_hidden(mut m: Memory, name: str, on: bool) -> bool needs { std.sys.Fs } {
+    let next = m.hidden.clone()
+    let _ = if on { next.insert(name.clone()) } else { next.remove(name) }
+    if !m.save("hidden-outputs",format_hidden(next)) { return false }
+    m.hidden = next
+    true
+}
+
+// This one applies until LinX closes even when it can't be saved.
+pub fn Memory.set_connect(mut m: Memory, on: bool) -> bool needs { std.sys.Fs } {
+    m.connect = on
+    m.save("preferences",format_auto_connect(on))
+}
+
+pub fn Memory.set_style(mut m: Memory, s: Style) needs { std.sys.Fs } {
+    if m.style == s { return }
+    m.style = s
+    if !m.style_kept { m.style_kept = !m.save("appearance",s.encode()) }
 }
 
 pub fn Memory.take_notes(mut m: Memory) -> Vec<str> { std.mem.take(mut m.notes) }

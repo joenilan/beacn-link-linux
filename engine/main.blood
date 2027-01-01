@@ -219,6 +219,21 @@ priv fn watch_graph() -> u8 needs { std.sys.Stdio, WatchHost } fails { std.sys.I
     0
 }
 
+// LinX itself. `run` and `--headless` start it in the tray, `--map` with the
+// Sound map open. The Rust LinX's other launch words change nothing here.
+priv fn launch_request(args: [str]) -> Option<Request> needs { std.sys.Env, std.sys.Stdio } {
+    let hidden = false
+    let map = false
+    for a in args {
+        if a == "run" || a == "--headless" || a == "--start-hidden" { hidden = true }
+        else if a == "--map" { map = true }
+        else if a != "--studio" && a != "--blood-desktop" { std.sys.Stdio.eprintln("Unknown option: ${a}"); return .None }
+    }
+    let token = std.sys.Env.var("XDG_ACTIVATION_TOKEN")
+    if token is .Some(t) { if !valid_token(t) { token = .None } }
+    .Some(if map { .Map { token: token } } else if hidden { .Hidden } else { .Show { token: token } })
+}
+
 // `engine` answers comparison cases, `engine watch` looks at the audio graph
 // and `engine drive` runs scripted actions. `engine live` takes them one by one.
 // `engine usb` and `engine host` do the same for the Studio, on a pretend one.
@@ -228,7 +243,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     let mode = if args.is_empty() { "" } else { args[args.len()-1].clone() }
     if mode == "watch" { return provide { WatchHost } { watch_graph()? } }
     if mode == "drive" || mode == "drive-full" {
-        provide { BusHost, MeterHost } { drive(mode == "drive-full")? }
+        provide { BusHost, MeterHost, WindowHost } { drive(mode == "drive-full")? }
         return 0
     }
     if mode == "live" { return provide { BusHost, MeterHost } { drive_live()? } }
@@ -236,8 +251,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     if mode == "host" || mode == "trial" {
         return provide { BusHost, MeterHost, UsbHost, std.tasks.Tasks = std.tasks.PoolTasks } { if mode == "host" { host_live() } else { trial() } }
     }
-    if mode == "run" || mode == "--headless" {
-        return provide { BusHost, MeterHost, UsbHost, InstanceHost, TrayHost, std.tasks.Tasks = std.tasks.PoolTasks } { run_linx(.Hidden) }
+    if mode == "run" || mode.starts_with("--") {
+        let .Some(first) = launch_request(args) else { return 2 }
+        return provide { BusHost, MeterHost, UsbHost, InstanceHost, TrayHost, WindowHost, ShortcutHost, std.tasks.Tasks = std.tasks.PoolTasks } { run_linx(first) }
     }
     answer_cases()?
     0

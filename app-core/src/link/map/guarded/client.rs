@@ -18,6 +18,8 @@ use std::{
 
 pub(super) mod desktop;
 mod menu;
+#[cfg(feature = "perf-harness")]
+pub mod probe;
 mod shortcut;
 pub(in crate::link) use menu::OutputOwner;
 pub(in crate::link) use shortcut::Shortcut;

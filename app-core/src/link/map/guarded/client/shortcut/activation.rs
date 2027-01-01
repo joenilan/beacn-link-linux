@@ -31,7 +31,7 @@ pub(super) fn valid(token: &str) -> bool {
 }
 
 // No Clone or Debug. Wipe on replacement, timeout, cancellation and send.
-pub(super) struct Ticket {
+pub(in crate::link::map::guarded::client) struct Ticket {
     id: u64,
     until: Instant,
     token: Vec<u8>,
@@ -67,7 +67,7 @@ impl Drop for Ticket {
 }
 
 #[derive(Default)]
-pub(super) struct Activation {
+pub(in crate::link::map::guarded::client) struct Activation {
     pub(super) presented: Arc<AtomicBool>,
     pub(super) map: Option<Ticket>,
     show_id: u64,
@@ -82,7 +82,7 @@ pub(super) struct Activation {
 }
 
 impl Activation {
-    pub(super) fn ready(&self) -> bool {
+    pub(in crate::link::map::guarded::client) fn ready(&self) -> bool {
         self.presented.load(Ordering::Acquire)
     }
 
@@ -91,7 +91,7 @@ impl Activation {
         self.show = None;
     }
 
-    pub(super) fn show(&mut self, token: Option<String>, turn: u64, now: Instant) {
+    pub(in crate::link::map::guarded::client) fn show(&mut self, token: Option<String>, turn: u64, now: Instant) {
         self.show_id += 1;
         self.show_turn = turn;
         self.offer = true;
@@ -112,7 +112,7 @@ impl Activation {
         slot.take().filter(|t| now < t.until)
     }
 
-    fn pump(&mut self, socket: &UnixDatagram, now: Instant) -> io::Result<()> {
+    pub(in crate::link::map::guarded::client) fn pump(&mut self, socket: &UnixDatagram, now: Instant) -> io::Result<()> {
         for slot in [&mut self.show, &mut self.map] {
             if slot.as_ref().is_some_and(|t| now >= t.until) {
                 *slot = None;

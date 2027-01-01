@@ -1,0 +1,366 @@
+namespace engine
+
+// The window is a program of its own (linx-console). It only draws what it is
+// sent and asks for changes, over sockets nothing else can reach. Ported from
+// app-core/src/link/map/guarded.rs and guarded/client.rs.
+pub extern service WindowHost {
+    fn open(@ptr path: [u8], style: [u8], mut window: u64) -> i32 = "lv_open"
+    fn alive(window: u64) -> i32 = "lv_alive"
+    fn send(window: u64, which: u32, bytes: [u8]) -> i32 = "lv_send"
+    fn receive(window: u64, which: u32, mut bytes: [u8]) -> i32 = "lv_receive"
+    fn close(window: u64) = "lv_close"
+}
+
+const FEED: u32 = 0
+const CONTROL: u32 = 1
+const FOCUS: u32 = 2
+const STYLE: u32 = 3
+const SETTINGS: u32 = 4
+const STALL_MS: u64 = 500
+const START_MS: u64 = 4000
+const REQUEST_LIMIT_MS: u64 = 750
+const MAX_SHOWED: u64 = 16
+
+// Answers to a request.
+const DONE: u8 = 0
+const SAME: u8 = 1
+const DENIED: u8 = 2
+const UNSURE: u8 = 3
+const LATE: u8 = 4
+const NO_UNDO: u8 = 5
+const NOT_NOW: u8 = 6
+const BUSY: u8 = 7
+const UNSAVED: u8 = 8
+
+priv fn Refusal.code(r: Refusal) -> u8 {
+    match r { .Stale => DENIED, .Unavailable => NOT_NOW, .Unchanged => SAME, .Expired => LATE, .Incomplete => UNSURE }
+}
+
+enum About {
+    Route { undoing: bool }
+    Level { edit: Edit }
+    Hide { name: str, on: bool, asked: Vec<u8>, view: View }
+    Power { on: bool, epoch: u64 }
+}
+
+enum Work {
+    Route { change: Change }
+    Level { change: LevelChange }
+}
+
+// Sent to PipeWire, and not seen there yet.
+struct Underway {
+    id: u64
+    until: u64
+    about: About
+    work: Work
+}
+
+// Goes out after the window was shown the result.
+struct Answer {
+    id: u64
+    code: u8
+    undo: Option<u64> = .None
+    about: About
+    done: Option<View> = .None
+}
+
+pub struct Window {
+    priv raw: u64
+    priv started: u64
+    priv sent_at: u64
+    priv encoder: Encoder = Encoder {}
+    pub focus: Focus = Focus {}
+    priv panel: Panel = Panel {}
+    priv look: Look
+    priv showed: Vec<Showed> = Vec.new()
+    priv last_id: u64 = 0
+    priv offered: Option<u64> = .None    // the undo the window knows about
+    undo: Vec<(u64,Change)> = Vec.new()  // at most one
+    working: Vec<Underway> = Vec.new()    // at most one
+    answer: Vec<Answer> = Vec.new()      // at most one
+}
+
+pub fn Window.open(path: str, m: Memory, now: u64) -> Option<Window> needs { WindowHost } {
+    let look = Look {}
+    let first = look.message(m.style,m.style_kept) ?? Vec.new<u8>()
+    look.last = first.clone()
+    let raw = 0u64
+    if WindowHost.open(c_path(path),first,mut raw) != 0 { return .None }
+    let w = Window { raw: raw,started: now,sent_at: now,look: look }
+    w.encoder.set_hidden(m.hidden)
+    .Some(w)
+}
+
+pub fn Window.close(move w: Window) needs { WindowHost } { WindowHost.close(w.raw) }
+
+// Hears whether the window has drawn itself and asks it to come forward.
+// False once it is gone.
+fn Window.listen(mut w: Window, now: u64) -> bool needs { WindowHost } {
+    w.focus.expire(now)
+    for _ in 0u64..8 {
+        let b: [u8; 17] = [0u8; 17]
+        let n = WindowHost.receive(w.raw,FOCUS,mut b)
+        if n == -1 { break }
+        if n < 0 { return false }
+        if n != 16 { continue }
+        if w.focus.hear(b[0..16],now) is .Some(r) { if WindowHost.send(w.raw,FOCUS,r) != 1 { return false } }
+    }
+    if w.focus.take_offer() is .Some(r) { if WindowHost.send(w.raw,FOCUS,r) != 1 { return false } }
+    true
+}
+
+// Why the window has to go, or none while all is well.
+pub fn Window.ended(mut w: Window, now: u64) -> Option<str> needs { WindowHost } {
+    if w.focus.shown && now-w.sent_at > STALL_MS { return .Some("the window stopped responding") }
+    let before = w.focus.shown
+    let there = w.listen(now)
+    if w.focus.shown && !before { w.encoder.set_ready(); w.sent_at = now }
+    if !there || WindowHost.alive(w.raw) != 1 {
+        return .Some(if w.focus.shown { "the window closed" } else { "the window closed before it opened" })
+    }
+    if !w.focus.shown && now-w.started >= START_MS { return .Some("the window didn't open") }
+    .None
+}
+
+priv fn Window.reply(w: Window, id: u64, code: u8, undo: Option<u64>) needs { WindowHost } {
+    let b = Vec.new<u8>()
+    b.push_str("LXA1")
+    push_le(mut b,code.to_u64(),4)
+    push_le(mut b,id,8)
+    push_le(mut b,w.encoder.revision,8)
+    push_le(mut b,undo ?? 0,8)
+    // A window that is gone is noticed by `ended`.
+    let _ = WindowHost.send(w.raw,CONTROL,b)
+}
+
+// Remember what was really sent. A request about an older view is checked
+// against that view, never against one that only looks the same.
+priv fn Window.record(mut w: Window, v: View) {
+    if !w.showed.is_empty() {
+        let last = w.showed.len()-1
+        if w.showed[last].revision == w.encoder.revision { return }
+        let old = w.showed[last].view.clone()
+        if old.epoch != v.epoch || old.index.generation != v.index.generation || old.phase != v.phase {
+            w.showed.clear()
+            w.offered = .None
+        }
+    }
+    if w.offered != v.undo { w.offered = .None }
+    if w.showed.len() == MAX_SHOWED { w.showed = w.showed[1..].to_vec() }
+    w.showed.push(Showed { revision: w.encoder.revision,view: v.clone() })
+}
+
+// The same outputs in the same places, whatever the applications do.
+priv fn same_outputs(a: View, b: View) -> bool {
+    a.epoch == b.epoch && a.index.generation == b.index.generation && a.default_output == b.default_output
+        && a.local == b.local && a.origin.selected([]) == b.origin.selected([])
+}
+
+// Say "done" only if what the window now shows is that very result.
+priv fn Window.finish_answer(mut w: Window, hidden: std.BTreeSet<str>) needs { WindowHost } {
+    if w.answer.is_empty() || w.showed.is_empty() { return }
+    let latest = w.showed[w.showed.len()-1].view.clone()
+    for a in std.mem.take(mut w.answer) {
+        let done = a.code == DONE
+        let settled = done || a.code == SAME
+        let sure = true
+        let keep = a.undo == w.offered && a.undo == latest.undo
+        match a.about {
+            .Power { on, epoch } => {
+                let phase: Phase = if on { .Running } else { .Paused }
+                sure = !done || (latest.phase == phase && latest.epoch == (if on { epoch+1 } else { epoch }))
+                keep = false
+            },
+            .Hide { name, on, asked, view } => {
+                let still = try { latest.output_choice(asked)? == name } catch { Refusal.Stale | Refusal.Unavailable | Refusal.Unchanged | Refusal.Expired | Refusal.Incomplete => false }
+                sure = !settled || (still && same_outputs(view,latest) && hidden.contains(name) == on)
+            },
+            .Level { edit } => { if settled { sure = if a.done is .Some(v) { edit.shown(v,latest) } else { false } } },
+            .Route { undoing } => {
+                let expected: Option<u64> = if undoing { .None } else { .Some(a.id) }
+                if done {
+                    sure = a.undo == expected && latest.undo == a.undo && (if a.done is .Some(v) { v.same_routes(latest) } else { false })
+                    keep = sure
+                } else { keep = !undoing && a.undo == w.offered && a.code != UNSURE && a.code != BUSY && a.code != UNSAVED }
+            },
+        }
+        w.offered = if keep { a.undo } else { .None }
+        w.reply(a.id,if sure { a.code } else { UNSURE },w.offered)
+    }
+}
+
+// Show this, then take at most one request. Nothing new is read until what it
+// would be about was really sent.
+pub fn Window.exchange(mut w: Window, v: View, hidden: std.BTreeSet<str>, readings: [Option<Reading>; 8], now: u64, changed: bool) -> Option<Vec<u8>> needs { WindowHost } {
+    w.encoder.set_hidden(hidden)
+    if changed || w.encoder.needs_show() { w.encoder.show(v,w.focus.parity) }
+    if WindowHost.send(w.raw,FEED,w.encoder.bytes(w.focus.parity,readings,now)) != 1 { return .None }
+    w.sent_at = now
+    w.record(v)
+    w.finish_answer(hidden)
+    let b: [u8; 45] = [0u8; 45]
+    let n = WindowHost.receive(w.raw,CONTROL,mut b)
+    if n == 6 && b[0..4] == std.bytes.of_str("LXK2") { w.focus.report(b[4],b[5]) }
+    if n != REQUEST_BYTES.to_i32() || b[0..4] != std.bytes.of_str("LXC1") { return .None }
+    .Some(b[0..REQUEST_BYTES].to_vec())
+}
+
+// The request, once it is in order. What can't be done is answered here.
+pub fn Window.accept(mut w: Window, b: [u8], hidden: std.BTreeSet<str>) -> Option<(u64,Ask)> needs { WindowHost } {
+    let id = std.bytes.load_u64_le(b,8)
+    if w.showed.is_empty() || id != w.last_id+1 { return .None }
+    w.last_id = id
+    if !w.working.is_empty() || !w.answer.is_empty() { w.reply(id,BUSY,.None); return .None }
+    if b[4] == 8 {
+        let last = w.showed[w.showed.len()-1].clone()
+        let undo = std.bytes.load_u64_le(b,16)
+        let fits = zeros(b[5..8]) && zeros(b[24..28]) && zeros(b[36..REQUEST_BYTES])
+            && std.bytes.load_u64_le(b,28) == last.revision && w.offered == .Some(undo)
+        let code = NO_UNDO
+        if fits { code = try { let _ = last.view.page(0)?; DONE } catch { e => e.code() } }
+        if code == DONE { return .Some((id,.Undo(undo))) }
+        w.offered = .None
+        w.reply(id,code,.None)
+        return .None
+    }
+    let ask = read_request(b,w.showed,w.focus.shown,hidden) catch { e => { w.reply(id,e.code(),w.offered); return .None } }
+    .Some((id,ask))
+}
+
+// ---------- changes ----------
+pub fn Window.undo_id(w: Window) -> Option<u64> { if w.undo.is_empty() { .None } else { .Some(w.undo[0].0) } }
+
+// An undo is offered only while nothing else has changed.
+pub fn Window.check_undo(mut w: Window, l: Link) { if !w.undo.is_empty() { if !w.undo[0].1.can_undo(l) { w.undo.clear() } } }
+
+priv fn time_left(until: u64) -> u32 needs { std.sys.Clock } {
+    let now = now_ms()
+    if now >= until { 0 } else { (until-now).to_u32() }
+}
+
+priv fn begin_work(mut l: Link, v: View, ask: Ask, mut undo: Vec<(u64,Change)>, until: u64) -> Work needs { BusHost, std.sys.Clock } fails { Refusal } {
+    let r = l.look() catch { GraphError { .. } => fail Refusal.Unavailable }
+    if time_left(until) == 0 { fail Refusal.Expired }
+    match ask {
+        .Move { drop } => {
+            let (keys,dest) = drop.plan(v,r)?
+            .Route { change: l.begin_move(r,keys,drop.scope,dest,time_left(until))? }
+        },
+        .Edit { edit } => {
+            let (target,change) = edit.plan(v)?
+            .Level { change: l.begin_level(r,target,change,time_left(until))? }
+        },
+        .Undo { .. } => {
+            let old = undo.pop() catch { std.NotFound { .. } => fail Refusal.Stale }
+            .Route { change: l.begin_undo(old.1,r,time_left(until))? }
+        },
+        .Link { .. } | .Hide { .. } => fail Refusal.Stale,
+    }
+}
+
+// Start a move, an undo or a volume change. Its answer comes later.
+pub fn Window.begin(mut w: Window, mut l: Link, v: View, id: u64, ask: Ask, now: u64) needs { BusHost, std.sys.Clock } {
+    let about: About = if ask is .Edit(e) { .Level(e.clone()) } else { .Route(ask is .Undo(_)) }
+    if ask is .Undo(which) { if w.undo_id() != .Some(which) { w.answer.push(Answer { id: id,code: NO_UNDO,undo: w.undo_id(),about: about }); return } }
+    let until = now+REQUEST_LIMIT_MS
+    let code = DONE
+    let work = Vec.new<Work>()
+    try { work.push(begin_work(mut l,v,ask,mut w.undo,until)?) } catch { e => { code = e.code() } }
+    let level = about is .Level(_)
+    if code != DONE {
+        if code == UNSURE && !level { w.undo.clear() }
+        // An unchanged level is checked against what is shown, like a change.
+        w.answer.push(Answer { id: id,code: code,undo: w.undo_id(),about: about,done: if level { .Some(v.clone()) } else { .None } })
+        return
+    }
+    if !level { w.undo.clear() }
+    for x in move work { w.working.push(Underway { id: id,until: until,about: about.clone(),work: x }) }
+}
+
+priv fn Work.undone(k: Work, mut l: Link) needs { BusHost } {
+    match k { .Route { change } => l.reconcile(change), .Level { .. } => l.reread() }
+}
+
+// Did PipeWire do it? True when it is over, one way or the other.
+pub fn Window.settle(mut w: Window, mut l: Link) -> bool needs { BusHost, std.sys.Clock } {
+    if w.working.is_empty() { return false }
+    let over = true
+    let good = false
+    if time_left(w.working[0].until) > 0 {
+        try {
+            let r = l.look()?
+            if time_left(w.working[0].until) > 0 {
+                good = match w.working[0].work { .Route { change } => l.finish(change,r)?, .Level { change } => l.finish_level(change,r)? }
+                over = good
+            }
+        } catch { GraphError { .. } => { over = true }, Refusal.Stale | Refusal.Unavailable | Refusal.Unchanged | Refusal.Expired | Refusal.Incomplete => { over = true } }
+    }
+    if !over { return false }
+    let ended = std.mem.take(mut w.working)
+    for p in move ended {
+        let Underway { id, about, work, .. } = move p
+        if !good { work.undone(mut l) }
+        else if about is .Route(undoing) { if !undoing { match move work {
+            .Route { change } => w.undo.push((id,change)),
+            .Level { .. } => (),
+        } } }
+        w.answer.push(Answer { id: id,code: if good { DONE } else { UNSURE },about: about })
+    }
+    true
+}
+
+// Fill in an answer once the result was published and saved.
+pub fn Window.publish(mut w: Window, v: View, saved: bool) {
+    for i in 0..w.answer.len() {
+        let code = w.answer[i].code
+        if w.answer[i].done.is_some() || (code != DONE && code != UNSURE) { continue }
+        if w.answer[i].about is .Route(_) {
+            if code == UNSURE || !saved {
+                w.undo.clear()
+                if code == DONE { w.answer[i].code = UNSAVED }
+            }
+        }
+        w.answer[i].undo = if w.answer[i].code == UNSAVED { .None } else { w.undo_id() }
+        w.answer[i].done = .Some(v.clone())
+    }
+}
+
+// Something else moved sound. What was under way is no longer certain.
+pub fn Window.interrupt(mut w: Window, mut l: Link) needs { BusHost } {
+    w.undo.clear()
+    for p in std.mem.take(mut w.working) {
+        p.work.undone(mut l)
+        w.answer.push(Answer { id: p.id,code: UNSURE,about: p.about.clone() })
+    }
+}
+
+// The same when PipeWire itself is gone.
+pub fn Window.forget(mut w: Window) {
+    w.undo.clear()
+    for p in std.mem.take(mut w.working) { w.answer.push(Answer { id: p.id,code: UNSURE,about: p.about.clone() }) }
+}
+
+// ---------- settings ----------
+pub fn Window.settings(mut w: Window, flags: u8, updates: u8, failed: Option<bool>) needs { WindowHost } {
+    if w.panel.message(flags,updates,failed) is .Some(b) { if WindowHost.send(w.raw,SETTINGS,b) == 1 { w.panel.waiting = false } }
+}
+
+pub fn Window.settings_action(mut w: Window) -> Option<u8> needs { WindowHost } {
+    let b: [u8; 17] = [0u8; 17]
+    if WindowHost.receive(w.raw,SETTINGS,mut b) != 16 { return .None }
+    w.panel.action(b[0..16])
+}
+
+// A burst of edits is saved once.
+pub fn Window.appearance(mut w: Window, mut m: Memory) needs { WindowHost, std.sys.Fs } {
+    let s = m.style
+    for _ in 0u64..64 {
+        let b: [u8; 17] = [0u8; 17]
+        let n = WindowHost.receive(w.raw,STYLE,mut b)
+        if n < 0 { break }
+        if n == 16 { s = w.look.edit(s,b[0..16]) }
+    }
+    m.set_style(s)
+    if w.look.message(m.style,m.style_kept) is .Some(b) { if WindowHost.send(w.raw,STYLE,b) == 1 { w.look.last = b } }
+}

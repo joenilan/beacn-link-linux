@@ -9,6 +9,7 @@ use beacn_link_protocol::{
         LinkService, Target,
     },
 };
+use beacn_linx_core::link::map::guarded::probe::Probe;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
@@ -54,6 +55,27 @@ fn ops(r: &mut Rng, count: u64) -> String {
     let mut out = vec!["T".to_owned()];
     while out.len() < count as usize {
         let ms = if r.one_in(25) { 0 } else { 9000 };
+        // The window asks for something, and is then shown what came of it.
+        if r.one_in(3) {
+            out.push("C".into());
+            out.extend((0..1 + r.below(5)).map(|_| "E".to_owned()));
+            continue;
+        }
+        if r.one_in(6) {
+            let token = *r.pick(&["", "", "one", "two", "three"]);
+            let at = *r.pick(&[0, 0, 0, 900, 3100]);
+            out.push(match r.below(9) {
+                0 => "O".into(),
+                1 | 2 => format!("Kt,{token},{},{at}", !r.one_in(5) as u8),
+                3 => format!("Ks,{token},{at}"),
+                4 | 5 => format!("Kr,{},{}", r.below(5), r.below(2)),
+                _ => {
+                    let kind = *r.pick(&[1, 1, 3, 3, 3, 6, 7, 8, 2]);
+                    format!("Kh,{kind},{},{},{at}", 1 + r.below(2), if matches!(kind, 1 | 8) { 0 } else { r.below(6) })
+                }
+            });
+            continue;
+        }
         let checked = r.one_in(3);
         out.push(if checked {
             match r.below(8) {
@@ -106,6 +128,7 @@ enum Pending {
 }
 struct Drive {
     link: LinkService,
+    window: Probe,
     pending: Pending,
     done: Option<Change>,
 }
@@ -158,6 +181,38 @@ impl Drive {
             _ => {
                 self.link.release();
                 Ok(())
+            }
+        }
+    }
+    fn windowed(&mut self, f: &[&str]) -> String {
+        let n = |i: usize| f[i].parse::<u64>().unwrap();
+        let at = || Instant::now() + Duration::from_millis(f.last().unwrap().parse().unwrap());
+        let all = |p: Vec<Vec<u8>>| p.iter().map(|b| hex(b)).collect::<Vec<_>>().join("+");
+        match f[0] {
+            "O" => {
+                self.window = Probe::new(BTreeSet::from([OUTPUTS[5].to_owned()]));
+                "ok".into()
+            }
+            "Kt" => format!("{} {}", self.window.toggle(f[1], f[2] == "1", at()) as u8, self.window.focus()),
+            "Ks" => format!("{} {}", self.window.show(f[1], at()) as u8, self.window.focus()),
+            "Kr" => {
+                self.window.report(n(1) as u8, n(2) as u8);
+                self.window.focus()
+            }
+            "Kh" => {
+                let mut b = b"LXF1\0\0\0\0".to_vec();
+                (b[4], b[5]) = (n(1) as u8, n(2) as u8);
+                b.extend(n(3).to_le_bytes());
+                let said = all(self.window.hear(&b, at()));
+                format!("{said} {}", self.window.focus())
+            }
+            _ => {
+                if f.len() > 1 {
+                    let b: Vec<u8> = (0..44).map(|i| u8::from_str_radix(&f[1][i * 2..i * 2 + 2], 16).unwrap()).collect();
+                    self.window.ask(&b);
+                }
+                let (frame, answers) = self.window.step(&mut self.link);
+                format!("{} {}", hex(&frame), all(answers))
             }
         }
     }
@@ -322,8 +377,8 @@ fn case(seed: u64, count: u64, studio: bool, full: bool) -> (String, String) {
         }
     }
     let ops = ops(&mut r, count);
-    let line = format!(
-        "{}\t{}\t{}\t{}\t{ops}",
+    let start = format!(
+        "{}\t{}\t{}\t{}\t",
         studio as u8,
         joined(&remembered, |(k, c)| format!("{}:{c}", hex(k.as_bytes()))),
         placed.join(","),
@@ -333,12 +388,28 @@ fn case(seed: u64, count: u64, studio: bool, full: bool) -> (String, String) {
     unsafe { fake_next_seed(seed) };
     let link = LinkService::connect(remembered, pinned, released).unwrap();
     assert_eq!(link.state().studio, studio, "wrong pretend Studio");
-    let mut d = Drive { link, pending: Pending::Nothing, done: None };
+    let window = Probe::new(BTreeSet::from([OUTPUTS[5].to_owned()]));
+    let mut d = Drive { link, window, pending: Pending::Nothing, done: None };
     let mut out = String::new();
+    let mut done = vec![];
     for (i, op) in ops.split(' ').enumerate() {
+        let mut op = op.to_owned();
+        if op == "C" {
+            // Its numbers come from what the window was last shown.
+            d.windowed(&["E"]);
+            op = format!("C,{}", hex(&d.window.random_request(&mut |n| r.below(n))));
+        }
+        done.push(op.clone());
         let f: Vec<&str> = op.split(',').collect();
+        let inside = matches!(f[0], "C" | "E" | "O") || f[0].starts_with('K');
+        if (!inside || f[0] == "O") && d.window.working() {
+            d.window.interrupt(&mut d.link);
+        }
         let said = if i == 0 {
             "ok".into()
+        } else if inside {
+            let said = d.windowed(&f);
+            if full { said } else { digest(&said).to_string() }
         } else if "MUFGL".contains(f[0]) {
             d.checked(&f).map_or_else(|e| e, str::to_owned)
         } else {
@@ -357,7 +428,7 @@ fn case(seed: u64, count: u64, studio: bool, full: bool) -> (String, String) {
     }
     // Its USB thread would take up to half a second to stop.
     std::mem::forget(d);
-    (line, out)
+    (start + &done.join(" "), out)
 }
 
 fn main() {
