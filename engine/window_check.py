@@ -96,7 +96,10 @@ ok("a crashed window doesn't take LinX along", app.poll() is None and "zombie" n
 press()
 w = Window().open()
 w.until("the map", lambda w: w.frame[43] == 1)
-ok("the shortcut opens the map from the tray alone")
+ok("the shortcut opens the map from the tray alone", w.about["env"].get("LINX_START_HIDDEN") == "1")
+w.report(2, 1); press(); w.until("the map closing", lambda w: w.frame[43] == 0); w.report(3, 0)
+ok("and nothing stays behind it", w.until("its end", lambda w: w.gone) and app.poll() is None)
+t.click("Open LinX"); w = Window().open()
 # A window that stops reading is given up, and the sound goes on.
 pid = w.about["pid"]; until("a given up window", lambda: "the window stopped responding" in log(), 20)
 until("its end", lambda: not os.path.exists(f"/proc/{pid}"))

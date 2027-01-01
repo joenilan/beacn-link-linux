@@ -173,7 +173,7 @@ priv fn Drive.new_window(mut d: Drive) needs { WindowHost, std.sys.Fs } {
     d.memory = Memory.load("/work/none")
     let _ = d.memory.hidden.insert(OUTPUTS[5].clone())
     d.view = View { epoch: 1 }
-    if Window.open("",d.memory,0) is .Some(w) { d.window.push(w) }
+    if Window.open("",d.memory,false,0) is .Some(w) { d.window.push(w) }
 }
 
 priv fn Drive.focus(mut d: Drive) -> str {

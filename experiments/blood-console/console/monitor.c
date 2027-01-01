@@ -28,6 +28,12 @@ int32_t linx_monitor_mode(void) {
     return !strcmp(trial, "1") ? 2 : -1;
 }
 
+// Opened for the Sound map alone. The console stays unmapped until asked for.
+int32_t linx_monitor_start_hidden(void) {
+    const char *hidden = getenv("LINX_START_HIDDEN");
+    return linx_monitor_mode() == 3 && hidden && !strcmp(hidden, "1");
+}
+
 // Surface reports are separate from audio commands. The primary never
 // places a token on this channel. The last byte echoes the display toggle.
 int32_t linx_monitor_window_event(int32_t kind, int32_t parity) {

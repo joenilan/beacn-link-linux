@@ -9,8 +9,8 @@
 enum { SOCKETS = 5 };
 struct lv_window { int fd[2][SOCKETS]; };
 
-int32_t lv_open(const char *path, const uint8_t *style, size_t size, uint64_t *out) {
-  (void)path; (void)style; (void)size;
+int32_t lv_open(const char *path, const uint8_t *style, size_t size, uint32_t hidden, uint64_t *out) {
+  (void)path; (void)style; (void)size; (void)hidden;
   struct lv_window *w = calloc(1, sizeof(*w));
   if (!w) return -ENOMEM;
   for (int i = 0; i < SOCKETS; i++) {

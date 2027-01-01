@@ -94,7 +94,7 @@ apps="rust blood"
 [[ -x $rust ]] || { apps=blood; echo "No Rust LinX at $rust: the tray is checked without it"; }
 jobs=("engine_live" "engine_host rust" "engine_host blood" "app $apps" window "update home $version" "update system $version" engine_watch)
 [[ ! -x $window/linx-console ]] || ! command -v kwin_wayland >/dev/null || jobs+=(look)
-[[ -z ${LINX_GRAPH_JOB:-} ]] || jobs=("$LINX_GRAPH_JOB")
+[[ -z ${LINX_GRAPH_JOB:-} ]] || IFS=, read -ra jobs <<<"$LINX_GRAPH_JOB"   # several with commas
 for job in "${jobs[@]}"; do
     sandbox $job >"build/${job// /-}.log" 2>&1 & pids+=($!)
 done

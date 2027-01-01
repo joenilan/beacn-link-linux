@@ -4,7 +4,7 @@ namespace engine
 // sent and asks for changes, over sockets nothing else can reach. Ported from
 // app-core/src/link/map/guarded.rs and guarded/client.rs.
 pub extern service WindowHost {
-    fn open(@ptr path: [u8], style: [u8], mut window: u64) -> i32 = "lv_open"
+    fn open(@ptr path: [u8], style: [u8], hidden: u32, mut window: u64) -> i32 = "lv_open"
     fn alive(window: u64) -> i32 = "lv_alive"
     fn send(window: u64, which: u32, bytes: [u8]) -> i32 = "lv_send"
     fn receive(window: u64, which: u32, mut bytes: [u8]) -> i32 = "lv_receive"
@@ -81,12 +81,13 @@ pub struct Window {
     answer: Vec<Answer> = Vec.new()      // at most one
 }
 
-pub fn Window.open(path: str, m: Memory, now: u64) -> Option<Window> needs { WindowHost } {
+// Hidden: only the Sound map shows, until the window is asked to come forward.
+pub fn Window.open(path: str, m: Memory, hidden: bool, now: u64) -> Option<Window> needs { WindowHost } {
     let look = Look {}
     let first = look.message(m.style,m.style_kept) ?? Vec.new<u8>()
     look.last = first.clone()
     let raw = 0u64
-    if WindowHost.open(c_path(path),first,mut raw) != 0 { return .None }
+    if WindowHost.open(c_path(path),first,if hidden { 1 } else { 0 },mut raw) != 0 { return .None }
     let w = Window { raw: raw,started: now,sent_at: now,look: look }
     w.encoder.set_hidden(m.hidden)
     .Some(w)

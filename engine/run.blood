@@ -26,6 +26,7 @@ priv struct Running {
     window: Vec<Window> = Vec.new()     // at most one
     console: Option<str> = .None        // the window's program
     raise: Vec<Option<str>> = Vec.new() // come forward once it has opened
+    map_only: bool = false       // the window is hidden and goes with the map
     map: Vec<(Option<str>,u64)> = Vec.new()   // open the Sound map then, until when
     program: str = ""
     entry: str = ""              // the login file
@@ -82,26 +83,28 @@ priv fn Running.interrupt(mut r: Running) needs { BusHost } {
     r.changed = true
 }
 
-priv fn Running.open_window(mut r: Running, now: u64) -> bool needs { std.sys.Stdio, WindowHost } {
+priv fn Running.open_window(mut r: Running, hidden: bool, now: u64) -> bool needs { std.sys.Stdio, WindowHost } {
     if !r.window.is_empty() { return true }
     let .Some(path) = r.console.clone() else { log("the window's program is missing"); return false }
-    let .Some(w) = Window.open(path,r.memory,now) else { log("the window could not be started"); return false }
+    let .Some(w) = Window.open(path,r.memory,hidden,now) else { log("the window could not be started"); return false }
     r.window.push(w)
+    r.map_only = hidden
     r.changed = true
     true
 }
 
 priv fn Running.show(mut r: Running, token: Option<str>, now: u64) needs { std.sys.Stdio, WindowHost } {
-    if !r.open_window(now) { return }
+    if !r.open_window(false,now) { return }
+    r.map_only = false
     r.raise.clear()
     r.raise.push(token.clone())
 }
 
-// The map is drawn by the window's program, so that one opens first.
+// The map is drawn by the window's program, so that one starts first, unseen.
 priv fn Running.toggle_map(mut r: Running, token: Option<str>, now: u64) needs { std.sys.Stdio, WindowHost } {
     if !r.map.is_empty() { r.map.clear(); return }      // pressed again before it opened
     if r.host.is_empty() { log("the Sound map needs the link"); return }
-    if r.open_window(now) { r.map.push((token.clone(),now+MAP_WAIT_MS)) }
+    if r.open_window(true,now) { r.map.push((token.clone(),now+MAP_WAIT_MS)) }
 }
 
 priv fn Running.shut_window(mut r: Running) needs { BusHost, WindowHost, std.sys.Fs } {
@@ -111,6 +114,7 @@ priv fn Running.shut_window(mut r: Running) needs { BusHost, WindowHost, std.sys
     for w in move closing { w.close() }
     r.raise.clear()
     r.map.clear()
+    r.map_only = false
 }
 
 priv fn Running.request(mut r: Running, shared: std.sync.Mutex<Shared>, packet: [u8], now: u64)
@@ -195,6 +199,11 @@ priv fn Running.tend(mut r: Running, shared: std.sync.Mutex<Shared>, now: u64) -
     if !r.map.is_empty() {
         let (token,until) = r.map[0].clone()
         if r.window[0].focus.toggle_map(token,!r.host.is_empty(),now) || now >= until || r.window[0].focus.map == .Broken { r.map.clear() }
+    }
+    if r.map_only {
+        // The window can say why there is no map. Otherwise its work is done.
+        if r.window[0].focus.map == .Broken { r.show(.None,now) }
+        else if r.map.is_empty() && !r.window[0].focus.map_open() && r.window[0].working.is_empty() { r.shut_window(); return false }
     }
     let changed = r.changed
     r.refresh()

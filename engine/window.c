@@ -20,7 +20,7 @@ static const char *const lv_names[] = {NULL, NULL, "LINX_ACTIVATION_FD", "LINX_A
 /* Never handed on, whatever LinX itself was started with. */
 static const char *const lv_dropped[] = {
   "LINX_BLOOD_MONITOR", "LINX_BLOOD_CONTROL", "LINX_MONITOR_READER", "LINX_MAP_TRIAL", "LINX_MAP_CONTROL",
-  "LINX_ACTIVATION_FD", "LINX_APPEARANCE_FD", "LINX_SETTINGS_FD", "LINX_WAYLAND_ACTIVATION",
+  "LINX_ACTIVATION_FD", "LINX_APPEARANCE_FD", "LINX_SETTINGS_FD", "LINX_WAYLAND_ACTIVATION", "LINX_START_HIDDEN",
   "XDG_ACTIVATION_TOKEN", "WAYLAND_DEBUG"};
 struct lv_window { pid_t pid; int fd[LV_SOCKETS]; };
 extern char **environ;
@@ -31,13 +31,14 @@ static bool lv_kept(const char *entry) {
     if (strlen(lv_dropped[i]) == n && !strncmp(entry, lv_dropped[i], n)) return false;
   return true;
 }
-static int lv_spawn(struct lv_window *w, const char *path, const int peer[LV_SOCKETS]) {
+static int lv_spawn(struct lv_window *w, const char *path, bool hidden, const int peer[LV_SOCKETS]) {
   size_t count = 0, used = 0;
   while (environ[count]) count++;
-  char text[LV_SOCKETS][40], **env = calloc(count + LV_SOCKETS + 1, sizeof(*env));
+  char text[LV_SOCKETS][40], **env = calloc(count + LV_SOCKETS + 2, sizeof(*env));
   if (!env) return -ENOMEM;
   for (size_t i = 0; i < count; i++) if (lv_kept(environ[i])) env[used++] = environ[i];
   env[used++] = "LINX_MAP_CONTROL=1";
+  if (hidden) env[used++] = "LINX_START_HIDDEN=1";
   posix_spawn_file_actions_t files;
   posix_spawnattr_t how;
   sigset_t none, all;
@@ -66,8 +67,8 @@ static int lv_spawn(struct lv_window *w, const char *path, const int peer[LV_SOC
   free(env);
   return -e;
 }
-/* 0 and a handle, or -errno. The appearance is waiting before the window starts. */
-int32_t lv_open(const char *path, const uint8_t *style, size_t size, uint64_t *out) {
+/* 0 and a handle, or -errno. Hidden, it shows only the Sound map until asked to come forward. The appearance is waiting before the window starts. */
+int32_t lv_open(const char *path, const uint8_t *style, size_t size, uint32_t hidden, uint64_t *out) {
   *out = 0;
   struct lv_window *w = calloc(1, sizeof(*w));
   if (!w) return -ENOMEM;
@@ -83,7 +84,7 @@ int32_t lv_open(const char *path, const uint8_t *style, size_t size, uint64_t *o
     else if (fcntl(pair[0], F_SETFL, O_NONBLOCK)) result = -errno;
   }
   if (!result && send(w->fd[LV_STYLE], style, size, MSG_NOSIGNAL) != (ssize_t)size) result = -EIO;
-  if (!result) result = lv_spawn(w, path, peer);
+  if (!result) result = lv_spawn(w, path, hidden != 0, peer);
   for (int i = 0; i < LV_SOCKETS; i++) if (peer[i] >= 0) close(peer[i]);
   if (result) {
     for (int i = 0; i < LV_SOCKETS; i++) if (w->fd[i] >= 0) close(w->fd[i]);

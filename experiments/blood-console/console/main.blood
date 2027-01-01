@@ -24,7 +24,8 @@ pub fn main() -> u8 {
         let title = if mode == 1 { "LinX · Read-only monitor" } else if mode == 2 { "LinX · Synthetic routing" } else if mode == 3 { "LinX · Guarded routing" } else { "LinX · Offline console" }
         let width = if mode > 0 { 788.0f32 } else { 840.0f32 }
         let height = if mode > 0 { 568.0f32 } else { 548.0f32 }
-        let window = ui.Window.open(width,height,title,window_theme(light),ui.SurfaceMode.Standard { unified_toolbar: mode > 0 })
+        let hidden = fd >= 0 && MonitorHost.start_hidden() == 1
+        let window = ui.Window.open(width,height,title,window_theme(light),ui.SurfaceMode.Standard { start_hidden: hidden,unified_toolbar: mode > 0 })
         if !window.is_open() { return 2 }
         defer window.close()
         let access = WindowAccess.open(window,title)
@@ -74,9 +75,16 @@ pub fn main() -> u8 {
                 if reader.focus.feedback(mut state.map) { scene.invalidate() }
                 if reader.focus.reveal {
                     reader.focus.reveal = false
+                    hidden = false
                     window.set_visible(true)
                     scene.invalidate()
                 }
+            }
+            // A hidden window draws nothing, but may already open the map.
+            if hidden && !reader.focus.ready {
+                if !reader.focus.signal(FOCUS_ORDERED_SHOW,FOCUS_SHOW,0) ||
+                    !reader.focus.signal(FOCUS_HELLO,FOCUS_SHOW,0) { return 4 }
+                reader.focus.ready = true
             }
             // Input can relayout synchronously before local_button forwards
             // the request. The parent always renders the mixer, even then.
@@ -89,7 +97,7 @@ pub fn main() -> u8 {
                 }
             }
             let next = scene.wants_frame()
-            if !(kind is .Idle) || window.has_pending_submit() || active != next || reader.focus.wanted {
+            if !hidden && (!(kind is .Idle) || window.has_pending_submit() || active != next || reader.focus.wanted) {
                 let _ = window.present(mut scene,kind,next)
                 // The return value is elapsed time, not a focus result.
                 if fd >= 0 && !window.has_pending_submit() && !reader.focus.ready {
@@ -372,6 +380,7 @@ pub extern service MonitorHost {
     fn title_drag(handle: u64,w: f32,h: f32) = "linx_monitor_title_drag"
     fn minimize(handle: u64) = "linx_monitor_minimize"
     fn map_ready(handle: u64,x: f32,y: f32,w: f32,h: f32) -> i32 = "linx_monitor_map_ready"
+    fn start_hidden() -> i32 = "linx_monitor_start_hidden"
     fn mode() -> i32 = "linx_monitor_mode"
     fn activation_open() -> i32 = "linx_monitor_activation_open"
     fn settings_open(activation: i32, appearance: i32) -> i32 = "linx_monitor_settings_open"
