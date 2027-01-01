@@ -20,7 +20,7 @@ pub extern service UpdateHost {
 }
 
 // run.sh checks it against the desktop's.
-const LINX_VERSION: str = "0.2.0-beta.2"
+const LINX_VERSION: str = "0.2.0-beta.3"
 const FIRST_LOOK_MS: u64 = 15000
 const LOOK_AGAIN_MS: u64 = 21600000
 const LIST_SECONDS: u64 = 30

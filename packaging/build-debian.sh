@@ -12,23 +12,15 @@ apt-get install -y -qq --no-install-recommends \
   libwayland-dev libvulkan-dev libfontconfig-dev libfreetype-dev libxcb1-dev \
   libx11-dev libx11-xcb-dev libssl-dev libdbus-1-dev libglib2.0-dev libzstd-dev >/dev/null
 
-TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' /src/app-gpui/rust-toolchain.toml)
-if ! [ -x /root/.cargo/bin/rustup ]; then
-  curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain "$TOOLCHAIN"
-fi
-source /root/.cargo/env
-rustup toolchain install --profile minimal "$TOOLCHAIN" 2>&1 | grep -v -E "^(info|  )" || true
-
 cd /src
 if [[ ${2:-} == --blood-preview ]]; then
-  CARGO_TARGET_DIR=/target cargo build --release --locked --features studio,blood-control \
-    --manifest-path app-gpui/Cargo.toml --bin beacn-linx-gpui
-  BIN=/target/release/beacn-linx-gpui
-  test "$("$BIN" --version)" = "LinX $VERSION"
-  install -m700 "$BIN" /out/primary
+  # LinX itself: the engine in engine/ and its window, both Blood. No Rust.
   apt-get install -y -qq --no-install-recommends \
-    libharfbuzz-dev libxcb-randr0-dev libwayland-bin python3 util-linux >/dev/null
-  export PATH="/opt/blood:$PATH" LINX_TEXT_INPUT_XML=/out/text-input.xml PLASMA_ACTIVATION_XML=/out/activation.xml
+    libcurl4-openssl-dev libsystemd-dev libharfbuzz-dev libxcb-randr0-dev libwayland-bin python3 util-linux >/dev/null
+  export PATH="/opt/blood:$PATH" BLOOD_TOOLCHAIN_AUTO=0
+  (cd engine && blood test . && blood build engine.main --release -o /out/primary)
+  test "$(/out/primary --version)" = "LinX $VERSION"
+  export LINX_TEXT_INPUT_XML=/out/text-input.xml PLASMA_ACTIVATION_XML=/out/activation.xml
   cat > "/out/cc" <<'CC'
 #!/bin/sh
 exec clang -DUI_LINUX_HAS_WGPU=1 -I"$WGPU_ROOT/include" -L"$WGPU_ROOT/lib" "$@"
@@ -47,6 +39,14 @@ CC
   experiments/blood-console/run.sh --build
   exit 0
 fi
+
+TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' /src/app-gpui/rust-toolchain.toml)
+if ! [ -x /root/.cargo/bin/rustup ]; then
+  curl -sSf https://sh.rustup.rs | sh -s -- -y -q --profile minimal --default-toolchain "$TOOLCHAIN"
+fi
+source /root/.cargo/env
+rustup toolchain install --profile minimal "$TOOLCHAIN" 2>&1 | grep -v -E "^(info|  )" || true
+
 CARGO_TARGET_DIR=/target cargo build --release --locked --features studio,native-control \
   --manifest-path app-gpui/Cargo.toml --bin beacn-linx-gpui
 BIN=/target/release/beacn-linx-gpui

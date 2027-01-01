@@ -20,4 +20,4 @@ without removing `linx`. Mix changes and assignments are retained.
 If you previously installed the per-user tarball, follow its rollback
 instructions to restore the regular LinX menu entry.
 
-[Release notes and limitations](https://github.com/joenilan/beacn-link-linux/releases/tag/blood-preview-0.2.0-beta.2)
+[Release notes and limitations](https://github.com/joenilan/beacn-link-linux/releases/tag/blood-preview-0.2.0-beta.3)

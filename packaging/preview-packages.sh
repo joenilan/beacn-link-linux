@@ -59,6 +59,7 @@ License: GPL-3.0-only
 URL: https://github.com/joenilan/beacn-link-linux
 Requires: pipewire >= 1.0, wireplumber, libusb1 >= 1.0.27
 Requires: vulkan-loader, libwayland-client, libwayland-egl
+Requires: libcurl.so.4()(64bit)
 Recommends: mesa-vulkan-drivers
 %description
 Opt-in Linux mixer and Sound Map. This unofficial preview shares LinX
@@ -87,7 +88,7 @@ pkgdesc='Opt-in LinX Blood mixer and Sound Map for BEACN Studio (unofficial)'
 arch=(x86_64)
 url='https://github.com/joenilan/beacn-link-linux'
 license=(GPL-3.0-only)
-depends=('glibc>=2.39' gcc-libs libx11 libxcb libxkbcommon libxkbcommon-x11 'libusb>=1.0.27' 'pipewire>=1.0' wireplumber vulkan-icd-loader wayland harfbuzz fontconfig freetype2)
+depends=('glibc>=2.39' systemd-libs curl libxcb libxkbcommon 'libusb>=1.0.27' 'pipewire>=1.0' wireplumber vulkan-icd-loader wayland harfbuzz fontconfig freetype2)
 optdepends=('vulkan-driver: hardware rendering')
 options=(!strip !debug)
 package() {
@@ -113,7 +114,7 @@ Maintainer: DreadedZombie <joenilan+dev@gmail.com>
 Section: sound
 Priority: optional
 Homepage: https://github.com/joenilan/beacn-link-linux
-Depends: libc6 (>= 2.39), libgcc-s1, libpipewire-0.3-0t64, libusb-1.0-0 (>= 2:1.0.27~rc1), libx11-6, libxcb1, libxcb-randr0, libxkbcommon-x11-0, libxkbcommon0, libvulkan1, libwayland-client0, libwayland-egl1, libharfbuzz0b, libfontconfig1, libfreetype6, pipewire (>= 1.0), wireplumber
+Depends: libc6 (>= 2.39), libgcc-s1, libpipewire-0.3-0t64, libusb-1.0-0 (>= 2:1.0.27~rc1), libsystemd0, libcurl4t64, libxcb1, libxcb-randr0, libxkbcommon0, libvulkan1, libwayland-client0, libwayland-egl1, libharfbuzz0b, libfontconfig1, libfreetype6, pipewire (>= 1.0), wireplumber
 Recommends: mesa-vulkan-drivers
 Description: LinX Blood desktop preview for BEACN Studio
  Opt-in Linux mixer and Sound Map. This unofficial preview shares LinX

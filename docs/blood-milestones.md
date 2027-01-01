@@ -1,8 +1,7 @@
 # LinX Blood port milestones
 
-**Current source · 2026-12-31.** The console, meter and preview builder
-use Blood 0.0.29 and Plasma UI main `4fbe069e`. This is newer than the
-published Beta 2 and has not been released.
+**0.2.0 Beta 3 · 2027-01-01.** The [engine](../engine) is now Blood too, so the
+beta contains no Rust. It uses Blood 0.0.29 and Plasma UI main `4fbe069e`.
 
 **0.2.0 Beta 2 · 2026-12-30.** This release uses Blood 0.0.28. Its console
 and Wayland activation adapter use Plasma UI 0.3.0. The [private checks](../experiments/blood-console/README.md#validation)

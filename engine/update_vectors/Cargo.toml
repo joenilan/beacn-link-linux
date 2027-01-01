@@ -3,7 +3,7 @@
 [package]
 name = "update-vectors"
 # The desktop's version, which updates.rs compares with.
-version = "0.2.0-beta.2"
+version = "0.2.0-beta.3"
 edition = "2024"
 publish = false
 

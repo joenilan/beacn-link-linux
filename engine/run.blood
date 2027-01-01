@@ -139,7 +139,7 @@ priv fn Running.request(mut r: Running, shared: std.sync.Mutex<Shared>, packet: 
 
 priv fn Running.set_login(mut r: Running, on: bool, background: bool) -> bool needs { std.sys.Fs } {
     if r.program.is_empty() { return false }
-    let args = [if background { "--headless" } else { "--start-hidden" }]
+    let args = ["--studio","--blood-desktop",if background { "--headless" } else { "--start-hidden" }]
     set_autostart(r.entry,on,r.program,args) catch { AutostartError.Foreign | AutostartError.Store { .. } => return false }
     r.login = on
     r.background = on && background

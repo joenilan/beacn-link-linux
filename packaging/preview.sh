@@ -25,7 +25,6 @@ sdk=$(realpath -e "${BLOOD_SOURCE:?set BLOOD_SOURCE to the Blood 0.0.29 source t
 plasma=$(realpath -e "${PLASMA_REPO:?set PLASMA_REPO to the Plasma UI Git checkout}")
 wgpu=$(realpath -e "${WGPU_ROOT:?set WGPU_ROOT to the wgpu-native v29.0.1.1 binary distribution}")
 src=$(realpath -e "${WGPU_SOURCE:?set WGPU_SOURCE to the corresponding wgpu-native sources}")
-xml=$(realpath -e "${KDE_FAKE_INPUT_XML:?set KDE_FAKE_INPUT_XML for the private KWin test}")
 export LINX_TEXT_INPUT_XML=${LINX_TEXT_INPUT_XML:-/usr/share/wayland-protocols/unstable/text-input/text-input-unstable-v3.xml}
 export PLASMA_ACTIVATION_XML=${PLASMA_ACTIVATION_XML:-/usr/share/wayland-protocols/staging/xdg-activation/xdg-activation-v1.xml}
 for f in "$LINX_TEXT_INPUT_XML" "$PLASMA_ACTIVATION_XML"; do test -r "$f"; done
@@ -58,8 +57,7 @@ cp "$PLASMA_ACTIVATION_XML" "$work/activation.xml"
 git archive "$rev" | podman run --rm -i --security-opt label=disable \
     -v "$compiler:/opt/blood:ro" -v "$wgpu:/opt/wgpu:ro" \
     -v "$HOME/.cache/blood-heavy.lock:/root/.cache/blood-heavy.lock" \
-    -v "$work:/out" -v linx-debian-cargo:/root/.cargo -v linx-debian-rustup:/root/.rustup \
-    -v linx-debian-target:/target docker.io/library/debian:13 \
+    -v "$work:/out" docker.io/library/debian:13 \
     bash -ec 'mkdir /src; tar -xf - -C /src; exec bash /src/packaging/build-debian.sh "$1" --blood-preview' _ "$version"
 
 packaging/stage-blood-desktop.sh "$work/primary" "$work/viewer/linx-console" "$wgpu/lib/libwgpu_native.so" "$dest"
@@ -74,7 +72,6 @@ install -m600 LICENSE packaging/PREVIEW.md integrations/desktop/io.github.linx.{
 cat > "$dest/BUILD.txt" <<INFO
 LinX $version, Linux x86_64
 https://github.com/joenilan/beacn-link-linux/commit/$rev
-Rust 1.100.1, features studio,blood-control
 Blood 0.0.29 $sdk_rev
 Plasma UI 0.4.0 main (including Wayland activation) $ui_rev
 wgpu-native v29.0.1.1 6aed50955d934ac36049ba8d002034841633ae02
@@ -105,7 +102,9 @@ tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git show -s --fo
 (cd "$work/assets" && sha256sum "$name.tar.gz" THIRD_PARTY_NOTICES.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
 tar xzf "$work/assets/$name.tar.gz" -C "$work/extracted"
 python3 -B packaging/check-preview.py "$work/extracted/$name" "$version"
-experiments/blood-console/check-settings.sh --bundle "$work/extracted/$name" "$xml"
+for job in look window; do
+    LINX_GRAPH_JOB=$job LINX_WINDOW="$work/extracted/$name" engine/check-graph.sh "$work/extracted/$name/linx"
+done
 check_tree
 mv -Tn "$work/assets" "$out"
 test ! -d "$work/assets"

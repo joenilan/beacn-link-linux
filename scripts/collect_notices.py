@@ -322,8 +322,9 @@ def main() -> int:
             supplemental = load_supplemental(supplemental_path)
         except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
             parser.error(f"invalid supplemental artifact: {error}")
-    features = "studio,blood-control" if args.blood_preview else "studio"
-    records, warnings, package_sources = collect(features=features)
+    # The Blood LinX has no Rust of its own, only wgpu-native.
+    records, warnings, package_sources = ([], [], []) if args.blood_preview else collect(features="studio")
+    features = "wgpu-native only" if args.blood_preview else "studio"
     if args.blood_preview:
         extra, problems, sources = collect(args.blood_preview.resolve(strict=True), "")
         seen = {(r["name"], r["version"]) for r in records}

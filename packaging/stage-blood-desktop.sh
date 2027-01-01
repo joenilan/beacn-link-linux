@@ -4,7 +4,7 @@
 set -euo pipefail
 umask 077
 if [[ $# != 4 ]]; then
-    echo "usage: $0 STUDIO_PRIMARY BLOOD_VIEWER LIBWGPU_NATIVE_SO NEW_DIRECTORY" >&2
+    echo "usage: $0 ENGINE WINDOW LIBWGPU_NATIVE_SO NEW_DIRECTORY" >&2
     exit 2
 fi
 primary=$(realpath -e "$1")
@@ -18,11 +18,7 @@ if [[ -e $4 || -L $4 ]]; then
     echo "Choose a new staging directory." >&2
     exit 1
 fi
-help=$("$primary" --help)
-if ! grep -q '^--blood-desktop:' <<<"$help" || grep -q '^Benchmark build:' <<<"$help"; then
-    echo "Use a studio,blood-control primary without perf-harness." >&2
-    exit 1
-fi
+[[ $("$primary" --version) == "LinX "* ]] || { echo "Use the LinX engine from engine/." >&2; exit 1; }
 "$patch" --print-needed "$viewer" | grep -Fx libwgpu_native.so >/dev/null
 tmp=$(mktemp -d "$(dirname "$dest")/.linx-stage.XXXXXXXX")
 trap 'rm -r -- "$tmp"' EXIT

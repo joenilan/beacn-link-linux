@@ -260,6 +260,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Cloc
     if mode == "host" || mode == "trial" {
         return provide { BusHost, MeterHost, UsbHost, std.tasks.Tasks = std.tasks.PoolTasks } { if mode == "host" { host_live() } else { trial() } }
     }
+    if mode == "--help" {
+        std.sys.Stdio.write_out("LinX ${LINX_VERSION}, unofficial BEACN Link for Linux\n--studio: open LinX, or show the one that runs.\n--headless: start in the tray.\n--map: open or close the Sound map.\n--blood-desktop: the same as --studio, kept for older menu entries.\n--version: print the version.\n")?
+        return 0
+    }
+    if mode == "--version" { std.sys.Stdio.write_out("LinX ${LINX_VERSION}\n")?; return 0 }
     if mode == "run" || mode.starts_with("--") {
         let .Some(first) = launch_request(args) else { return 2 }
         return provide { BusHost, MeterHost, UsbHost, InstanceHost, TrayHost, WindowHost, ShortcutHost, UpdateHost, std.tasks.Tasks = std.tasks.PoolTasks } { run_linx(first) }

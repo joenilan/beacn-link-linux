@@ -1,6 +1,6 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/brand/linx-dark.svg">
-  <img src="assets/brand/linx-light.svg" alt="LinX, desktop written in Blood with Plasma UI" width="480">
+  <img src="assets/brand/linx-light.svg" alt="LinX, written in Blood with Plasma UI" width="480">
 </picture>
 
 # LinX
@@ -16,12 +16,12 @@ LinX is **unofficial and not affiliated with BEACN**. It is experimental
 compatibility software, not a BEACN product or a replacement for BEACN App on
 Windows.
 
-**LinX 0.2.0 Beta 2** is an opt-in Blood and Plasma desktop for Linux x86_64.
+**LinX 0.2.0 Beta 3** is LinX rewritten in Blood, for Linux x86_64.
 Install [linx-preview](packaging/preview-linux.md) from the signed repositories
 or use the [per-user archive](packaging/PREVIEW.md). The beta
 controls real audio and shares your LinX settings. The
 [regular release](https://github.com/joenilan/beacn-link-linux/releases/latest)
-still uses the [Rust console](assets/screenshots/linx-console.png).
+is still the older [Rust app](assets/screenshots/linx-console.png).
 
 ![LinX mixer with sample apps and levels on all four channels](assets/screenshots/linx-blood-preview.png)
 
@@ -181,7 +181,7 @@ check and link to the release page.
 
 Use a Linux desktop with
 PipeWire and WirePlumber, connect BEACN Studio to the Linux PC, and run
-BEACN App on the Windows streaming PC. The GPUI app uses the Rust 1.100.1
+BEACN App on the Windows streaming PC. The regular release uses the Rust 1.100.1
 toolchain pinned in `app-gpui/rust-toolchain.toml`. The native build needs a
 C compiler, `pkg-config`, PipeWire/SPA development headers 1.0 or newer
 (`libpipewire-0.3-dev` on Debian/Ubuntu, `pipewire-devel` on Fedora) and
@@ -213,12 +213,14 @@ out and back in. Without a tray, closing the window minimizes LinX instead.
 
 ## Built with Blood
 
-The LinX 0.2 beta desktop is written in [Blood](https://github.com/anomalyco/blood)
+All of LinX 0.2 Beta 3 is written in [Blood](https://github.com/anomalyco/blood)
 with [Plasma UI](https://github.com/zomlit/plasma-ui). Blood draws the mixer,
 live meters, settings and Sound map, and handles their input and accessibility.
-The Rust engine owns PipeWire, USB and saved settings. The two run as separate
-processes connected by a private Unix socket.
+The engine, also Blood with small C pieces for the system's libraries, runs the
+audio routing, the Studio connection, the tray, settings and updates. The two
+are separate programs connected by private Unix sockets.
 
+- [Engine source and checks](engine)
 - [Console and Sound map source](experiments/blood-console/console)
 - [Stereo meter source](experiments/blood-meter/meter.blood), tested against the
   Rust version
