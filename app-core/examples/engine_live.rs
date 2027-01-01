@@ -198,6 +198,24 @@ fn main() {
     e.expect("D,0", "ok");
     e.expect("A,1,3", "ok");
     c.plays(&mut e, "in use again", [("track_a", "linx_link_in_1"), ("track_w", "linx_link_in_3")]);
+    // A steady sound: half of full level on the left, a quarter on the right.
+    let tone: Vec<u8> = [0.5f32, 0.25].repeat(48000 * 20).iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write("/tmp/tone", tone).unwrap();
+    let t = private::play_file("Tone", "track_t", "/tmp/tone");
+    until("the third application", || {
+        e.run("T");
+        e.state.contains("546f6e65:") && output_of("track_t") == "linx_link_in_1" // Tone
+    });
+    e.expect("A,1,2", "ok");
+    until("the level meters", || {
+        e.run("T");
+        let levels = e.run("N");
+        let levels: Vec<&str> = levels.split(',').collect();
+        levels[4..8] == ["500", "250", "500", "250"] && levels[..4].iter().chain(&levels[8..]).all(|l| *l == "0")
+    });
+    c.ok("meters show that sound on Link In 2, and silence elsewhere");
+    drop(t);
+    until("its end", || { e.run("T"); output_of("track_t") == "[]" });
     e.quit();
     until("quitting", || {
         !query("pw-cli", &["ls", "Node"]).contains("linx_link_in") && output_of("track_a") == ONE && output_of("track_w") == ONE

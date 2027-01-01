@@ -40,15 +40,19 @@ pub struct Link {
     priv notes: Vec<str> = Vec.new()   // what went wrong, for the log
 }
 
-pub fn Link.open(owner: u64, move remembered: std.BTreeMap<str,u8>, move saved: Saved) -> Link needs { BusHost } fails { LinkError } {
+pub fn Link.open(owner: u64, move remembered: std.BTreeMap<str,u8>, move saved: Saved) -> Link needs { BusHost, MeterHost } fails { LinkError } {
     let Saved { placed, released } = move saved
     Link { bus: Bus.open()?,owner: owner,remembered: remembered,pinned: placed,released: released }
 }
 
-pub fn Link.close(move l: Link) needs { BusHost } {
+pub fn Link.close(move l: Link) needs { BusHost, MeterHost } {
     l.release()
     BusHost.close(l.bus.raw)
+    MeterHost.destroy(l.bus.meters)
 }
+
+// Link In 1 to 4, then Link Out 1 to 4, from zero. Keep one Fresh for each.
+pub fn Link.meter(l: Link, which: u32) -> Option<Reading> needs { MeterHost } { read_meter(l.bus.meters,which) }
 
 fn Link.note(mut l: Link, why: str) { if l.notes.len() < 64 { l.notes.push(why.clone()) } }
 

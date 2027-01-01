@@ -187,7 +187,7 @@ priv fn digest(text: str) -> u64 {
     h
 }
 
-priv fn drive_case(line: str, owner: u64, full: bool) -> str needs { BusHost } fails { std.Malformed } {
+priv fn drive_case(line: str, owner: u64, full: bool) -> str needs { BusHost, MeterHost } fails { std.Malformed } {
     let f = std.text.split(line,"\t")
     let saved = Saved {}
     for item in items(f[2]) {
@@ -215,10 +215,18 @@ priv struct Step {
     lost: bool
 }
 
-priv fn Drive.step(mut d: Drive, op: str) -> Step needs { BusHost } fails { std.Malformed } {
+priv fn Drive.step(mut d: Drive, op: str) -> Step needs { BusHost, MeterHost } fails { std.Malformed } {
     d.now_ms += 1
     let a = std.text.split(op,",")
     let lost = false
+    if a[0] == "N" {
+        let out: Vec<str> = Vec.new()
+        for i in 0..METERS {
+            let l = if d.link.meter(i) is .Some(r) { [r.peak[0],r.peak[1],r.rms[0],r.rms[1]] } else { [0.0f32; 4] }
+            for v in l { out.push("${(v*1000.0).round().to_u32()}") }
+        }
+        return Step { said: std.text.join(out,","),state: d.state(),lost: false }
+    }
     let said = try {
         if "MUFGL".contains(a[0]) { d.checked(a)? } else { let _ = d.ordinary(a)?; "ok" }
     } catch {
@@ -235,14 +243,14 @@ priv fn Drive.step(mut d: Drive, op: str) -> Step needs { BusHost } fails { std.
     Step { said: "${said} ${offer}",state: d.state(),lost: lost }
 }
 
-priv fn Drive.stop(move d: Drive) needs { BusHost } {
+priv fn Drive.stop(move d: Drive) needs { BusHost, MeterHost } {
     let Drive { link, .. } = move d
     link.close()
 }
 
 // The same actions on the PipeWire this process can reach, one per line.
 // engine/check-graph.sh gives it a private one. Anything else is refused.
-priv fn drive_live() -> u8 needs { std.sys.Env, std.sys.Stdio, BusHost } fails { std.sys.IoError, std.Malformed } {
+priv fn drive_live() -> u8 needs { std.sys.Env, std.sys.Stdio, BusHost, MeterHost } fails { std.sys.IoError, std.Malformed } {
     let private = std.sys.Env.var("LINX_PRIVATE_GRAPH") ?? ""
     if private != "1" {
         std.sys.Stdio.eprintln("Run engine/check-graph.sh instead.")
@@ -264,7 +272,7 @@ priv fn drive_live() -> u8 needs { std.sys.Env, std.sys.Stdio, BusHost } fails {
     0
 }
 
-priv fn drive(full: bool) needs { std.sys.Stdio, BusHost } fails { std.sys.IoError, std.Malformed } {
+priv fn drive(full: bool) needs { std.sys.Stdio, BusHost, MeterHost } fails { std.sys.IoError, std.Malformed } {
     let text = std.sys.Stdio.read_all_bytes(1u64 << 30)?.to_str()?
     let owner = 0u64
     for line in std.text.lines(text) {

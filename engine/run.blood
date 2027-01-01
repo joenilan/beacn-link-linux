@@ -1,0 +1,152 @@
+namespace engine
+
+// LinX without a window: the link, its tray icon and its saved places, in one
+// process. Ported from app-gpui/src/headless.rs and `run` in
+// app-core/src/link.rs. The window still belongs to the Rust LinX.
+const LOOP_MS: u64 = 100
+const TICK_MS: u64 = 500
+const RECONNECT_MS: u64 = 2000
+const LINX_SHOWN: str = "BEACN Studio (LinX)"
+
+priv struct Running {
+    memory: Memory
+    host: Vec<Host> = Vec.new()  // one while linked, else none
+    wanted: bool = true
+    tick_at: u64 = 0
+    retry_at: u64 = 0
+    failed: bool = false         // PipeWire is away
+    owner: u64 = 0
+}
+
+priv fn log(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("LinX: ${text}") }
+
+priv fn Running.close(mut r: Running, shared: std.sync.Mutex<Shared>) needs { BusHost, MeterHost } {
+    let hosts = std.mem.take(mut r.host)
+    for h in move hosts {
+        let Host { link, .. } = move h
+        link.close()
+    }
+    shared.with { mut s => { s.studio = .None; s.records.clear(); s.events.clear() } }
+}
+
+priv fn Running.round(mut r: Running, shared: std.sync.Mutex<Shared>, now: u64)
+        needs { std.sys.Stdio, BusHost, MeterHost, std.sys.Fs } fails { LinkError } {
+    if r.host.is_empty() {
+        r.owner += 1
+        r.host.push(Host { link: Link.open(r.owner,r.memory.channels.clone(),r.memory.saved.clone())? })
+        log("connected")
+    }
+    r.host[0].tick(shared,now)?
+    for n in r.host[0].link.take_notes() { log(n) }
+    r.memory.keep(r.host[0].link)
+    r.failed = false
+}
+
+priv fn Running.look(r: Running) -> TrayView {
+    let v = TrayView { status: if r.failed { .Error } else if r.wanted { .Connecting } else { .Disconnected } }
+    for h in r.host {
+        let g = h.link.graph
+        v.running = true
+        v.status = if h.link.studio && g.status.complete() { .Connected } else { .Waiting }
+        let linx: Option<str> = .None
+        for o in g.outputs {
+            if is_linx_output(o.name) { if linx.is_none() { linx = .Some(o.name.clone()) }; continue }
+            if !r.memory.hidden.contains(o.name) || g.default_output == .Some(o.name.clone()) {
+                v.outputs.push(Choice { name: o.name.clone(),shown: o.description.clone() })
+            }
+        }
+        if linx is .Some(name) { v.outputs.push(Choice { name: name.clone(),shown: LINX_SHOWN }) }
+        v.selected = if g.default_output is .Some(d) { if is_linx_output(d) { linx } else { .Some(d.clone()) } } else { Option<str>.None }
+    }
+    v
+}
+
+// True to quit.
+priv fn Running.act(mut r: Running, shared: std.sync.Mutex<Shared>, action: TrayAction) -> bool
+        needs { std.sys.Stdio, BusHost, MeterHost } {
+    match action {
+        .Quit => return true,
+        .Stop => {
+            r.wanted = false
+            r.failed = false
+            r.close(shared)
+            log("link stopped")
+        },
+        .Output { name } => {
+            if !r.host.is_empty() {
+                r.host[0].link.set_default_output(name) catch { LinkError { why } => log(why) }
+                r.tick_at = 0
+            }
+        },
+        .Show { .. } | .Map { .. } => log("this engine has no window yet"),
+    }
+    false
+}
+
+priv fn Running.loop(mut r: Running, shared: std.sync.Mutex<Shared>, mut instance: Instance, mut trays: Vec<Tray>, stop: std.sys.SignalWatcher)
+        needs { std.sys.Stdio, BusHost, MeterHost, InstanceHost, TrayHost, std.sys.Signals, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    while std.sys.Signals.try_recv(stop)?.is_none() {
+        let now = now_ms()
+        for request in instance.requests(now) { if request != .Hidden { log("this engine has no window yet") } }
+        if r.wanted && now >= r.tick_at && (!r.host.is_empty() || now >= r.retry_at) {
+            r.tick_at = now+TICK_MS
+            r.round(shared,now) catch { LinkError { why } => {
+                log(why)
+                if !r.host.is_empty() { r.memory.keep(r.host[0].link) }
+                r.close(shared)
+                r.failed = true
+                r.retry_at = now+RECONNECT_MS
+            } }
+        }
+        for n in r.memory.take_notes() { log(n) }
+        for t in mut trays {
+            t.show(r.look())
+            for action in t.actions() { if r.act(shared,action) { return } }
+            // Without a tray, nothing could show or stop LinX any more.
+            if t.hosted == .Some(false) { log("the tray is gone"); return }
+        }
+        std.sys.Clock.sleep(std.time.millis(LOOP_MS.to_i64()))
+    }
+}
+
+priv fn run_linx(request: Request) -> u8
+        needs { std.sys.Env, std.sys.Stdio, BusHost, MeterHost, UsbHost, InstanceHost, TrayHost, std.sys.Signals, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let .Some(config) = config_dir() else { log("No user configuration directory."); return 1 }
+    if !runtime.starts_with("/") { log("XDG_RUNTIME_DIR is not set."); return 1 }
+    // Before anything touches PipeWire or the Studio.
+    let instance = match claim(runtime,request) {
+        .Primary { instance } => instance,
+        .Running { code } => {
+            log(if code == 0 { "already running" } else { "already running, but it did not answer (${code})" })
+            return if code == 0 { 0 } else { 1 }
+        },
+        .Unknown { code } => { log("cannot tell whether LinX is running (${code})"); return 1 },
+    }
+    // Before the first thread starts, so that none of them dies of a signal
+    // and the link is always closed properly.
+    let stop = std.sys.Signals.open([std.sys.Signal.Term,std.sys.Signal.Int].to_vec()) catch { std.sys.IoError { .. } => {
+        log("cannot watch for the end of the session")
+        instance.release()
+        return 1
+    } }
+    let memory = Memory.load(config)
+    let wanted = memory.connect
+    let r = Running { memory: memory,wanted: wanted }
+    let trays: Vec<Tray> = Vec.new()
+    if Tray.open() is .Some(t) { trays.push(t) } else { log("no tray") }
+    let shared = std.sync.Mutex.new(Shared {})
+    let failed = false
+    scope {
+        let usb = fork { control_loop(shared) }
+        r.loop(shared,mut instance,mut trays,stop) catch { std.sys.IoError { .. } => { failed = true } }
+        r.close(shared)
+        usb.cancel()
+    }
+    let _ = shared.into_inner()
+    for t in move trays { t.close() }
+    instance.release()
+    std.sys.Signals.close(move stop) catch { std.sys.IoError { .. } => { failed = true } }
+    log("closed")
+    if failed { 1 } else { 0 }
+}

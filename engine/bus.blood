@@ -59,13 +59,18 @@ priv fn switch(mute: Option<bool>) -> i32 { if mute is .Some(on) { if on { 1 } e
 
 priv struct Bus {
     raw: u64
+    meters: u64 = 0
     buffer: std.bytes.Bytes
 }
 
-fn Bus.open() -> Bus needs { BusHost } fails { LinkError } {
-    let raw = BusHost.open(0)
-    if raw == 0 { fail LinkError { why: "Could not start the LinX audio bus." } }
-    Bus { raw: raw,buffer: std.bytes.Bytes.zeroed(SNAPSHOT_BYTES) }
+fn Bus.open() -> Bus needs { BusHost, MeterHost } fails { LinkError } {
+    let meters = MeterHost.create()      // without one, LinX only lacks its meters
+    let raw = BusHost.open(meters)
+    if raw == 0 {
+        MeterHost.destroy(meters)
+        fail LinkError { why: "Could not start the LinX audio bus." }
+    }
+    Bus { raw: raw,meters: meters,buffer: std.bytes.Bytes.zeroed(SNAPSHOT_BYTES) }
 }
 
 // False is a short PipeWire stall: skip this round and keep everything.

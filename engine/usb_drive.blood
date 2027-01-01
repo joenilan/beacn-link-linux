@@ -4,8 +4,8 @@ priv fn there(path: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
 }
 
-// Two test modes, only for run-usb.sh and check-graph.sh, where the Studio is
-// fake_usb.c. They refuse to run anywhere else, so neither opens a real one.
+// Test modes. Only `trial` opens a real Studio: the others are for run-usb.sh
+// and check-graph.sh, where it is fake_usb.c, and refuse to run elsewhere.
 priv fn pretend() -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let private = std.sys.Env.var("LINX_PRIVATE_GRAPH") ?? ""
     if private == "1" && there("/fake/seed") { return true }
@@ -86,12 +86,12 @@ priv fn Host.out(h: Host) -> str {
     "${bit(h.link.studio)} ${channel} ${bit(h.answers)} ${std.text.join(apps,",")} ${records_out(h.published)} ${records_out(h.received)} ${std.text.join(asked,",")}"
 }
 
-// Rounds until /fake/stop exists. Says when something changed, and at the end
+// Rounds until `until_ms`, or /fake/stop exists when that is zero. Says when something changed, and at the end
 // how long the slowest round took.
-priv fn host_rounds(mut h: Host, shared: std.sync.Mutex<Shared>) needs { std.sys.Stdio, BusHost, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, LinkError } {
+priv fn host_rounds(mut h: Host, shared: std.sync.Mutex<Shared>, until_ms: u64) needs { std.sys.Stdio, BusHost, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, LinkError } {
     let last = ""
     let slowest = 0u64
-    while !there("/fake/stop") {
+    while if until_ms == 0 { !there("/fake/stop") } else { now_ms() < until_ms } {
         let now = now_ms()
         h.tick(shared,now)?
         for note in h.link.take_notes() { std.sys.Stdio.eprintln(note) }
@@ -101,19 +101,47 @@ priv fn host_rounds(mut h: Host, shared: std.sync.Mutex<Shared>) needs { std.sys
         last = line
         std.sys.Clock.sleep(std.time.millis(50))
     }
-    std.sys.Stdio.write_out("slowest ${slowest}\n")?
+    std.sys.Stdio.write_out("slowest ${slowest} ms, ${h.exchanges} exchanges\n")?
 }
 
-priv fn host_live() -> u8 needs { std.sys.Env, std.sys.Stdio, BusHost, UsbHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn host_live() -> u8 needs { std.sys.Env, std.sys.Stdio, BusHost, MeterHost, UsbHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if !pretend() { return 1 }
     let remembered: std.BTreeMap<str,u8> = std.BTreeMap.new()
-    let link = Link.open(1,remembered,Saved {}) catch { LinkError { why } => { std.sys.Stdio.eprintln(why); return 1 } }
+    run_host(remembered,Saved {},0)
+}
+
+// Empty when there is no such file yet. Anything unreadable stops the trial.
+priv fn saved_text(name: str) -> str needs { std.sys.Env, std.sys.Fs } fails { StoreError, std.Malformed } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let .Some(bytes) = Store.open("${home}/.config/linx/${name}")?.bytes() else { return "" }
+    std.text.from_utf8(bytes)?
+}
+
+// The real Studio and real audio for a short while, with LinX closed. LinX's
+// saved places are read and never written.
+priv fn trial() -> u8 needs { std.sys.Env, std.sys.Stdio, BusHost, MeterHost, UsbHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let asked = std.sys.Env.var("LINX_TRIAL_SECONDS") ?? ""
+    let seconds = std.text.parse_u64(asked) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+    if seconds == 0 || seconds > 600 {
+        std.sys.Stdio.eprintln("Close LinX first, then set LINX_TRIAL_SECONDS (1 to 600).")
+        return 1
+    }
+    let saved = try { (saved_text("channels")?,saved_text("placements")?) } catch { StoreError.Unsafe | StoreError.Changed | StoreError.Io { .. } | std.Malformed { .. } => {
+        std.sys.Stdio.eprintln("Cannot read LinX's saved places.")
+        return 1
+    } }
+    run_host(parse_channels(saved.0),parse_placements(saved.1),now_ms()+seconds*1000)
+}
+
+priv fn run_host(move remembered: std.BTreeMap<str,u8>, move saved: Saved, until_ms: u64) -> u8
+        needs { std.sys.Stdio, BusHost, MeterHost, UsbHost, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let link = Link.open(1,remembered,saved) catch { LinkError { why } => { std.sys.Stdio.eprintln(why); return 1 } }
     let h = Host { link: link }
     let shared = std.sync.Mutex.new(Shared {})
     let lost: Option<str> = .None
     scope {
         let usb = fork { control_loop(shared) }
-        try { host_rounds(mut h,shared)? } catch { LinkError { why } => { lost = .Some(why.clone()) }, std.sys.IoError { .. } => { lost = .Some("output closed") } }
+        try { host_rounds(mut h,shared,until_ms)? } catch { LinkError { why } => { lost = .Some(why.clone()) }, std.sys.IoError { .. } => { lost = .Some("output closed") } }
         usb.cancel()
     }
     let _ = shared.into_inner()

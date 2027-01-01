@@ -13,8 +13,8 @@ mkdir -p build "$HOME/.cache"
 exec 9>"$HOME/.cache/blood-heavy.lock"
 flock 9
 blood check .
-# The settings store is tested but not called until the engine runs on its own.
-found=$(blood lint . 2>&1 | grep 'lint\[' | grep -vE 'unwired_export\] \(engine\.Store\.(open|bytes|replace)\)' || true)
+# Start at login is tested, but nothing offers it until the tray is here.
+found=$(blood lint . 2>&1 | grep 'lint\[' | grep -vE 'unwired_export\] \(engine\.(set_autostart|starts_at_login)\)' || true)
 if [[ -n $found ]]; then
     echo "$found" >&2; exit 1
 fi

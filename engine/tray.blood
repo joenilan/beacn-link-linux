@@ -1,0 +1,127 @@
+namespace engine
+
+// LinX's tray icon and menu. Ported from app-core/src/tray.rs.
+@repr(C) @derive(Copy)
+pub struct MenuRow {
+    id: i32
+    parent: i32
+    flags: u32
+    label: u32                   // where its text starts
+}
+
+pub extern service TrayHost {
+    fn open() -> u64 = "st_open"
+    fn close(tray: u64) = "st_close"
+    fn show(tray: u64, @ptr title: [u8], @ptr tip: [u8], attention: i32, icon: [u8], rows: [MenuRow], labels: [u8]) -> i32 = "st_show"
+    fn poll(tray: u64) -> i32 = "st_poll"
+    fn next(tray: u64, mut token: [u8], mut used: u32) -> i32 = "st_next"
+}
+
+const ENABLED: u32 = 1
+const RADIO: u32 = 2
+const CHECKED: u32 = 4
+const SUBMENU: u32 = 8
+// Menu rows. Outputs get numbers from 100 that are never used twice, so a
+// click in a menu that just changed can't pick another output.
+const ROW_STATUS: i32 = 1
+const ROW_OPEN: i32 = 2
+const ROW_MAP: i32 = 3
+const ROW_OUTPUTS: i32 = 4
+const ROW_STOP: i32 = 5
+const ROW_QUIT: i32 = 6
+const ICON: i32 = -2
+
+@derive(Eq)
+pub struct Choice {
+    pub name: str                // node.name
+    pub shown: str
+}
+
+@derive(Eq)
+pub struct TrayView {
+    pub status: TrayStatus = .Disconnected
+    pub running: bool = false
+    pub outputs: Vec<Choice> = Vec.new()
+    pub selected: Option<str> = .None
+}
+
+@derive(Eq)
+pub enum TrayAction {
+    Show { token: Option<str> }
+    Map { token: Option<str> }
+    Output { name: str }
+    Stop
+    Quit
+}
+
+pub struct Tray {
+    priv raw: u64
+    priv view: Option<TrayView> = .None
+    priv rows: std.BTreeMap<str,i32> = std.BTreeMap.new()
+    priv next_row: i32 = 100
+    pub hosted: Option<bool> = .None     // whether a tray shows LinX, once known
+}
+
+priv struct Menu {
+    rows: Vec<MenuRow> = Vec.new()
+    labels: Vec<u8> = Vec.new()
+}
+
+priv fn Menu.add(mut m: Menu, id: i32, parent: i32, flags: u32, label: str) {
+    m.rows.push(MenuRow { id: id,parent: parent,flags: flags,label: m.labels.len().to_u32() })
+    for b in std.bytes.of_str(label) { if b != 0 { m.labels.push(b) } }
+    m.labels.push(0)
+}
+
+pub fn Tray.open() -> Option<Tray> needs { TrayHost } {
+    let raw = TrayHost.open()
+    if raw == 0 { .None } else { .Some(Tray { raw: raw }) }
+}
+
+pub fn Tray.close(move t: Tray) needs { TrayHost } { TrayHost.close(t.raw) }
+
+pub fn Tray.show(mut t: Tray, view: TrayView) needs { TrayHost } {
+    if t.view == .Some(view.clone()) { return }
+    let m = Menu {}
+    let on = if view.running { ENABLED } else { 0 }
+    m.add(ROW_STATUS,0,0,view.status.label())
+    m.add(ROW_OPEN,0,ENABLED,"Open LinX")
+    m.add(ROW_MAP,0,on,"Sound map")
+    if !view.outputs.is_empty() {
+        m.add(ROW_OUTPUTS,0,ENABLED | SUBMENU,"Sound output")
+        for o in view.outputs {
+            let id = match t.rows.get_cloned(o.name) {
+                .Some(id) => id,
+                .None => { t.next_row += 1; t.rows.insert(o.name.clone(),t.next_row); t.next_row },
+            }
+            let now = if view.selected == .Some(o.name.clone()) { CHECKED } else { 0 }
+            m.add(id,ROW_OUTPUTS,ENABLED | RADIO | now,std.text.replace(o.shown,"_","__"))   // one _ marks a shortcut
+        }
+    }
+    m.add(ROW_STOP,0,on,"Stop link")
+    m.add(ROW_QUIT,0,ENABLED,"Quit")
+    let label = view.status.label()
+    let _ = TrayHost.show(t.raw,c_path("LinX · ${label}"),c_path(label),if view.status == .Error { 1 } else { 0 },
+        status_icon(view.status),m.rows,m.labels)
+    t.view = .Some(view.clone())
+}
+
+// Does the bus work and returns what was clicked. Never waits.
+pub fn Tray.actions(mut t: Tray) -> Vec<TrayAction> needs { TrayHost } {
+    let state = TrayHost.poll(t.raw)
+    t.hosted = if state == 2 { .None } else { .Some(state == 1) }
+    let out: Vec<TrayAction> = Vec.new()
+    while true {
+        let bytes: [u8; 4095] = [0u8; 4095]
+        let used = 0u32
+        let id = TrayHost.next(t.raw,mut bytes,mut used)
+        if id == 0 { break }
+        let token: Option<str> = if used == 0 { .None } else { text_or_none(bytes[0..used.to_u64()]) }
+        if id == ROW_OPEN || id == ICON { out.push(.Show { token: token }) }
+        else if id == ROW_MAP { out.push(.Map { token: token }) }
+        else if id == ROW_STOP { out.push(.Stop) }
+        else if id == ROW_QUIT { out.push(.Quit) }
+        else { t.rows.for_each { name, row => if row == id { out.push(.Output { name: name.clone() }) } } }
+    }
+    out
+}

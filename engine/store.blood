@@ -12,6 +12,7 @@ pub const MAX_SETTINGS: u64 = 4096
 
 pub struct Store {
     priv path: str
+    priv limit: u64
     priv previous: Option<Vec<u8>>
 }
 
@@ -28,19 +29,19 @@ priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { 
     .Some(s)
 }
 
-priv fn read_settings(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StoreError } {
+priv fn read_settings(path: str, limit: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { StoreError } {
     if stat_of(split_path(path).0)? is .Some(dir) {
         if dir.kind != .Dir { fail .Unsafe }
     }
     let .Some(s) = stat_of(path)? else { return .None }
-    if s.kind != .File || s.len > MAX_SETTINGS { fail .Unsafe }
+    if s.kind != .File || s.len > limit { fail .Unsafe }
     let bytes = std.sys.Fs.read(path) catch { e => fail .Io { error: e.clone() } }
-    if bytes.len() > MAX_SETTINGS { fail .Unsafe }
+    if bytes.len() > limit { fail .Unsafe }
     .Some(bytes)
 }
 
-pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { StoreError } {
-    Store { path: path.clone(),previous: read_settings(path)? }
+pub fn Store.open(path: str, limit: u64 = MAX_SETTINGS) -> Store needs { std.sys.Fs } fails { StoreError } {
+    Store { path: path.clone(),limit: limit,previous: read_settings(path,limit)? }
 }
 
 // The text as read, or none when there is no file yet.
@@ -63,7 +64,7 @@ priv fn drop_temp(path: str) -> bool needs { std.sys.Fs } {
 }
 
 pub fn Store.replace(mut s: Store, data: [u8]) needs { std.sys.Fs } fails { StoreError } {
-    if read_settings(s.path)? != s.previous { fail .Changed }
+    if read_settings(s.path,s.limit)? != s.previous { fail .Changed }
     let (dir,leaf) = split_path(s.path)
     std.sys.Fs.make_dir_all(dir) catch { e => fail .Io { error: e.clone() } }
     let (pid,seed) = std.sys.Fs.temp_seed(leaf)
@@ -73,7 +74,7 @@ pub fn Store.replace(mut s: Store, data: [u8]) needs { std.sys.Fs } fails { Stor
         fail .Io { error: e.clone() }
     } }
     // Look again right before the swap.
-    if read_settings(s.path)? != s.previous {
+    if read_settings(s.path,s.limit)? != s.previous {
         let _ = drop_temp(temp)
         fail .Changed
     }

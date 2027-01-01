@@ -136,3 +136,72 @@ test "failures that stop nothing are kept for the log, up to a limit" {
     assert notes.len() == 64 && notes[0] == "failure 0"
     assert link.take_notes().is_empty()
 }
+
+priv fn login_steps(dir: str) needs { std.sys.Fs } fails { AutostartError, std.sys.IoError, std.Malformed } {
+    let path = "${dir}/autostart/io.github.linx.desktop"
+    let args = ["--studio"]
+    set_autostart(path,false,"/opt/linx",args)?
+    set_autostart(path,true,"/opt/linx",args)?
+    let text = std.sys.Fs.read_text(path)?
+    assert text.contains("Exec=/opt/linx --studio --start-hidden\n") && starts_at_login(text) && !starts_headless(text)
+    set_autostart(path,true,"/opt/linx",["--studio","--headless"])?
+    assert starts_headless(std.sys.Fs.read_text(path)?)
+    set_autostart(path,false,"/opt/linx",args)?
+    assert !std.sys.Fs.exists(path)?
+    std.sys.Fs.write(path,std.bytes.of_str("[Desktop Entry]\nName=Other\n"))?
+    for on in [true,false] {
+        let refused = try { set_autostart(path,on,"/opt/linx",args)?; false } catch { AutostartError.Foreign => true, _ => ? }
+        assert refused
+    }
+    assert std.sys.Fs.read_text(path)? == "[Desktop Entry]\nName=Other\n"
+}
+
+test "starting at login is turned on and off, and another program's file is kept" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        let passed = try { login_steps(dir.path())?; true } catch { AutostartError.Foreign | AutostartError.Store { .. } | std.sys.IoError { .. } | std.Malformed { .. } => false }
+        dir.close()?
+        assert passed
+    }
+}
+
+priv fn memory_steps(dir: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("${dir}/linx")?
+    std.sys.Fs.write("${dir}/real",std.bytes.of_str("linx-channels=1\n3\t4d75736963\n"))?
+    std.sys.Fs.symlink("${dir}/real","${dir}/linx/channels")?
+    std.sys.Fs.write("${dir}/linx/placements",[0xFFu8,0xFEu8].to_vec())?
+    std.sys.Fs.write("${dir}/linx/preferences",std.bytes.of_str("linx-preferences=1\nauto-connect=false\n"))?
+    let m = Memory.load("${dir}/linx")
+    assert m.channels.get_cloned("Music") == .Some(3) && !m.connect
+    assert m.take_notes().len() == 1
+    let link = Link { bus: Bus { raw: 0,buffer: std.bytes.Bytes.new() },owner: 1,remembered: one("Voice",2),
+        pinned: std.BTreeMap.new(),released: std.BTreeSet.new() }
+    let _ = link.released.insert("Music")
+    m.keep(link)
+    assert m.take_notes().is_empty()
+    // The link still is one, and the damaged file is as it was.
+    assert std.sys.Fs.read_text("${dir}/real")? == "linx-channels=1\n2\t566f696365\n"
+    assert std.sys.Fs.read_link("${dir}/linx/channels")? == "${dir}/real"
+    assert std.sys.Fs.read("${dir}/linx/placements")? == [0xFFu8,0xFEu8].to_vec()
+}
+
+test "saved places go through a link, and a damaged file is kept" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        let passed = try { memory_steps(dir.path())?; true } catch { std.sys.IoError { .. } | std.Malformed { .. } => false }
+        dir.close()?
+        assert passed
+    }
+}
+
+test "a launch and its token survive the trip, and damaged ones are refused" {
+    let odd: Option<str> = .Some("two words\nand é")
+    let plain: Option<str> = .Some("abc_TIME123")
+    for r in [Request.Hidden,Request.Show { token: .None },Request.Map { token: .None },Request.Show { token: plain.clone() },Request.Map { token: odd }] {
+        let .Some(bytes) = encode_request(r) else { assert false; continue }
+        assert parse_request(bytes) == .Some(r.clone())
+        assert parse_request(bytes[0..bytes.len()-1]) is .None
+    }
+    assert encode_request(.Show { token: plain }) == .Some(std.bytes.of_str("show abc_TIME123\n"))
+    for bad in ["hidden x\n","show \n","show a b\n","quit\n","\n",""] { assert parse_request(std.bytes.of_str(bad)) is .None }
+}

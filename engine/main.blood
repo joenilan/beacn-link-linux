@@ -151,6 +151,22 @@ priv fn routing_case(text: str) -> str fails { GraphError } {
 
 priv fn sink_out(id: Option<SinkId>) -> str { if id is .Some(s) { "${s.node}.${s.serial}" } else { "-" } }
 
+// Readings of one meter in order, each with its time.
+priv fn meter_case(text: str) -> str fails { std.Malformed } {
+    let fresh = Fresh {}
+    let out: Vec<str> = Vec.new()
+    for item in items(text) {
+        let f = std.text.split(item,":")
+        let n: Vec<u32> = Vec.new()
+        for i in 1..f.len() { n.push(number(f[i])?.to_u32()) }
+        let raw = RawReading { sequence: n[0],frames: n[1].to_u64(),
+            peak: [std.f32.from_bits(n[2]),std.f32.from_bits(n[3])],power: [std.f32.from_bits(n[4]),std.f32.from_bits(n[5])] }
+        let got = fresh.accept(if n[0] == 0 { Option<Reading>.None } else { reading_of(raw) },number(f[0])?)
+        out.push(if got is .Some(r) { "${r.sequence}:${r.peak[0].to_bits()}:${r.peak[1].to_bits()}:${r.rms[0].to_bits()}:${r.rms[1].to_bits()}" } else { "-" })
+    }
+    std.text.join(out,",")
+}
+
 priv fn answer(line: str) -> str fails { std.Malformed } {
     let f = std.text.split(line,"\t")
     let kind = f[0]
@@ -160,6 +176,16 @@ priv fn answer(line: str) -> str fails { std.Malformed } {
         return wire_case(kind,f[1] == "1",bytes,records) catch { e => "! ${e.message()}" }
     }
     if "GCNM".contains(kind) { return rule_case(kind,f)? }
+    if kind == "Z" {
+        let args: Vec<str> = Vec.new()
+        for a in items(f[2]) { args.push(text_of(std.text.split(a,":")[0])?) }
+        return hex(autostart_entry(text_of(f[1])?,args))
+    }
+    if kind == "I" {
+        let text = text_of(f[1])?
+        return "${bit(is_ours(text))}${bit(starts_headless(text))}"
+    }
+    if kind == "V" { return meter_case(f[1])? }
     if kind == "U" { return bit(is_studio(bytes_of(f[1])?)) }
     if kind == "B" {
         return try { graph_out(parse_graph(text_of(f[1])?)?,false) } catch { GraphError { .. } => "!", std.Malformed { at } => fail std.Malformed { at: at } }
@@ -196,18 +222,22 @@ priv fn watch_graph() -> u8 needs { std.sys.Stdio, WatchHost } fails { std.sys.I
 // `engine` answers comparison cases, `engine watch` looks at the audio graph
 // and `engine drive` runs scripted actions. `engine live` takes them one by one.
 // `engine usb` and `engine host` do the same for the Studio, on a pretend one.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+// `engine trial` uses the real one for a short while.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     let mode = if args.is_empty() { "" } else { args[args.len()-1].clone() }
     if mode == "watch" { return provide { WatchHost } { watch_graph()? } }
     if mode == "drive" || mode == "drive-full" {
-        provide { BusHost } { drive(mode == "drive-full")? }
+        provide { BusHost, MeterHost } { drive(mode == "drive-full")? }
         return 0
     }
-    if mode == "live" { return provide { BusHost } { drive_live()? } }
+    if mode == "live" { return provide { BusHost, MeterHost } { drive_live()? } }
     if mode == "usb" { return provide { UsbHost } { usb_live()? } }
-    if mode == "host" {
-        return provide { BusHost, UsbHost, std.tasks.Tasks = std.tasks.PoolTasks } { host_live() }
+    if mode == "host" || mode == "trial" {
+        return provide { BusHost, MeterHost, UsbHost, std.tasks.Tasks = std.tasks.PoolTasks } { if mode == "host" { host_live() } else { trial() } }
+    }
+    if mode == "run" || mode == "--headless" {
+        return provide { BusHost, MeterHost, UsbHost, InstanceHost, TrayHost, std.tasks.Tasks = std.tasks.PoolTasks } { run_linx(.Hidden) }
     }
     answer_cases()?
     0

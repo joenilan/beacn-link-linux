@@ -1,0 +1,72 @@
+namespace engine
+
+// Start at login, through the desktop's autostart folder. The file being there
+// is the setting. Ported from app-core/src/autostart.rs.
+const MARK: str = "X-LinX-Autostart=1"
+
+priv fn is_ours(text: str) -> bool {
+    for line in std.text.lines(text) { if trimmed(line) == MARK { return true } }
+    false
+}
+
+pub fn starts_at_login(text: str) -> bool { is_ours(text) && !text.contains("Hidden=true") }
+
+// Without a window or interface.
+pub fn starts_headless(text: str) -> bool {
+    if !is_ours(text) { return false }
+    for line in std.text.lines(text) { if line.starts_with("Exec=") && line.contains(" --headless") { return true } }
+    false
+}
+
+priv fn is_plain(b: u8) -> bool {
+    for p in std.bytes.of_str("-_./=+:,@") { if p == b { return true } }
+    false
+}
+
+// One argument of a desktop entry's Exec line.
+priv fn push_argument(mut out: str, arg: str) {
+    let plain = !arg.is_empty()
+    for b in std.bytes.of_str(arg) {
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !letter && !is_plain(b) { plain = false }
+    }
+    if plain { out.push(arg); return }
+    out.push("\"")
+    for c in arg.chars() {
+        if c == '"' || c == '`' || c == '$' || c == '\\' { out.push("\\") }
+        if c == '%' { out.push("%") }
+        out.push_char(c)
+    }
+    out.push("\"")
+}
+
+pub fn autostart_entry(program: str, args: [str]) -> str {
+    let out: str = "[Desktop Entry]\nType=Application\nName=LinX\nComment=Unofficial BEACN Link for Linux\nExec="
+    push_argument(mut out,program)
+    for a in args { out.push(" "); push_argument(mut out,a) }
+    out.push("\nIcon=io.github.linx\nTerminal=false\nX-GNOME-Autostart-enabled=true\n${MARK}\n")
+    out
+}
+
+pub enum AutostartError {
+    Foreign                      // another program's file, left as it is
+    Store { error: StoreError }
+}
+
+// `path` is the entry in the autostart folder.
+pub fn set_autostart(path: str, on: bool, program: str, args: [str]) needs { std.sys.Fs } fails { AutostartError } {
+    let store = Store.open(path) catch { e => fail .Store { error: e } }
+    if store.bytes() is .Some(now) {
+        let text = std.text.from_utf8(now) catch { std.Malformed { .. } => fail .Foreign }
+        if !is_ours(text) { fail .Foreign }
+    }
+    if on {
+        let list: Vec<str> = Vec.new()
+        let hidden = false
+        for a in args { list.push(a.clone()); if a == "--start-hidden" || a == "--headless" { hidden = true } }
+        if !hidden { list.push("--start-hidden") }
+        store.replace(std.bytes.of_str(autostart_entry(program,list))) catch { e => fail .Store { error: e } }
+    } else if store.bytes().is_some() {
+        std.sys.Fs.remove(path) catch { e => fail .Store { error: .Io { error: e.clone() } } }
+    }
+}

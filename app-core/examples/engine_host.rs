@@ -57,7 +57,7 @@ fn rust() {
         last = line;
         sleep(Duration::from_millis(50));
     }
-    println!("slowest {slowest}");
+    println!("slowest {slowest} ms");
 }
 
 fn output_of(track: &str) -> String {

@@ -342,6 +342,41 @@ fn routing(r: &mut Rng) -> (String, String) {
     (format!("Y\t{}", hex(t.as_bytes())), answer)
 }
 
+/// The file that starts LinX at login.
+fn login(r: &mut Rng) -> (String, String) {
+    if r.one_in(3) {
+        let lines = ["X-LinX-Autostart=1", "  X-LinX-Autostart=1\t", "X-LinX-Autostart=10", "Exec=/usr/bin/linx --studio --headless", "Exec=linx --headlessly", "# Exec=x --headless", "Exec=linx --start-hidden", "[Desktop Entry]", ""];
+        let text = (0..r.below(6)).map(|_| *r.pick(&lines)).collect::<Vec<_>>().join(*r.pick(&["\n", "\r\n"]));
+        let ours = text.lines().any(|l| l.trim() == "X-LinX-Autostart=1");
+        let headless = ours && text.lines().any(|l| l.starts_with("Exec=") && l.contains(" --headless"));
+        return (format!("I\t{}", hex(text.as_bytes())), format!("{}{}", ours as u8, headless as u8));
+    }
+    let word = |r: &mut Rng| -> String { (0..r.below(12)).map(|_| *r.pick(&['a', 'Z', '7', '/', '-', '_', '.', '=', '+', ':', '@', ',', ' ', '"', '`', '$', '\\', '%', 'é', '~', '\'', '♫'])).collect() };
+    let program = word(r);
+    let args: Vec<String> = (0..r.below(4)).map(|_| word(r)).collect();
+    (format!("Z\t{}\t{}", hex(program.as_bytes()), joined(&args, |a| format!("{}:", hex(a.as_bytes())))), hex(beacn_linx_core::autostart::entry(&program, &args).as_bytes()))
+}
+/// One level meter over time, read through the real shared slot.
+fn meter(r: &mut Rng) -> (String, String) {
+    use beacn_link_protocol::metering::{Freshness, Reading, SyntheticMeter};
+    let (start, mut guard, mut now, mut n) = (std::time::Instant::now(), Freshness::default(), 1000u64, 2u32);
+    let (mut case, mut out) = (Vec::new(), Vec::new());
+    for _ in 0..r.below(12) {
+        now += *r.pick(&[0, 10, 100, 249, 250, 251, 400]);
+        if r.one_in(2) { n += 2 }
+        let odd = [f32::NAN, f32::INFINITY, -0.5, -0.0];
+        let level = |r: &mut Rng| if r.one_in(25) { *r.pick(&odd) } else { r.below(2000) as f32 / 1000. };
+        let (peak, rms) = ([level(r), level(r)], [level(r), level(r)]);
+        let (gone, frames) = (r.one_in(8), !r.one_in(15) as u64);
+        let mut slot = SyntheticMeter::default();
+        slot.publish(Reading { sequence: n, peak, rms, frames });
+        let read = if gone { None } else { slot.reader().read() };
+        let bits = |v: [f32; 2]| format!("{}:{}", v[0].to_bits(), v[1].to_bits());
+        case.push(format!("{now}:{}:{frames}:{}:{}", if gone { 0 } else { n }, bits(peak), bits(rms.map(|v| v.powi(2)))));
+        out.push(guard.accept(read, start + std::time::Duration::from_millis(now)).map_or("-".into(), |r| format!("{}:{}:{}", r.sequence, bits(r.peak), bits(r.rms))));
+    }
+    (format!("V\t{}", case.join(",")), out.join(","))
+}
 /// A Studio's USB description, whole or damaged.
 fn usb(r: &mut Rng) -> (String, String) {
     let mut d = studio::descriptors();
@@ -382,7 +417,7 @@ fn main() {
     let (mut r, dir) = (Rng(seed.parse().unwrap()), Path::new(dir));
     let (mut cases, mut expected) = (String::new(), String::new());
     for i in 0..count.parse::<u64>().unwrap() {
-        let (case, answer) = match i % 6 { 5 => usb(&mut r), 0 => wire(&mut r), 1 => rules(&mut r), 2 => settings(&mut r, dir), 3 => graph(&mut r), _ => routing(&mut r) };
+        let (case, answer) = match i % 8 { 5 => usb(&mut r), 6 => login(&mut r), 7 => meter(&mut r), 0 => wire(&mut r), 1 => rules(&mut r), 2 => settings(&mut r, dir), 3 => graph(&mut r), _ => routing(&mut r) };
         cases += &case; cases.push('\n');
         expected += &answer; expected.push('\n');
     }

@@ -14,13 +14,15 @@ impl Drop for Running {
         let _ = self.0.wait();
     }
 }
-pub fn start(tool: &str, args: &[&str]) -> Running {
-    let zero = fs::File::open("/dev/zero").unwrap();
-    Running(Command::new(tool).args(args).stdin(zero).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap())
+pub fn start(tool: &str, args: &[&str]) -> Running { start_with(tool, args, "/dev/zero") }
+fn start_with(tool: &str, args: &[&str], input: &str) -> Running {
+    let input = fs::File::open(input).unwrap();
+    Running(Command::new(tool).args(args).stdin(input).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap())
 }
-pub fn play(app: &str, node: &str) -> Running {
+pub fn play(app: &str, node: &str) -> Running { play_file(app, node, "/dev/zero") }
+pub fn play_file(app: &str, node: &str, sound: &str) -> Running {
     let props = format!("{{ application.name = \"{app}\" node.name = {node} media.name = \"Söng\" state.restore-target = false state.restore-props = false }}");
-    start("pw-cat", &["--playback", "--raw", "--rate", "48000", "--channels", "2", "--format", "f32", "--properties", &props, "-"])
+    start_with("pw-cat", &["--playback", "--raw", "--rate", "48000", "--channels", "2", "--format", "f32", "--properties", &props, "-"], sound)
 }
 pub fn query(tool: &str, args: &[&str]) -> String {
     let out = Command::new("timeout").args(["3", tool]).args(args).output().unwrap();

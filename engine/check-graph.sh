@@ -12,14 +12,20 @@ cc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror $(pkg-config --cflags libpipew
     watch_probe.c -o build/watch-probe -lpipewire-0.3
 cc -std=gnu11 -O2 -shared -fPIC -Wall -Wextra -Werror -Wl,-soname,libusb-1.0.so.0 $(pkg-config --cflags libusb-1.0) \
     fake_usb.c -o build/fake_usb.so
-sandbox() { # example, its argument
-local usb=()
-[[ $1 != engine_host ]] || usb=(--tmpfs /fake --ro-bind "$PWD/build/fake_usb.so" /fake/lib/libusb-1.0.so.0
-    --dev-bind /dev/null /dev/bus/usb/001/007 --dev-bind /dev/null /dev/bus/usb/001/008)
+# An installed Rust LinX, to put beside the Blood one.
+rust=${LINX_RUST:-$HOME/.local/lib/linx-blood-preview/linx}
+sandbox() { # example or app, its arguments
+local usb=() check="../app-core/target/release/examples/$1"
+[[ $1 != app ]] || check=app_check.py
+[[ $1 != engine_host && $1 != app ]] || usb=(--tmpfs /fake --ro-bind "$PWD/build/fake_usb.so" /fake/lib/libusb-1.0.so.0
+    --dev-bind /dev/null /dev/bus/usb/001/007 --dev-bind /dev/null /dev/bus/usb/001/008
+    --ro-bind "$PWD/../fixtures/usb-handshake.synthetic.hex" /descriptors)
+[[ $1 != app || ! -x $rust ]] || usb+=(--ro-bind "$(realpath -e "$rust")" /rust)
+shift
 bwrap --unshare-all --die-with-parent --new-session --clearenv \
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib64 /lib64 --symlink usr/lib /lib \
     --proc /proc --dev /dev --dir /sys "${usb[@]}" --tmpfs /etc --tmpfs /run --tmpfs /tmp --chdir /tmp \
-    --ro-bind "$(realpath -e "../app-core/target/release/examples/$1")" /check \
+    --ro-bind "$(realpath -e "$check")" /check \
     --ro-bind "$engine" /engine --ro-bind "$(realpath -e build/watch-probe)" /probe \
     --setenv PATH /usr/bin --setenv LANG C.UTF-8 --setenv HOME /tmp/home \
     --setenv XDG_CONFIG_HOME /tmp/config --setenv XDG_STATE_HOME /tmp/state \
@@ -27,7 +33,7 @@ bwrap --unshare-all --die-with-parent --new-session --clearenv \
     --setenv XDG_RUNTIME_DIR /run/linx --setenv PIPEWIRE_RUNTIME_DIR /run/linx \
     --setenv PIPEWIRE_REMOTE linx-m6 --setenv LINX_PRIVATE_GRAPH 1 \
     --setenv DBUS_SYSTEM_BUS_ADDRESS unix:path=/run/missing-system-bus \
-    /usr/bin/bash -se -- "${2:-}" <<'PRIVATE'
+    /usr/bin/bash -se -- "$@" <<'PRIVATE'
 set -o pipefail
 ulimit -c 0
 umask 077
@@ -60,14 +66,16 @@ context.objects = [
   $(sink linx_test_secondary "Ärger headset" 1000)
 ]
 PW
-dbus-run-session --config-file=/tmp/bus.conf -- timeout 55 /check "$1"
+dbus-run-session --config-file=/tmp/bus.conf -- timeout 55 /check "$@"
 PRIVATE
 }
 pids=() failed=0
-for job in "engine_live" "engine_host rust" "engine_host blood"; do
-    sandbox $job >"build/${job/ /-}.log" 2>&1 & pids+=($!)
+apps="rust blood"
+[[ -x $rust ]] || { apps=blood; echo "No Rust LinX at $rust: the tray is checked without it"; }
+for job in "engine_live" "engine_host rust" "engine_host blood" "app $apps"; do
+    sandbox $job >"build/${job// /-}.log" 2>&1 & pids+=($!)
 done
 sandbox engine_watch || failed=1
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
-cat build/engine_live.log build/engine_host-{rust,blood}.log
+cat build/engine_live.log build/engine_host-{rust,blood}.log "build/app-${apps// /-}.log"
 (( failed == 0 ))

@@ -1,0 +1,58 @@
+namespace engine
+
+// Level meters for Link In 1 to 4, then Link Out 1 to 4. Only loudness leaves
+// the audio thread, never sound. Ported from src/metering.rs.
+pub shareable extern service MeterHost {
+    fn create() -> u64 = "lm_new"
+    fn destroy(meters: u64) = "lm_free"
+    fn read(meters: u64, which: u32, mut out: RawReading) -> i32 = "lm_read"
+}
+
+pub const METERS: u32 = 8
+const STALE_MS: u64 = 250
+
+@repr(C) @derive(Copy)
+pub struct RawReading {
+    peak: [f32; 2] = [0.0f32; 2]
+    power: [f32; 2] = [0.0f32; 2]
+    frames: u64 = 0
+    sequence: u32 = 0
+    unused: u32 = 0
+}
+
+@derive(Copy)
+pub struct Reading {
+    pub sequence: u32
+    pub peak: [f32; 2]
+    pub rms: [f32; 2]
+}
+
+priv fn sound(v: f32) -> bool { v.is_finite() && v >= 0.0 }
+
+priv fn reading_of(r: RawReading) -> Option<Reading> {
+    if r.frames == 0 || !sound(r.peak[0]) || !sound(r.peak[1]) || !sound(r.power[0]) || !sound(r.power[1]) { return .None }
+    .Some(Reading { sequence: r.sequence,peak: r.peak,rms: [r.power[0].sqrt(),r.power[1].sqrt()] })
+}
+
+// One meter's memory. A level that stopped changing is not live sound, so it
+// is dropped after a quarter of a second.
+@derive(Copy)
+pub struct Fresh {
+    priv last: Option<u32> = .None
+    priv changed_ms: u64 = 0
+}
+
+pub fn Fresh.accept(mut f: Fresh, reading: Option<Reading>, now_ms: u64) -> Option<Reading> {
+    let .Some(r) = reading else { f.last = .None; return .None }
+    if f.last != .Some(r.sequence) {
+        f.last = .Some(r.sequence)
+        f.changed_ms = now_ms
+        return .Some(r)
+    }
+    if now_ms-f.changed_ms <= STALE_MS { .Some(r) } else { .None }
+}
+
+fn read_meter(meters: u64, which: u32) -> Option<Reading> needs { MeterHost } {
+    let raw = RawReading {}
+    if MeterHost.read(meters,which,mut raw) != 1 { .None } else { reading_of(raw) }
+}
