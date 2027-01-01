@@ -1,0 +1,274 @@
+namespace engine
+
+// Runs scripted actions and reports the state after each one, for comparison
+// with the Rust engine. See app-core/examples/engine_drive.rs.
+priv enum Pending {
+    Nothing
+    Route { change: Change, undo: bool }
+    Volume { change: LevelChange }
+}
+
+priv struct Drive {
+    link: Link
+    pending: Pending = .Nothing
+    done: Option<Change> = .None
+    sent: Vec<Record> = Vec.new()
+    now_ms: u64 = 0
+}
+
+const OUTPUTS: [str; 11] = ["linx_link_in_1","linx_link_in_2","linx_link_in_3","linx_link_in_4",
+    "alsa_speakers","alsa_headset","usb_Ärger","alsa_hdmi","gone",
+    "linx_test_primary","linx_test_secondary"]
+const ABSENT: [str; 3] = ["Music","discord","Closed app"]
+
+priv fn Drive.key(d: Drive, text: str) -> str fails { std.Malformed } {
+    let n = number(text)?
+    if n < d.link.apps.len() { d.link.apps[n].key.clone() } else { ABSENT[n%3].clone() }
+}
+
+// c3 is channel 3, d5 an output by place in OUTPUTS, - is none.
+priv fn target_in(text: str) -> Option<Target> fails { std.Malformed } {
+    if text == "-" { return .None }
+    let n = number(text[1..])?
+    if text.starts_with("c") { .Some(.Channel(n.to_u8())) } else { .Some(.Device(OUTPUTS[n].clone())) }
+}
+
+priv fn gain_in(text: str) -> Option<f32> fails { std.Malformed } {
+    if text == "-" { return .None }
+    if text == "nan" { return .Some(std.f32.NAN) }
+    .Some(number(text)?.to_f32()/1000.0)
+}
+
+priv fn mute_in(text: str) -> Option<bool> { if text == "-" { .None } else { .Some(text == "1") } }
+
+priv fn Drive.ordinary(mut d: Drive, f: [str]) -> bool needs { BusHost } fails { std.Malformed, LinkError } {
+    let now = d.now_ms
+    match f[0] {
+        "T" => { if d.link.tick()? { d.sent = d.link.records(now) } },
+        "A" => { let key = d.key(f[1])?; d.link.assign(key,number(f[2])?.to_u8(),now)? },
+        "P" => { let key = d.key(f[1])?; d.link.place(key,target_in(f[2])?,now)? },
+        "Q" => d.link.place_all(target_in(f[1])?,now)?,
+        "R" => {
+            let key = d.key(f[1])?
+            let home: Option<u8> = if f[3] == "-" { .None } else { .Some(number(f[3])?.to_u8()) }
+            d.link.restore(key,target_in(f[2])?,home)?
+        },
+        "D" => d.link.set_default_output(OUTPUTS[number(f[1])?])?,
+        "V" => d.link.set_level(number(f[1])?.to_u8(),gain_in(f[2])?,mute_in(f[3]))?,
+        "W" => d.link.set_app_level(d.key(f[1])?,gain_in(f[2])?,mute_in(f[3]))?,
+        "X" => d.link.set_output_level(OUTPUTS[number(f[1])?],gain_in(f[2])?,mute_in(f[3]))?,
+        "S" => d.link.release(),
+        _ => return false,
+    }
+    true
+}
+
+priv fn Drive.give_up(mut d: Drive) needs { BusHost } {
+    match d.pending {
+        .Route { change, .. } => d.link.reconcile(change),
+        .Volume(_) => d.link.reread(),
+        .Nothing => (),
+    }
+    d.pending = .Nothing
+}
+
+priv fn Drive.move_in(d: Drive, r: Routing, f: [str]) -> (std.BTreeSet<str>,Scope,Destination) fails { std.Malformed } {
+    let mask = number(f[1])?
+    let keys: std.BTreeSet<str> = std.BTreeSet.new()
+    for i in 0..d.link.apps.len() {
+        if f[2] != "0" || ((mask >> i) & 1) == 1 { let _ = keys.insert(d.link.apps[i].key.clone()) }
+    }
+    let scope: Scope = if f[2] == "0" { .Rows } else if f[2] == "1" { .Everything } else { .OutputMenu }
+    let dest: Destination = .Studio
+    if f[3] == "-" { dest = .Unlink }
+    else if f[3].starts_with("c") { dest = .Link(number(f[3][1..])?.to_u8()) }
+    else if f[3].starts_with("d") {
+        let id = SinkId { node: 0,serial: 0 }
+        for o in r.graph.outputs { if o.name == OUTPUTS[number(f[3][1..])?] { id = o.id(); break } }
+        dest = .Device(id)
+    }
+    (keys,scope,dest)
+}
+
+priv fn Drive.level_in(d: Drive, f: [str]) -> Option<LevelTarget> fails { std.Malformed } {
+    if f[1].starts_with("c") {
+        let n = number(f[1][1..])?
+        return .Some(.Send { channel: n.to_u8(),was: d.link.graph.levels[n-1] })
+    }
+    if f[1].starts_with("d") {
+        let name = OUTPUTS[number(f[1][1..])?].clone()
+        for o in d.link.graph.outputs {
+            if o.name != name { continue }
+            let .Some(volume) = o.volume else { return .None }
+            return .Some(.Local { id: o.id(),was: Level { known: true,volume: volume,mute: o.mute } })
+        }
+        return .None
+    }
+    let key = d.key(f[1][1..])?
+    let streams: Vec<AppLevel> = Vec.new()
+    for s in d.link.graph.streams {
+        if s.app_key() != key { continue }
+        let .Some(volume) = s.volume else { return .None }
+        streams.push(AppLevel { id: s.id(),volume: volume,mute: s.mute })
+    }
+    if streams.is_empty() { .None } else { .Some(.App { key: key,streams: streams }) }
+}
+
+priv fn Drive.checked(mut d: Drive, f: [str]) -> str needs { BusHost } fails { std.Malformed, Refusal, GraphError } {
+    if f[0] == "L" { d.give_up(); return "ok" }
+    if f[0] == "F" {
+        if d.pending is .Nothing { return "nothing" }
+        let r = d.link.look()?
+        let settled = false
+        let why: Option<Refusal> = .None
+        match d.pending {
+            .Route { change, .. } => { settled = d.link.finish(change,r)? catch { e => { why = .Some(e); false } } },
+            .Volume(change) => { settled = d.link.finish_level(change,r)? catch { e => { why = .Some(e); false } } },
+            .Nothing => (),
+        }
+        if why is .Some(e) { d.give_up(); fail e }
+        if !settled { return "wait" }
+        let was = std.mem.replace(mut d.pending,.Nothing)
+        if was is .Route { change, undo } { if !undo { d.done = .Some(change.clone()) } }
+        return "done"
+    }
+    if !(d.pending is .Nothing) { return "busy" }
+    let ms = number(f[f.len()-1])?.to_u32()
+    let r = d.link.look()?
+    if f[0] == "M" {
+        let wanted = d.move_in(r,f)?
+        d.pending = .Route { change: d.link.begin_move(r,wanted.0.clone(),wanted.1,wanted.2,ms)?,undo: false }
+        d.done = .None
+    } else if f[0] == "U" {
+        let .Some(done) = std.mem.replace(mut d.done,.None) else { return "no undo" }
+        d.pending = .Route { change: d.link.begin_undo(done,r,ms)?,undo: true }
+    } else {
+        let .Some(target) = d.level_in(f)? else { return "no level" }
+        let edit: LevelEdit = if f[2] == "g" { .Gain(number(f[3])?.to_f32()/1000.0) } else { .Mute(f[3] == "1") }
+        d.pending = .Volume(d.link.begin_level(r,target,edit,ms)?)
+    }
+    "sent"
+}
+
+priv fn goal_out(g: Option<Goal>) -> str {
+    match g { .None => "?", .Some(.Default) => "-", .Some(.Link(n)) => "c${n}", .Some(.Device(id)) => "${id.node}.${id.serial}" }
+}
+
+priv fn target_out(t: Option<Target>) -> str {
+    match t { .None => "-", .Some(.Channel(c)) => "c${c}", .Some(.Device(name)) => "d${hex(name)}" }
+}
+
+priv fn Drive.state(d: Drive) -> str {
+    let out: Vec<str> = Vec.new()
+    let g = d.link.graph.clone()
+    g.configured_output = .None          // Rust's state doesn't show it
+    out.push(graph_out(g,false))
+    out.push(apps_out(d.link.apps))
+    for a in d.link.apps {
+        let ids: Vec<StreamId> = Vec.new()
+        for s in d.link.graph.streams { if s.app_key() == a.key { ids.push(s.id()) } }
+        out.push("${target_out(a.pinned)} ${goal_out(d.link.origin_now().observed(ids))}")
+    }
+    let held: Vec<str> = Vec.new()
+    d.link.remembered.for_each { k, c => held.push("${hex(k)}:${c}") }
+    held.push("/")
+    for p in d.link.pinned.entries_cloned() { held.push("${hex(p.0)}:${target_out(.Some(p.1.clone()))}") }
+    held.push("/")
+    d.link.released.for_each { k => held.push(hex(k)) }
+    out.push(std.text.join(held,","))
+    out.push("${bit(d.link.local)} ${records_out(d.sent)}")
+    std.text.join(out,"|")
+}
+
+@overflow(wrap)
+priv fn digest(text: str) -> u64 {
+    let h = 0xcbf29ce484222325u64
+    for b in std.bytes.of_str(text) { h = (h ^ b.to_u64())*0x100000001b3 }
+    h
+}
+
+priv fn drive_case(line: str, owner: u64, full: bool) -> str needs { BusHost } fails { std.Malformed } {
+    let f = std.text.split(line,"\t")
+    let saved = Saved {}
+    for item in items(f[2]) {
+        let p = std.text.split(item,":")
+        if target_in(p[1])? is .Some(t) { saved.placed.insert(text_of(p[0])?,t.clone()) }
+    }
+    for item in items(f[3]) { let _ = saved.released.insert(text_of(item)?) }
+    let remembered = channels_in(f[1])?
+    let link = Link.open(owner,remembered,saved) catch { LinkError { why } => return why }
+    if f[0] == "1" { link.set_studio(true,.Some(0)) }
+    let d = Drive { link: link }
+    let out: str = ""
+    for op in std.text.split(f[4]," ") {
+        let r = d.step(op)?
+        if full { out.push("${op} ${r.said} ${r.state}\n") } else { out.push("${r.said} ${digest(r.state)};") }
+        if r.lost { break }
+    }
+    d.stop()
+    out
+}
+
+priv struct Step {
+    said: str                    // and whether undo is on offer
+    state: str
+    lost: bool
+}
+
+priv fn Drive.step(mut d: Drive, op: str) -> Step needs { BusHost } fails { std.Malformed } {
+    d.now_ms += 1
+    let a = std.text.split(op,",")
+    let lost = false
+    let said = try {
+        if "MUFGL".contains(a[0]) { d.checked(a)? } else { let _ = d.ordinary(a)?; "ok" }
+    } catch {
+        LinkError { why } => { lost = why == "The PipeWire connection was lost."; "! ${why}" },
+        GraphError { .. } => "no look",
+        std.Malformed { at } => fail std.Malformed { at: at },
+        Refusal.Stale => "stale",
+        Refusal.Unavailable => "unavailable",
+        Refusal.Unchanged => "unchanged",
+        Refusal.Expired => "expired",
+        Refusal.Incomplete => "incomplete",
+    }
+    let offer = if d.done is .Some(c) { bit(c.can_undo(d.link)) } else { "-" }
+    Step { said: "${said} ${offer}",state: d.state(),lost: lost }
+}
+
+priv fn Drive.stop(move d: Drive) needs { BusHost } {
+    let Drive { link, .. } = move d
+    link.close()
+}
+
+// The same actions on the PipeWire this process can reach, one per line.
+// engine/check-graph.sh gives it a private one. Anything else is refused.
+priv fn drive_live() -> u8 needs { std.sys.Env, std.sys.Stdio, BusHost } fails { std.sys.IoError, std.Malformed } {
+    let private = std.sys.Env.var("LINX_PRIVATE_GRAPH") ?? ""
+    if private != "1" {
+        std.sys.Stdio.eprintln("Run engine/check-graph.sh instead.")
+        return 1
+    }
+    let remembered: std.BTreeMap<str,u8> = std.BTreeMap.new()
+    let link = Link.open(1,remembered,Saved {}) catch { LinkError { why } => { std.sys.Stdio.eprintln(why); return 1 } }
+    let d = Drive { link: link }
+    let asked = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut asked)? > 0 {
+        if asked.byte(asked.len()-1) != '\n' { continue }   // the rest is still coming
+        let r = d.step(asked.to_str()?.trim())?
+        asked.clear()
+        for note in d.link.take_notes() { std.sys.Stdio.eprintln(note) }
+        std.sys.Stdio.write_out("${r.said} ${r.state}\n")?
+        if r.lost { break }
+    }
+    d.stop()
+    0
+}
+
+priv fn drive(full: bool) needs { std.sys.Stdio, BusHost } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Stdio.read_all_bytes(1u64 << 30)?.to_str()?
+    let owner = 0u64
+    for line in std.text.lines(text) {
+        owner += 1
+        std.sys.Stdio.write_out("${drive_case(line,owner,full)?}\n")?
+    }
+}

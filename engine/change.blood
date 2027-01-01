@@ -1,0 +1,434 @@
+namespace engine
+
+// Sound Map changes and their undo, ported from src/link_engine/guarded.rs. A
+// move is planned from what the graph shows, sent once, then compared with
+// later looks. LinX adopts it only after every stream agrees.
+@derive(Copy)
+pub enum Destination {
+    Unlink
+    Link { channel: u8 }
+    Device { id: SinkId }
+    Studio
+}
+
+@derive(Copy, Eq, Show)
+pub enum Refusal { Stale, Unavailable, Unchanged, Expired, Incomplete }
+
+// Closed applications are included: choosing a default clears even their
+// placements, and they are released when they return.
+@derive(Eq)
+priv struct Policy {
+    remembered: std.BTreeMap<str,u8>
+    pinned: std.BTreeMap<str,Target>
+    released: std.BTreeSet<str>
+    previous: std.BTreeMap<str,str>
+    local: bool
+}
+
+priv fn Policy.capture(l: Link) -> Policy {
+    Policy { remembered: l.remembered.clone(),pinned: l.pinned.clone(),released: l.released.clone(),
+        previous: l.previous.clone(),local: l.local }
+}
+
+@derive(Copy, Eq)
+priv struct Desktop {
+    now: SinkId
+    chosen: Option<SinkId>
+}
+
+// None when either one can't be told apart from another output.
+priv fn Desktop.seen(r: Routing) -> Option<Desktop> {
+    let .Some(now) = r.default_sink() else { return .None }
+    let .Some(name) = r.graph.configured_output.clone() else { return .Some(Desktop { now: now,chosen: .None }) }
+    let chosen = r.named(name)
+    if chosen.is_none() { .None } else { .Some(Desktop { now: now,chosen: chosen }) }
+}
+
+// A device placement and a stream following that same device look alike in a
+// mixer row. This keeps them apart.
+@derive(Eq)
+pub struct Origin {
+    priv desktop: Option<Desktop> = .None
+    priv channels: [Option<SinkId>; 4] = [Option<SinkId>.None; 4]
+    priv targets: std.BTreeMap<StreamId,(Option<Goal>,Match)> = std.BTreeMap.new()
+}
+
+fn Origin.capture(r: Routing) -> Origin {
+    let o = Origin {}
+    o.desktop = Desktop.seen(r)
+    for n in 1u8..=4 { o.channels[n.to_u64()-1] = r.channel(n) }
+    for s in r.graph.streams {
+        let goal = r.target(s.id())
+        o.targets.insert(s.id(),(goal,if goal is .Some(g) { r.compare(s.id(),g) } else { .Unknown }))
+    }
+    o
+}
+
+fn Origin.selected(o: Origin, ids: [StreamId]) -> Origin {
+    let out = Origin { desktop: o.desktop,channels: o.channels }
+    for id in ids { if o.targets.get_cloned(id) is .Some(t) { out.targets.insert(id,t) } }
+    out
+}
+
+priv fn Origin.place(o: Origin, id: StreamId) -> Option<Goal> {
+    let .Some(seen) = o.targets.get_cloned(id) else { return .None }
+    if seen.1 != .Matched { return .None }
+    if seen.0 == .Some(.Default) {
+        let .Some(desktop) = o.desktop else { return .None }
+        let ours = for c in o.channels { if c == .Some(desktop.now) { break true } } else { false }
+        if !ours { return .Some(.Device(desktop.now)) }
+    }
+    seen.0
+}
+
+// Where one application is, only when all its streams are linked there.
+pub fn Origin.observed(o: Origin, ids: [StreamId]) -> Option<Goal> {
+    if ids.is_empty() { return .None }
+    let first = o.place(ids[0])
+    for id in ids { if o.place(id) != first { return .None } }
+    first
+}
+
+pub fn Link.origin_now(l: Link) -> Origin { l.origin.clone() }
+
+@derive(Eq)
+priv struct Side {
+    policy: Policy
+    desktop: Desktop
+    targets: std.BTreeMap<StreamId,Goal>
+}
+
+priv fn Side.needs_studio(s: Side, r: Routing) -> bool {
+    if r.channel(1) == .Some(s.desktop.now) { return true }
+    for t in s.targets.entries_cloned() { if t.1 is .Link(_) { return true } }
+    false
+}
+
+// The output menu may act with nothing playing. Keeping that scope makes an
+// application that arrives meanwhile invalidate the change.
+@derive(Copy, Eq)
+pub enum Scope { Rows, Everything, OutputMenu }
+
+// A change that was sent. Sent doesn't mean it happened: see `finish`.
+pub struct Change {
+    priv owner: u64
+    priv generation: u64
+    priv scope: Scope
+    priv keys: std.BTreeSet<str>
+    priv subjects: std.BTreeMap<StreamId,str>
+    priv sinks: std.BTreeMap<str,Option<SinkId>>
+    priv before: Side
+    priv after: Side
+}
+
+// All four channels can carry audio to the Studio.
+pub fn Status.complete(s: Status) -> bool {
+    s.healthy && s.metadata && s.sinks == 4 && (s.transport == .Ready || s.transport == .Running) && s.links == 8
+}
+
+priv fn subjects_of(r: Routing, keys: std.BTreeSet<str>, scope: Scope) -> std.BTreeMap<StreamId,str> fails { Refusal } {
+    if !r.graph.status.healthy || !r.graph.status.metadata { fail Refusal.Unavailable }
+    let out: std.BTreeMap<StreamId,str> = std.BTreeMap.new()
+    let found: std.BTreeSet<str> = std.BTreeSet.new()
+    for s in r.graph.streams {
+        let key = s.app_key()
+        if scope == .Rows && !keys.contains(key) { continue }
+        if !s.info || !s.movable || s.serial == 0 || s.node == 0 { fail Refusal.Stale }
+        let _ = found.insert(key.clone())
+        out.insert(s.id(),key)
+    }
+    if (keys.is_empty() && scope != .OutputMenu) || found != keys { fail Refusal.Stale }
+    out
+}
+
+priv fn name_of(r: Routing, id: SinkId) -> str fails { Refusal } {
+    for o in r.graph.outputs {
+        if o.id() != id { continue }
+        if r.named(o.name) != .Some(id) || (is_linx_output(o.name) && r.channel_of(id).is_none()) { fail Refusal.Stale }
+        return o.name.clone()
+    }
+    fail Refusal.Stale
+}
+
+// None when it is unplugged. Two with one name are refused instead.
+priv fn saved_sink(r: Routing, name: str) -> Option<SinkId> fails { Refusal } {
+    let there = for o in r.graph.outputs { if o.name == name { break true } } else { false }
+    if !there { return .None }
+    let .Some(id) = r.named(name) else { fail Refusal.Stale }
+    let _ = name_of(r,id)?
+    .Some(id)
+}
+
+priv fn goal_for(dest: Destination, everything: bool, home: Option<u8>) -> Goal {
+    match dest {
+        .Unlink => .Default,
+        .Device(id) => if everything { .Default } else { .Device(id) },
+        .Link(n) => .Link(n),
+        .Studio => if everything && home.is_none() { .Default } else { .Link(home ?? 1) },
+    }
+}
+
+priv fn Change.prepare(owner: u64, move policy: Policy, r: Routing, move keys: std.BTreeSet<str>, scope: Scope, dest: Destination) -> Change fails { Refusal } {
+    let everything = scope != .Rows
+    let subjects = subjects_of(r,keys,scope)?
+    let .Some(desktop) = Desktop.seen(r) else { fail Refusal.Unavailable }
+    if scope == .OutputMenu {
+        let next = match dest {
+            .Device(id) => Option.Some(id),
+            .Studio => {
+                if r.channel(1).is_none() { fail Refusal.Unavailable }
+                r.channel(1)
+            },
+            _ => fail Refusal.Stale,
+        }
+        if next == .Some(desktop.now) { fail Refusal.Stale }
+    }
+    // A default switch that hasn't landed yet has no reliable way back.
+    if desktop.chosen is .Some(id) { if id != desktop.now { fail Refusal.Stale } }
+    if dest is .Device(id) {
+        if is_linx_output(name_of(r,id)?) || r.channel_of(id).is_some() { fail Refusal.Stale }
+    }
+    if dest is .Link(_) | .Studio { if !r.graph.status.complete() { fail Refusal.Unavailable } }
+    let targets: std.BTreeMap<StreamId,Goal> = std.BTreeMap.new()
+    for id in subjects.keys_cloned() {
+        let .Some(goal) = r.target(id) else { fail Refusal.Unavailable }
+        let seen = r.compare(id,goal)
+        if seen != .Matched {
+            let idle = for s in r.graph.streams { if s.id() == id && !s.running { break true } } else { false }
+            if seen != .Waiting || !idle { fail Refusal.Stale }
+        }
+        targets.insert(id,goal)
+    }
+    let before = Side { policy: policy,desktop: desktop,targets: targets }
+    let after = before.clone()
+    let switching = everything && !(dest is .Unlink)
+    if switching {
+        let to = if dest is .Device(id) { Option.Some(id) } else { r.channel(1) }
+        let .Some(id) = to else { fail Refusal.Unavailable }
+        after.desktop = Desktop { now: id,chosen: .Some(id) }
+        after.policy.local = dest is .Device(_)
+        for key in after.policy.pinned.keys_cloned() {
+            if !keys.contains(key) { let _ = after.policy.released.insert(key.clone()) }
+        }
+        after.policy.pinned.clear()
+    }
+    for key in keys.to_vec_cloned() {
+        let goal = goal_for(dest,everything,before.policy.remembered.get_cloned(key))
+        // Dropping a follower on its own default shouldn't pin it there.
+        if !everything && goal == .Device(desktop.now) {
+            let follows = true
+            for s in subjects.entries_cloned() {
+                if s.1 == key && before.targets.get_cloned(s.0) != .Some(.Default) { follows = false }
+            }
+            if follows { continue }
+        }
+        let _ = after.policy.pinned.remove(key)
+        let _ = after.policy.released.remove(key)
+        match goal {
+            .Link(n) => {
+                if r.channel(n).is_none() || !r.graph.status.complete() { fail Refusal.Unavailable }
+                after.policy.remembered.insert(key.clone(),n)
+                if after.policy.local { after.policy.pinned.insert(key.clone(),.Channel(n)) }
+            },
+            .Device(id) => after.policy.pinned.insert(key.clone(),.Device(name_of(r,id)?)),
+            .Default => {
+                if dest is .Unlink {
+                    let _ = after.policy.remembered.remove(key)
+                    let _ = after.policy.previous.remove(key)
+                }
+            },
+        }
+        for s in subjects.entries_cloned() {
+            if s.1 != key { continue }
+            if goal is .Link(_) {
+                if before.targets.get_cloned(s.0) is .Some(.Device(id)) {
+                    let name = name_of(r,id)?
+                    if !after.policy.previous.contains(key) { after.policy.previous.insert(key.clone(),name) }
+                }
+            }
+            after.targets.insert(s.0,goal)
+        }
+    }
+    if before == after { fail Refusal.Unchanged }
+    let sinks: std.BTreeMap<str,Option<SinkId>> = std.BTreeMap.new()
+    for side in [before.clone(),after.clone()] {
+        let used: Vec<SinkId> = Vec.new()
+        used.push(side.desktop.now)
+        if side.desktop.chosen is .Some(id) { used.push(id) }
+        for t in side.targets.entries_cloned() {
+            match t.1 {
+                .Device(id) => used.push(id),
+                .Link(n) => if r.channel(n) is .Some(id) { used.push(id) },
+                .Default => (),
+            }
+        }
+        for id in used { sinks.insert(name_of(r,id)?,.Some(id)) }
+        // Undo must not bind a closed application to a replaced device.
+        for pin in side.policy.pinned.entries_cloned() {
+            if pin.1 is .Device(name) {
+                if switching || keys.contains(pin.0) { sinks.insert(name.clone(),saved_sink(r,name)?) }
+            }
+        }
+        for was in side.policy.previous.entries_cloned() {
+            if keys.contains(was.0) && before.policy.previous.get_cloned(was.0) != after.policy.previous.get_cloned(was.0) {
+                sinks.insert(was.1.clone(),saved_sink(r,was.1)?)
+            }
+        }
+    }
+    Change { owner: owner,generation: r.graph.status.generation,scope: scope,keys: keys,subjects: subjects,
+        sinks: sinks,before: before,after: after }
+}
+
+priv fn Change.check_scope(c: Change, r: Routing) fails { Refusal } {
+    if r.graph.status.generation != c.generation { fail Refusal.Stale }
+    if subjects_of(r,c.keys,c.scope)? != c.subjects { fail Refusal.Stale }
+    for s in c.sinks.entries_cloned() { if saved_sink(r,s.0)? != s.1 { fail Refusal.Stale } }
+}
+
+priv fn in_place(r: Routing, side: Side) -> bool {
+    if side.needs_studio(r) && !r.graph.status.complete() { return false }
+    if Desktop.seen(r) != .Some(side.desktop) { return false }
+    for t in side.targets.entries_cloned() { if r.compare(t.0,t.1) != .Matched { return false } }
+    true
+}
+
+// Whether undo may still be offered, from what was last seen. The undo itself
+// looks again.
+pub fn Change.can_undo(c: Change, l: Link) -> bool {
+    if c.owner != l.owner || l.generation != .Some(c.generation) || c.after.policy != Policy.capture(l)
+        || l.origin.desktop != .Some(c.after.desktop) { return false }
+    let count = 0u64
+    for s in l.graph.streams {
+        let key = s.app_key()
+        if c.scope == .Rows && !c.keys.contains(key) { continue }
+        if c.subjects.get_cloned(s.id()) != .Some(key) { return false }
+        if l.origin.targets.get_cloned(s.id()) != .Some((c.after.targets.get_cloned(s.id()),.Matched)) { return false }
+        count += 1
+    }
+    if count != c.subjects.len() { return false }
+    for s in c.sinks.entries_cloned() {
+        let found: Option<SinkId> = .None
+        let several = false
+        for o in l.graph.outputs {
+            if o.name != s.0 { continue }
+            if found.is_some() { several = true } else { found = .Some(o.id()) }
+        }
+        if several || found != s.1 { return false }
+    }
+    true
+}
+
+fn Routing.endpoint(r: Routing, id: SinkId) -> Endpoint {
+    Endpoint { serial: id.serial,node: id.node,channel: (r.channel_of(id) ?? 0).to_u32() }
+}
+
+// C refused it, ran out of time, or stopped halfway.
+priv fn sent(code: i32) fails { Refusal } {
+    if code == 0 { return }
+    fail if code == -1 { Refusal.Stale } else if code == -3 { Refusal.Expired } else { Refusal.Incomplete }
+}
+
+// Everything is checked against `r` again under PipeWire's lock, then sent
+// without waiting in between.
+fn Bus.apply(mut b: Bus, r: Routing, from: Side, to: Side, remaining_ms: u32) needs { BusHost } fails { Refusal } {
+    let changes: Vec<Rewire> = Vec.new()
+    for t in to.targets.entries_cloned() {
+        let .Some(now) = r.target(t.0) else { fail Refusal.Stale }
+        if now == t.1 { continue }
+        let target = match t.1 {
+            .Default => Endpoint {},
+            .Device(id) => r.endpoint(id),
+            .Link(n) => {
+                let .Some(id) = r.channel(n) else { fail Refusal.Stale }
+                r.endpoint(id)
+            },
+        }
+        changes.push(Rewire { stream: Endpoint { serial: t.0.serial,node: t.0.node },target: target })
+    }
+    if remaining_ms == 0 { fail Refusal.Expired }
+    let scratch = b.buffer.slice_mut(0,SNAPSHOT_BYTES)
+    let text = std.bytes.of_str(r.text)
+    // An empty endpoint clears the choice and returns to automatic.
+    let chosen = [if to.desktop.chosen is .Some(id) { r.endpoint(id) } else { Endpoint {} }]
+    let code = if from.desktop.chosen != to.desktop.chosen {
+        BusHost.apply(b.raw,text,mut scratch,changes.view_of(),.Some(chosen),remaining_ms)
+    } else {
+        BusHost.apply(b.raw,text,mut scratch,changes.view_of(),.None,remaining_ms)
+    }
+    sent(code)?
+}
+
+pub fn Link.look(mut l: Link) -> Routing needs { BusHost } fails { GraphError } { l.bus.look()? }
+
+// `r` must be the look that `keys` was chosen from.
+pub fn Link.begin_move(mut l: Link, r: Routing, move keys: std.BTreeSet<str>, scope: Scope, dest: Destination, remaining_ms: u32) -> Change needs { BusHost } fails { Refusal } {
+    let c = Change.prepare(l.owner,Policy.capture(l),r,keys,scope,dest)?
+    let ids = c.subjects.keys_cloned()
+    if l.generation != .Some(c.generation) || l.origin.selected(ids) != Origin.capture(r).selected(ids) { fail Refusal.Stale }
+    l.submit(move c,r,remaining_ms)?
+}
+
+pub fn Link.begin_undo(mut l: Link, move done: Change, r: Routing, remaining_ms: u32) -> Change needs { BusHost } fails { Refusal } {
+    if done.owner != l.owner { fail Refusal.Stale }
+    done.check_scope(r)?
+    if Policy.capture(l) != done.after.policy || !in_place(r,done.after) { fail Refusal.Stale }
+    let Change { before, after, owner, generation, scope, keys, subjects, sinks } = move done
+    let back = Change { before: after,after: before,owner: owner,generation: generation,scope: scope,keys: keys,
+        subjects: subjects,sinks: sinks }
+    l.submit(move back,r,remaining_ms)?
+}
+
+priv fn Link.submit(mut l: Link, move c: Change, r: Routing, remaining_ms: u32) -> Change needs { BusHost } fails { Refusal } {
+    if c.after.needs_studio(r) && (!l.studio || !r.graph.status.complete()) { fail Refusal.Unavailable }
+    let why: Option<Refusal> = .None
+    l.bus.apply(r,c.before,c.after,remaining_ms) catch { e => { why = .Some(e) } }
+    if why is .Some(e) {
+        if e == .Incomplete { l.reconcile(c) }
+        fail e
+    }
+    c
+}
+
+// After a half-finished or late change: read what is there. Never resend it,
+// and never save a place that wasn't confirmed.
+pub fn Link.reconcile(mut l: Link, c: Change) needs { BusHost } {
+    if l.owner != c.owner { return }
+    let fresh = try { l.observe()?; true } catch { GraphError { why } => { l.note(why); false } }
+    if fresh && c.before.desktop != c.after.desktop {
+        if l.graph.default_output is .Some(name) {
+            l.local = !is_linx_output(name)
+            l.local_known = true
+        }
+    }
+    for id in c.subjects.keys_cloned() {
+        let _ = l.handled.insert(id)
+        let _ = l.attempts.remove(id)
+        let _ = l.places.wrote.remove(id)
+        let _ = l.places.observed.remove(id)
+    }
+}
+
+// True once everything is where it was asked to be. False: look again.
+pub fn Link.finish(mut l: Link, c: Change, move r: Routing) -> bool fails { Refusal } {
+    if c.owner != l.owner || c.before.policy != Policy.capture(l) { fail Refusal.Stale }
+    c.check_scope(r)?
+    if !in_place(r,c.after) { return false }
+    let Policy { remembered, pinned, released, previous, local } = c.after.policy.clone()
+    l.remembered = remembered
+    l.pinned = pinned
+    l.released = released
+    l.previous = previous
+    l.local = local
+    l.local_known = true
+    for key in c.keys.to_vec_cloned() { let _ = l.intent.remove(key) }
+    l.origin = Origin.capture(r)
+    l.adopt(move r)
+    for t in c.after.targets.entries_cloned() {
+        let _ = l.handled.insert(t.0)
+        let _ = l.attempts.remove(t.0)
+        let channel = if t.1 is .Link(n) { n } else { 0 }
+        if channel == 0 { let _ = l.places.wrote.remove(t.0) } else { l.places.wrote.insert(t.0,channel) }
+        l.places.observed.insert(t.0,channel)
+    }
+    true
+}

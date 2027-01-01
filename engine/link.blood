@@ -1,0 +1,447 @@
+namespace engine
+
+// One LinX connection: remembers where each application plays and puts new
+// streams there. Ported from LinkService in src/link_engine.rs. The Studio's
+// USB side stays in Rust for now, so the caller says whether one is there.
+const LINX_OUTPUT: str = "linx_link_in_1"
+const ROUTE_ATTEMPTS: u8 = 3
+// A local choice is published for this long before the graph confirms it.
+const LOCAL_GRACE_MS: u64 = 3000
+
+pub fn is_linx_output(name: str) -> bool { name.starts_with("linx_link_in_") }
+
+@derive(Copy)
+priv struct Intent {
+    channel: u8
+    at_ms: u64
+}
+
+// Lives until `close`, which puts moved applications back.
+pub struct Link {
+    priv bus: Bus
+    priv owner: u64              // no two connections share one
+    priv origin: Origin = Origin {}
+    pub remembered: std.BTreeMap<str,u8>
+    pub pinned: std.BTreeMap<str,Target>
+    pub released: std.BTreeSet<str>
+    priv previous: std.BTreeMap<str,str> = std.BTreeMap.new()   // output before LinX moved it
+    priv handled: std.BTreeSet<StreamId> = std.BTreeSet.new()
+    priv attempts: std.BTreeMap<StreamId,u8> = std.BTreeMap.new()
+    priv generation: Option<u64> = .None
+    priv intent: std.BTreeMap<str,Intent> = std.BTreeMap.new()
+    priv places: Placements = Placements {}
+    pub local: bool = false      // sound plays on this PC, not through LinX
+    priv local_known: bool = false
+    priv present: std.BTreeSet<str> = std.BTreeSet.new()
+    pub graph: Graph = Graph {}
+    pub apps: Vec<App> = Vec.new()
+    pub studio: bool = false
+    priv notes: Vec<str> = Vec.new()   // what went wrong, for the log
+}
+
+pub fn Link.open(owner: u64, move remembered: std.BTreeMap<str,u8>, move saved: Saved) -> Link needs { BusHost } fails { LinkError } {
+    let Saved { placed, released } = move saved
+    Link { bus: Bus.open()?,owner: owner,remembered: remembered,pinned: placed,released: released }
+}
+
+pub fn Link.close(move l: Link) needs { BusHost } {
+    l.release()
+    BusHost.close(l.bus.raw)
+}
+
+fn Link.note(mut l: Link, why: str) { if l.notes.len() < 64 { l.notes.push(why.clone()) } }
+
+// Failures that didn't stop anything, since the last call.
+pub fn Link.take_notes(mut l: Link) -> Vec<str> { std.mem.take(mut l.notes) }
+
+// The Studio's sound card, or none when it is unplugged.
+pub fn Link.set_studio(mut l: Link, present: bool, card: Option<u32>) needs { BusHost } {
+    l.studio = present
+    BusHost.set_card(l.bus.raw,if card is .Some(c) { if c <= 2147483647 { c.to_i32() } else { -1 } } else { -1 })
+}
+
+// Its placement, else its remembered channel while LinX is the output or its
+// device is unplugged. None follows the desktop default.
+priv fn Link.place_of(l: Link, key: str) -> Option<Target> {
+    let home: Option<Target> = if l.local { .None } else if l.remembered.get_cloned(key) is .Some(c) { .Some(.Channel(c)) } else { .None }
+    match l.pinned.get_cloned(key) {
+        .Some(.Device(name)) => if l.present.contains(name) { .Some(.Device(name)) } else { home },
+        .Some(target) => .Some(target),
+        .None => home,
+    }
+}
+
+// Streams in application order, or only those of one application.
+priv fn Link.streams_of(l: Link, only: Option<str>) -> Vec<Stream> {
+    let out: Vec<(str,Stream)> = Vec.new()
+    for s in l.graph.streams {
+        let key = s.app_key()
+        if only is .Some(k) { if k != key { continue } }
+        out.push((key,s.clone()))
+    }
+    out.sort_by_key { r => (r.0.clone(),r.1.id()) }
+    let streams: Vec<Stream> = Vec.new()
+    for r in move out { streams.push(r.1) }
+    streams
+}
+
+fn Link.observe(mut l: Link) needs { BusHost } fails { GraphError } {
+    let r = l.bus.look()?
+    l.origin = Origin.capture(r)
+    l.adopt(move r)
+}
+
+// Best effort, where a failed look leaves the last one in place.
+fn Link.reread(mut l: Link) needs { BusHost } { l.observe() catch { GraphError { why } => l.note(why) } }
+
+fn Link.adopt(mut l: Link, move r: Routing) {
+    let Routing { graph, .. } = move r
+    let live: std.BTreeSet<StreamId> = std.BTreeSet.new()
+    for s in graph.streams { let _ = live.insert(s.id()) }
+    for id in l.handled.to_vec_cloned() { if !live.contains(id) { let _ = l.handled.remove(id) } }
+    for id in l.attempts.keys_cloned() { if !live.contains(id) { let _ = l.attempts.remove(id) } }
+    if l.generation != .Some(graph.status.generation) {
+        // The routing store or a channel was made anew, so earlier targets
+        // are gone and every remembered channel applies again.
+        l.generation = .Some(graph.status.generation)
+        l.handled.clear()
+        l.attempts.clear()
+    }
+    let apps = applications(graph.streams,l.remembered)
+    for i in 0..apps.len() { apps[i].pinned = l.pinned.get_cloned(apps[i].key) }
+    l.apps = apps
+    let present: std.BTreeSet<str> = std.BTreeSet.new()
+    for o in graph.outputs { let _ = present.insert(o.name.clone()) }
+    if present != l.present {
+        // A device came or went: placements on one apply again.
+        for s in graph.streams {
+            if l.pinned.get_cloned(s.app_key()) is .Some(.Device(_)) { let _ = l.handled.remove(s.id()) }
+        }
+        l.present = present
+    }
+    l.graph = graph
+    if l.local_known || !l.graph.status.metadata { return }
+    // When connecting, the output the user chose says where sound plays. The
+    // one in use falls back elsewhere while LinX's channels are being made.
+    let chosen = if l.graph.configured_output.is_some() { l.graph.configured_output.clone() } else { l.graph.default_output.clone() }
+    if chosen is .Some(name) {
+        l.local = !is_linx_output(name)
+        l.local_known = true
+    }
+}
+
+priv fn Link.settle(mut l: Link, id: StreamId, done: bool) {
+    if !done {
+        let tries = (l.attempts.get_cloned(id) ?? 0)+1
+        l.attempts.insert(id,tries)
+        if tries < ROUTE_ATTEMPTS { return }
+    }
+    let _ = l.handled.insert(id)
+}
+
+// One round: repair the channels, then give new streams their place. It fails
+// only when PipeWire itself is gone. False when the graph couldn't be read.
+pub fn Link.tick(mut l: Link) -> bool needs { BusHost } fails { LinkError } {
+    if !l.bus.maintain()? { return true }
+    l.observe() catch { GraphError { why } => { l.note(why); return false } }
+    if l.graph.status.sinks != 4 || !l.graph.status.metadata { return true }
+    let streams = l.streams_of(.None)
+    if !l.local { l.learn(streams) }
+    l.release_stale(streams)
+    let channels: std.BTreeMap<str,u8> = std.BTreeMap.new()
+    let devices: std.BTreeMap<str,str> = std.BTreeMap.new()
+    for a in l.apps {
+        match l.place_of(a.key) {
+            .Some(.Channel(c)) => channels.insert(a.key.clone(),c),
+            .Some(.Device(name)) => devices.insert(a.key.clone(),name),
+            .None => (),
+        }
+    }
+    let routes = pending_routes(streams,channels,l.handled)
+    let moving: std.BTreeSet<StreamId> = std.BTreeSet.new()
+    let placed: Vec<(Stream,str)> = Vec.new()
+    for r in routes { let _ = moving.insert(r.id) }
+    for s in streams {
+        if !s.info || !s.movable || l.handled.contains(s.id()) { continue }
+        let .Some(name) = devices.get_cloned(s.app_key()) else { continue }
+        if !l.present.contains(name) { continue }
+        if s.target == 0 && l.bus.target_name(s) == .Some(name.clone()) { continue }
+        let _ = moving.insert(s.id())
+        placed.push((s.clone(),name))
+    }
+    for p in placed {
+        let id = p.0.id()
+        let _ = l.places.wrote.remove(id)
+        let done = try { l.bus.route_named(p.0,p.1)?; true } catch { LinkError { why } => { l.note(why); false } }
+        l.settle(id,done)
+    }
+    for r in routes {
+        for s in streams {
+            if s.id() != r.id { continue }
+            l.remember_previous(s)
+            let done = try { l.bus.route(s,r.channel)?; true } catch { LinkError { why } => { l.note(why); false } }
+            if done { l.places.wrote.insert(r.id,r.channel) }
+            l.settle(r.id,done)
+            break
+        }
+    }
+    // Those that need nothing are settled. Ones waiting for a device are not.
+    for s in streams {
+        if !s.info || moving.contains(s.id()) { continue }
+        let waiting = if devices.get_cloned(s.app_key()) is .Some(name) { !l.present.contains(name) } else { false }
+        if !waiting { let _ = l.handled.insert(s.id()) }
+    }
+    if !moving.is_empty() { l.reread() }
+    true
+}
+
+// What BEACN App should see now.
+pub fn Link.records(mut l: Link, now_ms: u64) -> Vec<Record> {
+    let shown: std.BTreeMap<str,u8> = std.BTreeMap.new()
+    for entry in l.intent.entries_cloned() {
+        let keep = false
+        if now_ms-std.num.min(entry.1.at_ms,now_ms) < LOCAL_GRACE_MS {
+            for a in l.apps { if a.key == entry.0 { keep = a.channel != entry.1.channel } }
+        }
+        if keep { shown.insert(entry.0.clone(),entry.1.channel) } else { let _ = l.intent.remove(entry.0) }
+    }
+    records_for(l.apps,shown)
+}
+
+// Put an application on Link In 1..4, or with 0 back where it was before.
+pub fn Link.assign(mut l: Link, key: str, channel: u8, now_ms: u64) needs { BusHost } fails { LinkError } {
+    if channel > 4 { refuse("Link In channel must be 1–4.")? }
+    if channel == 0 {
+        let _ = l.remembered.remove(key)
+        let _ = l.intent.remove(key)
+    } else {
+        l.remembered.insert(key.clone(),channel)
+        l.intent.insert(key.clone(),Intent { channel: channel,at_ms: now_ms })
+    }
+    match l.pinned.remove(key) {
+        .Some(.Device(_)) => l.reroute(key,channel == 0 || l.local),
+        .Some(.Channel(_)) => {
+            // Kept on the Studio while sound plays here: move it there.
+            if l.local && channel != 0 {
+                l.pinned.insert(key.clone(),.Channel(channel))
+                l.reroute(key,false)
+            } else if l.local { l.reroute(key,true) }
+        },
+        .None => (),
+    }
+    // While sound plays on this PC the choice waits for LinX to return.
+    if l.local { return }
+    let failed: Option<LinkError> = .None
+    for s in l.streams_of(.Some(key.clone())) {
+        if !s.movable || (s.channel == channel && s.target == channel) { continue }
+        if channel != 0 { l.remember_previous(s) }
+        let before: Option<str> = if channel == 0 { l.previous.get_cloned(key) } else { .None }
+        try { if before is .Some(name) { l.bus.route_named(s,name)? } else { l.bus.route(s,channel)? } }
+            catch { LinkError { why } => { failed = .Some(LinkError { why: why }) } }
+        let _ = l.handled.insert(s.id())
+        if channel == 0 { let _ = l.places.wrote.remove(s.id()) } else { l.places.wrote.insert(s.id(),channel) }
+    }
+    if channel == 0 { let _ = l.previous.remove(key) }
+    l.reread()
+    if failed is .Some(e) { refuse(e.why)? }
+}
+
+// The session manager gives a new stream the output its application used
+// last, LinX's old choice included. Return it to the default once.
+priv fn Link.release_stale(mut l: Link, streams: [Stream]) needs { BusHost } {
+    for s in streams {
+        if !s.info || !s.movable || l.handled.contains(s.id()) { continue }
+        let key = s.app_key()
+        if l.place_of(key).is_some() { continue }
+        let released = l.released.remove(key)
+        let stale = s.target != 0
+        if !stale && released { if l.bus.target_name(s) is .Some(name) { stale = !is_linx_output(name) } }
+        if !stale { continue }
+        let _ = l.places.wrote.remove(s.id())
+        l.bus.route(s,0) catch { LinkError { why } => l.note(why) }
+        let _ = l.handled.insert(s.id())
+    }
+}
+
+// Follow moves made in a desktop volume control.
+priv fn Link.learn(mut l: Link, streams: [Stream]) needs { BusHost } {
+    for m in l.places.learn(streams,l.remembered) {
+        if m.channel != 0 {
+            l.remembered.insert(m.key.clone(),m.channel)
+            let _ = l.intent.remove(m.key)
+            l.places.wrote.insert(m.id,m.channel)
+            continue
+        }
+        // Only another output counts. A cleared target isn't the user's.
+        for s in streams {
+            if s.id() != m.id { continue }
+            if l.bus.target_name(s).is_some() {
+                let _ = l.remembered.remove(m.key)
+                let _ = l.intent.remove(m.key)
+                let _ = l.previous.remove(m.key)
+                let _ = l.places.wrote.remove(m.id)
+            }
+            break
+        }
+    }
+}
+
+priv fn Link.remember_previous(mut l: Link, s: Stream) needs { BusHost } {
+    let key = s.app_key()
+    if s.target != 0 || l.previous.contains(key) { return }
+    if l.bus.target_name(s) is .Some(name) { l.previous.insert(key,name) }
+}
+
+pub fn Link.set_app_level(l: Link, key: str, volume: Option<f32>, mute: Option<bool>) needs { BusHost } fails { LinkError } {
+    let streams = l.streams_of(.Some(key.clone()))
+    if streams.is_empty() { refuse("That application stopped playing.")? }
+    for s in streams { l.bus.set_stream_level(s.node,volume,mute)? }
+}
+
+pub fn Link.set_level(l: Link, channel: u8, volume: Option<f32>, mute: Option<bool>) needs { BusHost } fails { LinkError } {
+    l.bus.set_level(channel,volume,mute)?
+}
+
+pub fn Link.set_output_level(l: Link, name: str, volume: Option<f32>, mute: Option<bool>) needs { BusHost } fails { LinkError } {
+    l.bus.set_output_level(name,volume,mute)?
+}
+
+priv fn Link.need_output(l: Link, name: str) fails { LinkError } {
+    for o in l.graph.outputs { if o.name == name { return } }
+    refuse("That output is no longer available.")?
+}
+
+// A LinX channel means the whole setup: every application returns to its own
+// channel. A device on this PC takes everything, and the channels are kept.
+pub fn Link.set_default_output(mut l: Link, name: str) needs { BusHost } fails { LinkError } {
+    l.need_output(name)?
+    let keys = l.pinned.keys_cloned()
+    l.pinned.clear()
+    for key in keys { l.reroute(key,true) }
+    if is_linx_output(name) {
+        l.bus.set_default_output(LINX_OUTPUT)?
+        l.local = false
+        l.handled.clear()
+        l.attempts.clear()
+    } else {
+        l.bus.set_default_output(name)?
+        l.local = true
+        for s in l.streams_of(.None) {
+            if !s.movable || s.target == 0 { continue }
+            l.bus.route(s,0) catch { LinkError { why } => l.note(why) }
+            let _ = l.places.wrote.remove(s.id())
+        }
+    }
+    l.reread()
+}
+
+// On a channel, on a device of this PC, or with none wherever the default is.
+pub fn Link.place(mut l: Link, key: str, move target: Option<Target>, now_ms: u64) needs { BusHost } fails { LinkError } {
+    let channel = 0u8
+    match target {
+        .None => {
+            let was = l.pinned.remove(key).is_some()
+            let failed: Option<LinkError> = .None
+            l.assign(key,0,now_ms) catch { LinkError { why } => { failed = .Some(LinkError { why: why }) } }
+            if was { l.reroute(key,true) }
+            if failed is .Some(e) { refuse(e.why)? }
+            return
+        },
+        .Some(.Device(name)) => {
+            if !is_linx_output(name) {
+                l.need_output(name)?
+                let _ = l.intent.remove(key)
+                l.pinned.insert(key.clone(),.Device(name.clone()))
+                l.reroute(key,false)
+                l.reread()
+                return
+            }
+            channel = 1
+        },
+        .Some(.Channel(c)) => { channel = c },
+    }
+    if channel < 1 || channel > 4 { refuse("Link In channel must be 1–4.")? }
+    let _ = l.pinned.remove(key)
+    if !l.local { return l.assign(key,channel,now_ms)? }
+    l.remembered.insert(key.clone(),channel)
+    l.intent.insert(key.clone(),Intent { channel: channel,at_ms: now_ms })
+    l.pinned.insert(key.clone(),.Channel(channel))
+    l.reroute(key,false)
+    l.reread()
+}
+
+pub fn Link.place_all(mut l: Link, target: Option<Target>, now_ms: u64) needs { BusHost } fails { LinkError } {
+    let keys: Vec<str> = Vec.new()
+    for a in l.apps { keys.push(a.key.clone()) }
+    match target {
+        .Some(.Device(name)) => l.set_default_output(name)?,
+        .Some(.Channel(c)) => {
+            if c < 1 || c > 4 { refuse("Link In channel must be 1–4.")? }
+            for key in keys {
+                l.remembered.insert(key.clone(),c)
+                l.intent.insert(key.clone(),Intent { channel: c,at_ms: now_ms })
+            }
+            l.set_default_output(LINX_OUTPUT)?
+        },
+        .None => {
+            for key in keys {
+                let _ = l.pinned.remove(key)
+                let _ = l.remembered.remove(key)
+                let _ = l.intent.remove(key)
+                l.reroute(key,true)
+            }
+            l.previous.clear()
+            l.reread()
+        },
+    }
+}
+
+// Undo of one simple move: its old placement and channel, then play there.
+pub fn Link.restore(mut l: Link, key: str, move pinned: Option<Target>, remembered: Option<u8>) needs { BusHost } fails { LinkError } {
+    if pinned is .Some(.Device(name)) { l.need_output(name)? }
+    let home = remembered ?? 0
+    if home >= 1 && home <= 4 { l.remembered.insert(key.clone(),home) } else { let _ = l.remembered.remove(key) }
+    let _ = l.intent.remove(key)
+    if pinned is .Some(t) { l.pinned.insert(key.clone(),t.clone()) } else { let _ = l.pinned.remove(key) }
+    l.reroute(key,false)
+    l.reread()
+}
+
+// Send an application where it belongs now, or with `follow` to the default.
+priv fn Link.reroute(mut l: Link, key: str, follow: bool) needs { BusHost } {
+    let target: Option<Target> = if follow { .None } else { l.place_of(key) }
+    let any = false
+    for s in l.streams_of(.Some(key.clone())) {
+        if !s.movable { continue }
+        any = true
+        match target {
+            .Some(.Channel(c)) => {
+                l.remember_previous(s)
+                l.places.wrote.insert(s.id(),c)
+                l.bus.route(s,c) catch { LinkError { why } => l.note(why) }
+            },
+            .Some(.Device(name)) => {
+                let _ = l.places.wrote.remove(s.id())
+                l.bus.route_named(s,name) catch { LinkError { why } => l.note(why) }
+            },
+            .None => {
+                let _ = l.places.wrote.remove(s.id())
+                l.bus.route(s,0) catch { LinkError { why } => l.note(why) }
+            },
+        }
+        let _ = l.handled.insert(s.id())
+    }
+    // Closed when it lost its place: its next stream gets released once.
+    if !any && target.is_none() { let _ = l.released.insert(key.clone()) }
+}
+
+// Return everything LinX moved. Remembered channels stay for next time.
+pub fn Link.release(mut l: Link) needs { BusHost } {
+    l.reread()
+    for s in l.streams_of(.None) {
+        if !s.movable || (s.target == 0 && s.channel == 0) { continue }
+        try { if l.previous.get_cloned(s.app_key()) is .Some(name) { l.bus.route_named(s,name)? } else { l.bus.route(s,0)? } }
+            catch { LinkError { why } => l.note(why) }
+    }
+    l.previous.clear()
+}

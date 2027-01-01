@@ -99,14 +99,22 @@ priv fn thousandths(text: str) -> Option<u16> {
 }
 
 pub fn parse_graph(text: str) -> Graph fails { GraphError } {
+    let none = Evidence {}
+    parse_records(text,false,mut none)?
+}
+
+// With `routing`, each stream also says where it points and where it is
+// linked, and a repeated or missing record is refused.
+priv fn parse_records(text: str, routing: bool, mut evidence: Evidence) -> Graph fails { GraphError } {
     let g = Graph {}
     let seen = false
+    let seen_default = false
     for line in std.text.lines(text) {
         if line.is_empty() { continue }
         let f = std.text.split(line,"\t")
         let kind = f[0]
         let n = f.len()
-        if kind == "bus" && n == 9 {
+        if kind == "bus" && n == 9 && !(routing && seen) {
             g.status = Status { healthy: f[1] == "1",metadata: f[2] == "1",sinks: count(f[3])?,card: card_of(f[4])?,
                 transport: transport_of(f[5]),links: count(f[6])?,generation: count(f[7])?,error: some_words(f[8])? }
             seen = true
@@ -123,7 +131,10 @@ pub fn parse_graph(text: str) -> Graph fails { GraphError } {
                 pid: count(f[4])?,running: f[5] == "3",channel: bounded(f[6],255)?.to_u8(),movable: f[7] != "1",
                 target: bounded(f[8],255)?.to_u8(),info: f[9] == "1",app: words(f[10])?,binary: words(f[11])?,
                 media: words(f[12])?,node_name: words(f[13])?,icon: words(f[14])?,volume: thousandths(f[15]),mute: f[16] == "1" })
-        } else if kind == "default" && n == 3 {
+        } else if routing && (kind == "route" || kind == "owned") {
+            evidence.record(f)?
+        } else if kind == "default" && n == 3 && !(routing && seen_default) {
+            seen_default = true
             g.default_output = some_words(f[1])?
             g.configured_output = some_words(f[2])?
         } else if kind == "output" && n == 11 {
@@ -136,6 +147,7 @@ pub fn parse_graph(text: str) -> Graph fails { GraphError } {
         } else { fail GraphError { why: "Unexpected bus record." } }
     }
     if !seen { fail GraphError { why: "Bus status absent." } }
+    if routing && !seen_default { fail GraphError { why: "Routing snapshot missing default record." } }
     g.streams.sort_by_key { s => s.id() }
     // The desktop's own outputs by name, then LinX's channels in order.
     g.outputs.sort_by_key { o => {

@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
-# Compare what both engines see on a private PipeWire with fake outputs.
+# On private PipeWires with fake outputs: compare what both engines see, and
+# let the Blood engine make changes, checked with PipeWire's own tools.
 # No real audio, devices, settings, network or desktop session is reachable.
 set -euo pipefail
 cd "$(dirname "$0")"
-(cd ../app-core && cargo build --release --locked --features link --example engine_watch)
+(cd ../app-core && cargo build --release --locked --features link --example engine_watch --example engine_live)
 engine=$(realpath -e "${1:-build/engine}")
 cc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -Werror $(pkg-config --cflags libpipewire-0.3) \
     watch_probe.c -o build/watch-probe -lpipewire-0.3
-exec bwrap --unshare-all --die-with-parent --new-session --clearenv \
+sandbox() {
+bwrap --unshare-all --die-with-parent --new-session --clearenv \
     --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib64 /lib64 --symlink usr/lib /lib \
     --proc /proc --dev /dev --dir /sys --tmpfs /etc --tmpfs /run --tmpfs /tmp --chdir /tmp \
-    --ro-bind "$(realpath -e ../app-core/target/release/examples/engine_watch)" /check \
+    --ro-bind "$(realpath -e "../app-core/target/release/examples/$1")" /check \
     --ro-bind "$engine" /engine --ro-bind "$(realpath -e build/watch-probe)" /probe \
     --setenv PATH /usr/bin --setenv LANG C.UTF-8 --setenv HOME /tmp/home \
     --setenv XDG_CONFIG_HOME /tmp/config --setenv XDG_STATE_HOME /tmp/state \
@@ -53,3 +55,9 @@ context.objects = [
 PW
 dbus-run-session --config-file=/tmp/bus.conf -- timeout 50 /check
 PRIVATE
+}
+sandbox engine_live >build/live.log 2>&1 & live=$!
+sandbox engine_watch && watch=0 || watch=$?
+wait "$live" && live=0 || live=$?
+cat build/live.log
+(( watch == 0 && live == 0 ))

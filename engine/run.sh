@@ -14,8 +14,9 @@ exec 9>"$HOME/.cache/blood-heavy.lock"
 flock 9
 blood check .
 # The settings store is tested but not called until the engine runs on its own.
-if blood lint . | grep -vE 'unwired_export\] \(engine\.Store\.(open|bytes|replace)\)' | grep -E 'lint\['; then
-    echo "Lint findings above" >&2; exit 1
+found=$(blood lint . 2>&1 | grep 'lint\[' | grep -vE 'unwired_export\] \(engine\.Store\.(open|bytes|replace)\)' || true)
+if [[ -n $found ]]; then
+    echo "$found" >&2; exit 1
 fi
 blood test .
 [[ ${1:-} != --test ]] || exit 0

@@ -1,0 +1,173 @@
+namespace engine
+
+// Where each stream points and where it is linked, from one look at the
+// graph. Ported from src/link_bus/routing.rs. A target says what was asked
+// for, a link what the graph does. Neither proves that anything is heard.
+@derive(Copy, Eq, Ord)
+pub struct SinkId {
+    pub node: u32
+    pub serial: u64
+}
+
+pub fn Output.id(o: Output) -> SinkId { SinkId { node: o.node,serial: o.serial } }
+
+@derive(Copy, Eq)
+pub enum Goal {
+    Default
+    Device { id: SinkId }
+    Link { channel: u8 }
+}
+
+@derive(Copy, Eq)
+pub enum Match {
+    Matched
+    Waiting          // asked for, but not linked yet
+    Different
+    Unknown          // never take this for a default route
+}
+
+@derive(Copy, Eq)
+priv enum Seen {
+    Absent
+    Sink { id: SinkId }
+    Unknown
+}
+
+@derive(Copy)
+priv struct Evident {
+    target: Seen
+    linked: Seen
+}
+
+pub struct Evidence {
+    priv channels: [Option<SinkId>; 4] = [Option<SinkId>.None; 4]
+    priv streams: std.BTreeMap<StreamId,Evident> = std.BTreeMap.new()
+}
+
+priv fn sink_of(node: str, serial: str) -> SinkId fails { GraphError } {
+    SinkId { node: bounded(node,4294967295)?.to_u32(),serial: count(serial)? }
+}
+
+priv fn seen_of(kind: str, node: str, serial: str) -> Seen fails { GraphError } {
+    let id = sink_of(node,serial)?
+    let nothing = id.node == 0 && id.serial == 0
+    if kind == "0" && nothing { return .Absent }
+    if kind == "1" && id.node != 0 && id.serial != 0 { return .Sink(id) }
+    if kind == "2" && nothing { return .Unknown }
+    fail GraphError { why: "Invalid route endpoint." }
+}
+
+fn Evidence.record(mut e: Evidence, f: [str]) fails { GraphError } {
+    if f[0] == "owned" && f.len() == 4 {
+        let channel = count(f[1])?
+        let id = sink_of(f[2],f[3])?
+        let fine = channel >= 1 && channel <= 4 && id.node != 0 && id.serial != 0
+        if fine {
+            for c in e.channels {
+                if c is .Some(other) { if other.node == id.node || other.serial == id.serial { fine = false } }
+            }
+            if e.channels[channel-1].is_some() { fine = false }
+        }
+        if !fine { fail GraphError { why: "Invalid owned Link sink." } }
+        e.channels[channel-1] = .Some(id)
+        return
+    }
+    if f[0] != "route" || f.len() != 9 { fail GraphError { why: "Malformed routing evidence." } }
+    let stream = sink_of(f[1],f[2])?
+    let route = Evident { target: seen_of(f[3],f[4],f[5])?,linked: seen_of(f[6],f[7],f[8])? }
+    if e.streams.replace(StreamId { node: stream.node,serial: stream.serial },route).is_some() {
+        fail GraphError { why: "Duplicate stream route." }
+    }
+}
+
+pub struct Routing {
+    pub graph: Graph
+    priv evidence: Evidence
+    priv text: str               // what PipeWire is compared with before a change
+}
+
+pub fn Routing.parse(text: str) -> Routing fails { GraphError } {
+    let evidence = Evidence {}
+    let graph = parse_records(text,true,mut evidence)?
+    let nodes: std.BTreeSet<u32> = std.BTreeSet.new()
+    let agreed = graph.streams.len() == evidence.streams.len()
+    for s in graph.streams {
+        if !nodes.insert(s.node) || !evidence.streams.contains(s.id()) { agreed = false }
+    }
+    if !agreed { fail GraphError { why: "Stream and route identities disagree." } }
+    Routing { graph: graph,evidence: evidence,text: text.clone() }
+}
+
+// Exactly one output has this identity, and nothing shares half of it.
+priv fn Routing.known(r: Routing, id: SinkId) -> bool {
+    if id.node == 0 || id.serial == 0 { return false }
+    let found = 0u64
+    let exact = false
+    for o in r.graph.outputs {
+        if o.node == id.node || o.serial == id.serial { found += 1; exact = o.id() == id }
+    }
+    found == 1 && exact
+}
+
+pub fn Routing.named(r: Routing, name: str) -> Option<SinkId> {
+    let found: Option<SinkId> = .None
+    for o in r.graph.outputs {
+        if o.name != name { continue }
+        if found.is_some() { return .None }
+        found = .Some(o.id())
+    }
+    let .Some(id) = found else { return .None }
+    if r.known(id) { found } else { .None }
+}
+
+// What the desktop uses now, not a missing device it still remembers.
+pub fn Routing.default_sink(r: Routing) -> Option<SinkId> {
+    if r.graph.default_output is .Some(name) { r.named(name) } else { .None }
+}
+
+// Known from LinX's own objects. A matching name alone proves nothing.
+pub fn Routing.channel(r: Routing, n: u8) -> Option<SinkId> {
+    if n < 1 || n > 4 { return .None }
+    let .Some(id) = r.evidence.channels[n.to_u64()-1] else { return .None }
+    if r.known(id) { .Some(id) } else { .None }
+}
+
+fn Routing.channel_of(r: Routing, id: SinkId) -> Option<u8> {
+    for n in 1u8..=4 { if r.channel(n) == .Some(id) { return .Some(n) } }
+    .None
+}
+
+pub fn Routing.target(r: Routing, stream: StreamId) -> Option<Goal> {
+    let .Some(route) = r.evidence.streams.get_cloned(stream) else { return .None }
+    match route.target {
+        .Absent => .Some(.Default),
+        .Sink(id) => {
+            if !r.known(id) { return .None }
+            .Some(if r.channel_of(id) is .Some(n) { .Link(n) } else { .Device(id) })
+        },
+        .Unknown => .None,
+    }
+}
+
+priv fn Routing.unsure(r: Routing, s: Seen) -> bool {
+    match s { .Unknown => true, .Sink(id) => !r.known(id), .Absent => false }
+}
+
+pub fn Routing.compare(r: Routing, stream: StreamId, goal: Goal) -> Match {
+    if !r.graph.status.healthy || !r.graph.status.metadata || stream.node == 0 || stream.serial == 0 { return .Unknown }
+    let .Some(route) = r.evidence.streams.get_cloned(stream) else { return .Unknown }
+    let place = match goal {
+        .Default => r.default_sink(),
+        .Device(id) => if r.known(id) { Option.Some(id) } else { Option<SinkId>.None },
+        .Link(n) => r.channel(n),
+    }
+    let .Some(sink) = place else { return .Unknown }
+    if r.unsure(route.target) || r.unsure(route.linked) { return .Unknown }
+    let wanted = if goal == .Default { Seen.Absent } else { Seen.Sink(sink) }
+    if route.target != wanted { return .Different }
+    match route.linked {
+        .Absent => .Waiting,
+        .Sink(id) => if id == sink { .Matched } else { .Different },
+        .Unknown => .Unknown,
+    }
+}

@@ -10,9 +10,14 @@ The Rust engine still runs everything.
 | `settings.blood` | Text of LinX's saved files | `app-core/src/link.rs`, `preferences` |
 | `store.blood` | Safe replacement of a settings file | `app-core/src/preferences.rs` |
 | `graph.blood` | Reads the audio graph's text | `src/link_bus.rs` |
+| `routing.blood` | Where each stream points and is linked | `src/link_bus/routing.rs` |
+| `bus.blood` | The calls that change audio | `src/link_bus.rs`; `native/link_bus.c` is reused as is |
+| `link.blood` | Remembers, places and returns applications | `LinkService` in `src/link_engine.rs` |
+| `change.blood`, `levels.blood` | Checked moves and volume changes, and undo | `src/link_engine/guarded.rs`, `guarded/mixer.rs` |
 | `watch.blood`, `watch.c` | Looks at the audio graph, never changes it | `native/link_bus.c`, reused as is |
 | `report.blood` | Prints what was seen, for comparing | |
-| `main.blood` | Answers comparison cases, or runs `engine watch` | |
+| `main.blood`, `drive.blood` | Comparison cases and scripted actions | |
+| `fake_bus.c` | Test only: a made-up desktop behind the same calls | |
 
 The older planner and executor modules in `src/` aren't used by the running
 app, so they aren't ported.
@@ -22,7 +27,8 @@ app, so they aren't ported.
 ```sh
 ./run.sh --test   # Blood checks and tests
 ./run.sh          # also compares 200,000 random cases with the Rust engine
-./check-graph.sh  # after run.sh: both engines watch the same private PipeWire
+./run-changes.sh  # 4,000 random sessions of changes through both engines
+./check-graph.sh  # after run.sh: real changes on a private PipeWire
 ```
 
 It needs Blood 0.0.29, Rust and the PipeWire and libusb development files.
@@ -30,18 +36,29 @@ It needs Blood 0.0.29, Rust and the PipeWire and libusb development files.
 covers messages, rules, saved text and the audio graph's text. `store.blood`
 has its own test. No real audio, USB device or LinX setting is touched.
 
-`check-graph.sh` also needs PipeWire, WirePlumber, D-Bus and Bubblewrap. It makes
-fake outputs and apps in a sandbox, changes routes, volumes and defaults with the
-Rust engine, and checks that the Blood watcher sees the same after each change.
-It also checks that PipeWire refuses the watcher any routing, volume, mute or
-default output change. PipeWire can't refuse it creating or deleting objects, so
-the watcher has no code for that. Studio hardware isn't covered.
+`run-changes.sh` runs both engines over `fake_bus.c`, which invents a desktop:
+applications come and go, devices are unplugged, somebody else moves things, and
+calls stall or fail halfway. Every result, state and call to C must be identical.
+This is also where moves to a Link channel with a Studio are checked.
+
+`check-graph.sh` makes fake outputs and applications on a real PipeWire in a
+sandbox, and runs two checks side by side:
+
+- The Rust engine changes things and the Blood watcher must see the same.
+  PipeWire must refuse the watcher any routing, volume, mute or default output
+  change. It can't refuse creating or deleting objects, so the watcher has no
+  code for that.
+- The Blood engine changes things, and PipeWire's own tools must show the result:
+  placing, volume, mute, undo, quitting and a crash.
+
+They also need PipeWire, WirePlumber, D-Bus and Bubblewrap. Studio hardware, USB
+and level meters aren't covered yet.
 
 ## Next
 
 1. Done: messages, rules and saved settings.
 2. Done on a private PipeWire: watch the audio graph and compare with Rust.
-3. Routing, volume, mute and undo, on a private PipeWire first.
+3. Done on a private PipeWire: routing, volume, mute and undo.
 4. Studio USB setup and reconnecting.
 5. Tray, shortcut, start at login, updates and single window.
 6. Switch over in a beta, with the Rust engine kept as the fallback.

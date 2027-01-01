@@ -132,6 +132,25 @@ priv fn settings_case(kind: str, text: str) -> str {
     if Style.decode(text) is .Some(s) { "${bit(s.light)}${bit(s.minimal)}${s.accent}" } else { "-" }
 }
 
+priv fn routing_case(text: str) -> str fails { GraphError } {
+    let r = Routing.parse(text)?
+    let goals: Vec<Goal> = Vec.new()
+    goals.push(.Default)
+    for n in 0u8..=5 { goals.push(.Link(n)) }
+    for o in r.graph.outputs { goals.push(.Device(o.id())) }
+    let out: Vec<str> = Vec.new()
+    out.push(sink_out(r.default_sink()))
+    for n in 0u8..=5 { out.push(sink_out(r.channel(n))) }
+    for s in r.graph.streams {
+        let seen: Vec<str> = Vec.new()
+        for g in goals { seen.push(match r.compare(s.id(),g) { .Matched => "m", .Waiting => "w", .Different => "d", .Unknown => "u" }) }
+        out.push(std.text.join(seen,","))
+    }
+    std.text.join(out," ")
+}
+
+priv fn sink_out(id: Option<SinkId>) -> str { if id is .Some(s) { "${s.node}.${s.serial}" } else { "-" } }
+
 priv fn answer(line: str) -> str fails { std.Malformed } {
     let f = std.text.split(line,"\t")
     let kind = f[0]
@@ -143,6 +162,10 @@ priv fn answer(line: str) -> str fails { std.Malformed } {
     if "GCNM".contains(kind) { return rule_case(kind,f)? }
     if kind == "B" {
         return try { graph_out(parse_graph(text_of(f[1])?)?,false) } catch { GraphError { .. } => "!", std.Malformed { at } => fail std.Malformed { at: at } }
+    }
+    if kind == "Y" {
+        let text = text_of(f[1])?
+        return routing_case(text) catch { GraphError { .. } => "!" }
     }
     settings_case(kind,text_of(f[1])?)
 }
@@ -169,12 +192,17 @@ priv fn watch_graph() -> u8 needs { std.sys.Stdio, WatchHost } fails { std.sys.I
     0
 }
 
-// `engine` answers comparison cases. `engine watch` looks at the audio graph.
+// `engine` answers comparison cases, `engine watch` looks at the audio graph
+// and `engine drive` runs scripted actions. `engine live` takes them one by one.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
-    if args.is_empty() || args[args.len()-1] != "watch" {
-        answer_cases()?
+    let mode = if args.is_empty() { "" } else { args[args.len()-1].clone() }
+    if mode == "watch" { return provide { WatchHost } { watch_graph()? } }
+    if mode == "drive" || mode == "drive-full" {
+        provide { BusHost } { drive(mode == "drive-full")? }
         return 0
     }
-    provide { WatchHost } { watch_graph()? }
+    if mode == "live" { return provide { BusHost } { drive_live()? } }
+    answer_cases()?
+    0
 }

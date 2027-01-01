@@ -1,0 +1,142 @@
+namespace engine
+
+// One volume or mute change at a time, checked like a move. Ported from
+// src/link_engine/guarded/mixer.rs.
+@derive(Copy)
+pub enum LevelEdit {
+    Gain { volume: f32 }
+    Mute { on: bool }
+}
+
+@derive(Copy)
+pub struct AppLevel {
+    pub id: StreamId
+    pub volume: u16
+    pub mute: bool
+}
+
+// Each carries what was seen when the user grabbed the control.
+pub enum LevelTarget {
+    Send { channel: u8, was: Level }
+    Local { id: SinkId, was: Level }
+    App { key: str, streams: Vec<AppLevel> }     // in stream order, no repeats
+}
+
+pub struct LevelChange {
+    priv owner: u64
+    priv generation: u64
+    priv target: LevelTarget
+    priv edit: LevelEdit
+    priv origin: Origin
+}
+
+priv fn agrees(was: Level, now: Level, edit: Option<LevelEdit>) -> bool fails { Refusal } {
+    if !was.known || !now.known || !was.volume.is_finite() || !now.volume.is_finite() { fail Refusal.Unavailable }
+    match edit {
+        .None => was.volume == now.volume && was.mute == now.mute,
+        .Some(.Mute(on)) => was.volume == now.volume && now.mute == on,
+        // C writes six decimal places. Silence must still be exact.
+        .Some(.Gain(v)) => was.mute == now.mute && (if v == 0.0 { now.volume == 0.0 } else { (now.volume-v).abs() <= 0.000001 }),
+    }
+}
+
+priv fn LevelTarget.ids(t: LevelTarget) -> Vec<StreamId> {
+    let out: Vec<StreamId> = Vec.new()
+    if t is .App { streams, .. } { for s in streams { out.push(s.id) } }
+    out
+}
+
+// Without an edit: is everything still as captured? With one: has exactly
+// that property changed on each member, and nothing else?
+priv fn LevelTarget.check(t: LevelTarget, r: Routing, edit: Option<LevelEdit>) -> bool fails { Refusal } {
+    if !r.graph.status.healthy || !r.graph.status.metadata { fail Refusal.Unavailable }
+    if edit is .Some(.Gain(v)) { if !(v >= 0.0 && v <= 1.0) { fail Refusal.Unavailable } }
+    match t {
+        .Send { channel, was } => {
+            if !r.graph.status.complete() || r.channel(channel).is_none() || r.channel(1).is_none() || r.default_sink() != r.channel(1) {
+                fail Refusal.Stale
+            }
+            agrees(was,r.graph.levels[channel.to_u64()-1],edit)?
+        },
+        .Local { id, was } => {
+            if r.default_sink() != .Some(id) || r.channel_of(id).is_some() { fail Refusal.Stale }
+            for o in r.graph.outputs {
+                if o.id() != id { continue }
+                if is_linx_output(o.name) { fail Refusal.Stale }
+                let .Some(volume) = o.volume else { fail Refusal.Unavailable }
+                return agrees(was,Level { known: true,volume: volume,mute: o.mute },edit)?
+            }
+            fail Refusal.Stale
+        },
+        .App { key, streams } => {
+            let count = 0u64
+            let agreed = true
+            for s in r.graph.streams {
+                if s.app_key() != key { continue }
+                if !s.info || !s.movable || s.node == 0 || s.serial == 0 { fail Refusal.Stale }
+                let member = false
+                for m in streams {
+                    if m.id != s.id() { continue }
+                    member = true
+                    let .Some(volume) = s.volume else { fail Refusal.Unavailable }
+                    let same = match edit {
+                        .None => volume == m.volume && s.mute == m.mute,
+                        .Some(.Gain(v)) => volume == (v*1000.0).round().to_u16() && s.mute == m.mute,
+                        .Some(.Mute(on)) => volume == m.volume && s.mute == on,
+                    }
+                    agreed = agreed && same
+                }
+                if !member { fail Refusal.Stale }
+                count += 1
+            }
+            if count == 0 || count != streams.len() { fail Refusal.Stale }
+            agreed
+        },
+    }
+}
+
+fn Bus.adjust(mut b: Bus, r: Routing, t: LevelTarget, edit: LevelEdit, remaining_ms: u32) needs { BusHost } fails { Refusal } {
+    let ids: Vec<Endpoint> = Vec.new()
+    let kind = match t {
+        .Send { channel, .. } => {
+            let .Some(id) = r.channel(channel) else { fail Refusal.Stale }
+            ids.push(r.endpoint(id))
+            1u32
+        },
+        .Local { id, .. } => { ids.push(r.endpoint(id)); 2 },
+        .App { streams, .. } => {
+            for s in streams { ids.push(Endpoint { serial: s.id.serial,node: s.id.node }) }
+            3
+        },
+    }
+    if remaining_ms == 0 { fail Refusal.Expired }
+    let volume = if edit is .Gain(v) { v } else { -1.0 }
+    let mute = if edit is .Mute(on) { if on { 1i32 } else { 0 } } else { -1 }
+    let scratch = b.buffer.slice_mut(0,SNAPSHOT_BYTES)
+    sent(BusHost.adjust(b.raw,std.bytes.of_str(r.text),mut scratch,ids.view_of(),kind,volume,mute,remaining_ms))?
+}
+
+pub fn Link.begin_level(mut l: Link, r: Routing, move target: LevelTarget, edit: LevelEdit, remaining_ms: u32) -> LevelChange needs { BusHost } fails { Refusal } {
+    let ids = target.ids()
+    let origin = Origin.capture(r).selected(ids)
+    if l.generation != .Some(r.graph.status.generation) || origin != l.origin.selected(ids) || !target.check(r,.None)? { fail Refusal.Stale }
+    if target is .Send { .. } { if l.local || !l.studio { fail Refusal.Unavailable } }
+    if target is .Local { .. } { if !l.local { fail Refusal.Stale } }
+    if target.check(r,.Some(edit))? { fail Refusal.Unchanged }
+    let why: Option<Refusal> = .None
+    l.bus.adjust(r,target,edit,remaining_ms) catch { e => { why = .Some(e) } }
+    if why is .Some(e) {
+        if e == .Incomplete { l.reread() }
+        fail e
+    }
+    LevelChange { owner: l.owner,generation: r.graph.status.generation,target: target,edit: edit,origin: origin }
+}
+
+pub fn Link.finish_level(mut l: Link, c: LevelChange, move r: Routing) -> bool fails { Refusal } {
+    let origin = Origin.capture(r)
+    if c.owner != l.owner || r.graph.status.generation != c.generation || origin.selected(c.target.ids()) != c.origin { fail Refusal.Stale }
+    if !c.target.check(r,.Some(c.edit))? { return false }
+    l.origin = origin
+    l.adopt(move r)
+    true
+}

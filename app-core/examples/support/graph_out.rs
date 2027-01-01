@@ -15,6 +15,7 @@ pub fn hex(bytes: &[u8]) -> String {
 pub fn joined<T>(items: impl IntoIterator<Item = T>, f: impl Fn(T) -> String) -> String {
     items.into_iter().map(f).collect::<Vec<_>>().join(",")
 }
+#[allow(dead_code)]
 pub fn records(r: &[Record]) -> String {
     joined(r, |r| format!("{}:{}", hex(&r.name), r.assignment.byte()))
 }

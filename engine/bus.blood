@@ -1,0 +1,122 @@
+namespace engine
+
+// LinX's four channels and every change it can make, ported from the calls in
+// src/link_bus.rs. native/link_bus.c does the PipeWire work for both engines.
+@repr(C) @derive(Copy)
+pub struct Endpoint {
+    serial: u64 = 0
+    node: u32 = 0
+    channel: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct Rewire {
+    stream: Endpoint
+    target: Endpoint
+}
+
+pub extern service BusHost {
+    fn open(meters: u64) -> u64 = "lb_open"
+    fn close(bus: u64) = "lb_close"
+    fn set_card(bus: u64, card: i32) = "lb_set_card"
+    fn maintain(bus: u64) -> i32 = "lb_maintain"
+    fn look(bus: u64, mut out: [u8]) -> i32 = "lb_routing_snapshot"
+    fn route(bus: u64, node: u32, serial: u64, channel: i32) -> i32 = "lb_route"
+    fn target_name(bus: u64, node: u32, mut out: [u8]) -> i32 = "lb_target_name"
+    fn route_named(bus: u64, node: u32, serial: u64, @ptr name: [u8]) -> i32 = "lb_route_named"
+    fn set_level(bus: u64, channel: i32, volume: f32, mute: i32) -> i32 = "lb_set_level"
+    fn set_stream_level(bus: u64, node: u32, volume: f32, mute: i32) -> i32 = "lb_set_stream_level"
+    fn set_output_level(bus: u64, @ptr name: [u8], volume: f32, mute: i32) -> i32 = "lb_set_output_level"
+    fn set_default_output(bus: u64, @ptr name: [u8]) -> i32 = "lb_set_default_output"
+    fn apply(bus: u64, expected: [u8], mut scratch: [u8], changes: [Rewire], @ptr desktop: Option<[Endpoint]>,
+        remaining_ms: u32) -> i32 = "lb_guarded_apply"
+    fn adjust(bus: u64, expected: [u8], mut scratch: [u8], ids: [Endpoint], kind: u32, volume: f32, mute: i32,
+        remaining_ms: u32) -> i32 = "lb_guarded_level"
+}
+
+pub struct LinkError { pub why: str }
+
+priv fn refuse(why: str) fails { LinkError } { fail LinkError { why: why.clone() } }
+
+priv fn c_text(name: str) -> Vec<u8> fails { LinkError } {
+    let out = Vec.new<u8>()
+    for b in std.bytes.of_str(name) {
+        if b == 0 { fail LinkError { why: "Invalid output name." } }
+        out.push(b)
+    }
+    out.push(0)
+    out
+}
+
+// Negative leaves that part as it is.
+priv fn gain(volume: Option<f32>, most: f32) -> f32 fails { LinkError } {
+    let .Some(v) = volume else { return -1.0 }
+    if !v.is_finite() { fail LinkError { why: "Invalid level." } }
+    v.clamp(0.0,most)
+}
+
+priv fn switch(mute: Option<bool>) -> i32 { if mute is .Some(on) { if on { 1 } else { 0 } } else { -1 } }
+
+priv struct Bus {
+    raw: u64
+    buffer: std.bytes.Bytes
+}
+
+fn Bus.open() -> Bus needs { BusHost } fails { LinkError } {
+    let raw = BusHost.open(0)
+    if raw == 0 { fail LinkError { why: "Could not start the LinX audio bus." } }
+    Bus { raw: raw,buffer: std.bytes.Bytes.zeroed(SNAPSHOT_BYTES) }
+}
+
+// False is a short PipeWire stall: skip this round and keep everything.
+fn Bus.maintain(b: Bus) -> bool needs { BusHost } fails { LinkError } {
+    let n = BusHost.maintain(b.raw)
+    if n != 0 && n != -2 { fail LinkError { why: "The PipeWire connection was lost." } }
+    n == 0
+}
+
+fn Bus.look(mut b: Bus) -> Routing needs { BusHost } fails { GraphError } {
+    if BusHost.look(b.raw,mut b.buffer.slice_mut(0,SNAPSHOT_BYTES)) != 0 { fail GraphError { why: "Audio bus snapshot unavailable." } }
+    let n = 0u64
+    while n < SNAPSHOT_BYTES && b.buffer.byte(n) != 0 { n += 1 }
+    let text = std.text.from_utf8_slice(b.buffer.view_range(0,n)) catch { std.Malformed { .. } => fail GraphError { why: "Invalid bus snapshot." } }
+    Routing.parse(text)?
+}
+
+fn Bus.route(b: Bus, s: Stream, channel: u8) needs { BusHost } fails { LinkError } {
+    if channel > 4 { refuse("Link In channel must be 1–4.")? }
+    if BusHost.route(b.raw,s.node,s.serial,channel.to_i32()) != 0 { refuse("Could not move ${s.app_key()} to Link In ${channel}.")? }
+}
+
+fn Bus.route_named(b: Bus, s: Stream, name: str) needs { BusHost } fails { LinkError } {
+    if BusHost.route_named(b.raw,s.node,s.serial,c_text(name)?) != 0 { refuse("Could not return ${s.app_key()} to its output.")? }
+}
+
+// The output a stream is pointed at by name. LinX's own channels don't count.
+fn Bus.target_name(b: Bus, s: Stream) -> Option<str> needs { BusHost } {
+    let out: [u8; 256] = [0u8; 256]
+    if BusHost.target_name(b.raw,s.node,mut out) != 0 { return .None }
+    let n = 0u64
+    while n < 256 && out[n] != 0 { n += 1 }
+    if n == 256 { return .None }
+    let name = std.text.from_utf8_slice(out[0..n]) catch { std.Malformed { .. } => return .None }
+    .Some(name.clone())
+}
+
+fn Bus.set_level(b: Bus, channel: u8, volume: Option<f32>, mute: Option<bool>) needs { BusHost } fails { LinkError } {
+    if channel < 1 || channel > 4 { refuse("Link In channel must be 1–4.")? }
+    if BusHost.set_level(b.raw,channel.to_i32(),gain(volume,1.0)?,switch(mute)) != 0 { refuse("Link In ${channel} is not ready.")? }
+}
+
+fn Bus.set_stream_level(b: Bus, node: u32, volume: Option<f32>, mute: Option<bool>) needs { BusHost } fails { LinkError } {
+    if BusHost.set_stream_level(b.raw,node,gain(volume,1.5)?,switch(mute)) != 0 { refuse("That application stopped playing.")? }
+}
+
+fn Bus.set_output_level(b: Bus, name: str, volume: Option<f32>, mute: Option<bool>) needs { BusHost } fails { LinkError } {
+    let v = gain(volume,1.0)?
+    if BusHost.set_output_level(b.raw,c_text(name)?,v,switch(mute)) != 0 { refuse("That sound output is not available.")? }
+}
+
+fn Bus.set_default_output(b: Bus, name: str) needs { BusHost } fails { LinkError } {
+    if BusHost.set_default_output(b.raw,c_text(name)?) != 0 { refuse("Could not switch the desktop output.")? }
+}

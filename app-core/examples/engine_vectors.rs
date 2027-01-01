@@ -3,7 +3,7 @@
 //! USB or LinX settings are touched.
 use beacn_link_protocol::{
     decode_frame, decode_received_records, decode_records, encode_frame, encode_records,
-    link_bus::{self, Stream},
+    link_bus::{self, RouteMatch, RouteTarget, RoutingSnapshot, SinkId, Stream},
     link_engine::{self, DesktopMove},
     session::{self, PollPolicy, PollReply, ReceivedNamePolicy},
     Assignment, Frame, Record,
@@ -19,25 +19,9 @@ use std::{fmt::Write, fs, path::Path};
 mod graph_out;
 use graph_out::{apps, hex, joined, records};
 
-struct Rng(u64);
-impl Rng {
-    fn next(&mut self) -> u64 {
-        self.0 = self.0.wrapping_add(0x9e3779b97f4a7c15);
-        let mut z = self.0;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
-        z ^ (z >> 31)
-    }
-    fn below(&mut self, n: u64) -> u64 {
-        self.next() % n
-    }
-    fn one_in(&mut self, n: u64) -> bool {
-        self.below(n) == 0
-    }
-    fn pick<'a, T>(&mut self, from: &'a [T]) -> &'a T {
-        &from[self.below(from.len() as u64) as usize]
-    }
-}
+#[path = "support/rng.rs"]
+mod rng;
+use rng::Rng;
 
 fn channels(m: &BTreeMap<String, u8>) -> String {
     joined(m, |(k, c)| format!("{}:{c}", hex(k.as_bytes())))
@@ -259,6 +243,20 @@ fn settings(r: &mut Rng, dir: &Path) -> (String, String) {
     }
 }
 
+/// One broken, missing, repeated or misplaced line.
+fn damage(r: &mut Rng, lines: &mut Vec<String>) {
+    let i = r.below(lines.len() as u64) as usize;
+    match r.below(7) {
+        0 => { lines.remove(i); }
+        1 => { let l = lines[i].clone(); lines.push(l) }
+        2 => lines.push(String::new()),
+        3 => lines[i].push_str("\tmore"),
+        4 => { let n = lines[i].len() as u64; lines[i].truncate(r.below(n + 1) as usize) }
+        5 => lines[i] = lines[i].replacen('1', *r.pick(&["4294967296", "256", "-1", "zz", "ff", "f"]), 1),
+        _ => lines.swap(0, i),
+    }
+}
+
 // Snapshot text as native/link_bus.c writes it, sometimes damaged.
 fn graph(r: &mut Rng) -> (String, String) {
     const LEVELS: &[&str] = &["-1.000000", "0.000000", "0.333333", "1.000000", "1.500000", "0.000500", "80.000000", "x", ""];
@@ -284,19 +282,61 @@ fn graph(r: &mut Rng) -> (String, String) {
             r.below(1 << 40), h(node), h(name(r)), h(name(r)), h(name(r)), r.below(90), h(name(r)), level(r), r.below(2)));
     }
     if r.one_in(3) {
-        let i = r.below(lines.len() as u64) as usize;
-        match r.below(7) {
-            0 => { lines.remove(i); }
-            1 => { let l = lines[i].clone(); lines.push(l) }
-            2 => lines.push(String::new()),
-            3 => lines[i].push_str("\tmore"),
-            4 => { let n = lines[i].len() as u64; lines[i].truncate(r.below(n + 1) as usize) }
-            5 => lines[i] = lines[i].replacen('1', *r.pick(&["4294967296", "256", "-1", "zz", "ff", "f"]), 1),
-            _ => lines.swap(0, i),
-        }
+        damage(r, &mut lines);
     }
     let t = lines.join("\n") + "\n";
     (format!("B\t{}", hex(t.as_bytes())), link_bus::parse(&t).map_or("!".into(), |g| graph_out::graph(&g, false)))
+}
+
+/// Which streams point and link where, with clashing identities in some.
+fn routing(r: &mut Rng) -> (String, String) {
+    const SINKS: &[&str] = &["linx_link_in_1", "linx_link_in_2", "speakers", "headset", "hdmi", "hdmi"];
+    let id = |r: &mut Rng, i: u64| SinkId { node: 50 + if r.one_in(25) { 0 } else { i as u32 }, serial: 500 + if r.one_in(25) { 1 } else { i } };
+    let sinks: Vec<SinkId> = (0..1 + r.below(6)).map(|i| id(r, i)).collect();
+    let end = |r: &mut Rng| match r.below(12) {
+        0 | 1 => "0\t0\t0".into(),
+        2 => "2\t0\t0".into(),
+        3 => format!("{}\t{}\t{}", r.below(4), r.below(2), r.below(2)),
+        4 => "1\t99\t999".into(),
+        _ => { let s = r.pick(&sinks); format!("1\t{}\t{}", s.node, s.serial) }
+    };
+    let mut lines = vec![format!("bus\t{}\t{}\t4\t0\t3\t8\t7\t", !r.one_in(20) as u8, !r.one_in(20) as u8)];
+    for i in 0..r.below(5) {
+        if let Some(s) = sinks.get(i as usize) {
+            lines.push(format!("owned\t{}\t{}\t{}", if r.one_in(30) { r.below(6) } else { i + 1 }, s.node, s.serial));
+        }
+    }
+    let streams: Vec<(u32, u64)> = (0..r.below(5)).map(|i| (10 + if r.one_in(25) { 0 } else { i as u32 }, if r.one_in(30) { 0 } else { 100 + i })).collect();
+    for (node, serial) in &streams {
+        lines.push(format!("stream\t{node}\t{serial}\t1\t2\t3\t0\t0\t0\t1\t61\t\t\t\t\t1.0\t0"));
+        lines.push(format!("route\t{node}\t{serial}\t{}\t{}", end(r), end(r)));
+    }
+    lines.push(format!("default\t{}\t", hex(r.pick(SINKS).as_bytes())));
+    for (i, s) in sinks.iter().enumerate() {
+        lines.push(format!("output\t{}\t{}\t{}\t\t\t\t0\t\t1.0\t0", s.node, s.serial, hex(SINKS[i].as_bytes())));
+    }
+    if r.one_in(5) {
+        damage(r, &mut lines);
+    }
+    let t = lines.join("\n") + "\n";
+    let answer = RoutingSnapshot::parse(&t).map_or("!".into(), |s| {
+        let sink = |id: Option<SinkId>| id.map_or("-".into(), |id| format!("{}.{}", id.node, id.serial));
+        let mut goals = vec![RouteTarget::FollowDefault];
+        goals.extend((0..=5).map(RouteTarget::Link));
+        goals.extend(s.graph().outputs.iter().map(|o| RouteTarget::Device(SinkId::from(o))));
+        let mut out = vec![sink(s.effective_default())];
+        out.extend((0..=5).map(|n| sink(s.channel(n))));
+        for st in &s.graph().streams {
+            out.push(joined(&goals, |g| match s.compare(st.node, st.serial, *g) {
+                RouteMatch::Matched => "m",
+                RouteMatch::AwaitingLinks => "w",
+                RouteMatch::Different => "d",
+                RouteMatch::Unknown => "u",
+            }.into()));
+        }
+        out.join(" ")
+    });
+    (format!("Y\t{}", hex(t.as_bytes())), answer)
 }
 
 fn main() {
@@ -305,7 +345,7 @@ fn main() {
     let (mut r, dir) = (Rng(seed.parse().unwrap()), Path::new(dir));
     let (mut cases, mut expected) = (String::new(), String::new());
     for i in 0..count.parse::<u64>().unwrap() {
-        let (case, answer) = match i % 4 { 0 => wire(&mut r), 1 => rules(&mut r), 2 => settings(&mut r, dir), _ => graph(&mut r) };
+        let (case, answer) = match i % 5 { 0 => wire(&mut r), 1 => rules(&mut r), 2 => settings(&mut r, dir), 3 => graph(&mut r), _ => routing(&mut r) };
         cases += &case; cases.push('\n');
         expected += &answer; expected.push('\n');
     }

@@ -83,6 +83,7 @@ pub struct App {
     pub wire: Vec<u8>
     pub channel: u8 = 0          // 1..4 only when every stream agrees
     pub remembered: Option<u8> = .None
+    pub pinned: Option<Target> = .None   // overrides the remembered channel
     pub running: bool = false
     pub icon: str = ""
     pub binary: str = ""

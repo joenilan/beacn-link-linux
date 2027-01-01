@@ -112,3 +112,27 @@ test "a settings file changed elsewhere is never overwritten" {
         assert passed
     }
 }
+
+test "a local choice is published for three seconds, or until it happened" {
+    let link = Link { bus: Bus { raw: 0,buffer: std.bytes.Bytes.new() },owner: 1,remembered: one("Music",3),
+        pinned: std.BTreeMap.new(),released: std.BTreeSet.new() }
+    let streams: Vec<Stream> = Vec.new()
+    streams.push(playing(1,"Music",1))
+    link.apps = applications(streams,link.remembered)
+    link.intent.insert("Music",Intent { channel: 3,at_ms: 1000 })
+    assert link.records(3999)[0].channel == 3
+    assert link.records(4000)[0].channel == 1
+    assert link.intent.is_empty()
+    link.intent.insert("Music",Intent { channel: 1,at_ms: 1000 })
+    assert link.records(1001)[0].channel == 1
+    assert link.intent.is_empty()
+}
+
+test "failures that stop nothing are kept for the log, up to a limit" {
+    let link = Link { bus: Bus { raw: 0,buffer: std.bytes.Bytes.new() },owner: 1,remembered: std.BTreeMap.new(),
+        pinned: std.BTreeMap.new(),released: std.BTreeSet.new() }
+    for i in 0..100 { link.note("failure ${i}") }
+    let notes = link.take_notes()
+    assert notes.len() == 64 && notes[0] == "failure 0"
+    assert link.take_notes().is_empty()
+}
