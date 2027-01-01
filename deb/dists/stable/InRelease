@@ -8,17 +8,17 @@ Codename: stable
 Architectures: amd64
 Components: main
 Description: LinX, unofficial BEACN Link app for Linux
-Date: Wed, 30 Dec 2026 16:28:15 UTC
+Date: Fri, 01 Jan 2027 14:59:28 UTC
 MD5Sum:
- 8b17adca65e5972a118af805c659720d 5247 main/binary-amd64/Packages
- 70486df183e27b55c570cd9cc9f037ae 1354 main/binary-amd64/Packages.gz
+ ef683c07727716ec920db8bf0d7af0bd 6219 main/binary-amd64/Packages
+ d318e76d11815b0e4fb0cb9fcb6c3934 1490 main/binary-amd64/Packages.gz
 SHA256:
- f6b3f7b987fde039eedced7d15b5188949116941ff0b0c0f05b9c582b015cd38 5247 main/binary-amd64/Packages
- cf0b30fc578edbdc0c9772f8837b5fb914e207c15b5ce660593d1a146540e651 1354 main/binary-amd64/Packages.gz
+ 9d4abceff28a6c03a48d313df4d6286f627c8e1a2da0e6a93a60653af2e08376 6219 main/binary-amd64/Packages
+ fb4ba7ac8f84aadaab99b42e5e118dd3a00fb9851a8be92c561e4c2ca7741afa 1490 main/binary-amd64/Packages.gz
 -----BEGIN PGP SIGNATURE-----
 
-iHUEARYKAB0WIQTnLW7pxBcBLs4oASThS4eAdiHSXQUCazUxIAAKCRDhS4eAdiHS
-XZjoAP4y10teFDQHMuBbbegEZWuTSip9oQZPV6i+8pS32bNzUwD/SsJOXrNelhx4
-gi13Q+TOm6Y2XtZM5/mbex/untSb0QI=
-=rMWU
+iHUEARYKAB0WIQTnLW7pxBcBLs4oASThS4eAdiHSXQUCaze/UAAKCRDhS4eAdiHS
+XXyBAQDVgW8ma9zMyGMSc2XqdB9dPZueZuf+F4OuPNaMzL/egAEAxnFbGNwgVhUx
+zgJ+VblXJNOXToiLPxOEGOtfDErhpQI=
+=1KaM
 -----END PGP SIGNATURE-----
